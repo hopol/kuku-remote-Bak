@@ -1,0 +1,588 @@
+interface NodeTestApi {
+  describe(name: string, fn: () => void | Promise<void>): Promise<void>;
+  it(name: string, fn: () => void | Promise<void>): Promise<void>;
+}
+
+interface NodeAssertStrict {
+  equal<T>(actual: T, expected: T, message?: string): void;
+  deepEqual<T>(actual: T, expected: T, message?: string): void;
+  ok(value: unknown, message?: string): asserts value;
+}
+
+const NODE_TEST_SPEC: string = "node:test";
+const NODE_ASSERT_SPEC: string = "node:assert/strict";
+
+const { describe, it }: NodeTestApi = (await import(NODE_TEST_SPEC)) as NodeTestApi;
+const assert: NodeAssertStrict = (
+  (await import(NODE_ASSERT_SPEC)) as { default: NodeAssertStrict }
+).default;
+
+import {
+  clampDesktopPullTabLeftPx,
+  clampFloatingBallPosition,
+  computeNextPinToggleTopBarMode,
+  computeToggleLockHideTopBarPatch,
+  cycleNextMacWinKeymapMode,
+  DEFAULT_STAGE_DISPLAY_PREFS,
+  DEFAULT_STAGE_SHORTCUT_PREFS,
+  isDesktopTopBarEffectivelyPinned,
+  loadHostPrivacyPreferencesMap,
+  loadMobileAutoHideToolbar,
+  loadMobileAutoVddOnAspectMismatch,
+  loadMobileEdgeShortcutsVisible,
+  loadMobileShowMicInQuickBar,
+  loadPreferYuv444,
+  loadStageDisplayPreferencesStore,
+  loadStageShortcutPreferences,
+  MAX_STAGE_DISPLAY_HOST_ENTRIES,
+  normalizeDesktopStageWindowMode,
+  normalizeMobileImeShortcutBarStyle,
+  normalizeMobilePcKeyboardLayout,
+  normalizeStageScaleMode,
+  resolveHostPrivacyPreferences,
+  resolveInitialStageDisplayPrefs,
+  saveHostPrivacyPreference,
+  saveMobileAutoHideToolbar,
+  saveMobileAutoVddOnAspectMismatch,
+  saveMobileEdgeShortcutsVisible,
+  saveMobileShowMicInQuickBar,
+  savePreferYuv444,
+  saveStageDisplayPreferences,
+  saveStageShortcutPreferences,
+  STAGE_PRIVACY_PREFS_STORAGE_KEY,
+} from "./stageViewportPreferences.ts";
+
+function installMockWindow(): Map<string, string> {
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    writable: true,
+    value: {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+    },
+  });
+  Object.defineProperty(globalThis, "CustomEvent", {
+    configurable: true,
+    writable: true,
+    value: class MockCustomEvent {
+      type: string;
+      detail: unknown;
+      constructor(type: string, init?: { detail?: unknown }) {
+        this.type = type;
+        this.detail = init?.detail;
+      }
+    },
+  });
+  return store;
+}
+
+void describe("stageViewportPreferences top bar anti-misclick modes", () => {
+  void it("resolves effective pin state across windowed and fullscreen modes", () => {
+    assert.equal(isDesktopTopBarEffectivelyPinned("auto", false), true);
+    assert.equal(isDesktopTopBarEffectivelyPinned("auto", true), false);
+    assert.equal(isDesktopTopBarEffectivelyPinned("pinned", false), true);
+    assert.equal(isDesktopTopBarEffectivelyPinned("pinned", true), true);
+    assert.equal(isDesktopTopBarEffectivelyPinned("auto_hide", false), false);
+    assert.equal(isDesktopTopBarEffectivelyPinned("auto_hide", true), false);
+    assert.equal(isDesktopTopBarEffectivelyPinned("locked_hidden", false), false);
+    assert.equal(isDesktopTopBarEffectivelyPinned("locked_hidden", true), false);
+  });
+
+  void it("toggles pin <-> pull-tab cleanly in both windowed and fullscreen modes", () => {
+    // Windowed: default 'auto' (pinned) -> 'auto_hide' (pull-tab) -> 'auto' (pinned)
+    assert.equal(computeNextPinToggleTopBarMode("auto", false), "auto_hide");
+    assert.equal(computeNextPinToggleTopBarMode("auto_hide", false), "auto");
+    assert.equal(computeNextPinToggleTopBarMode("pinned", false), "auto_hide");
+
+    // Fullscreen: default 'auto' (pull-tab) -> 'pinned' (docked non-overlapping) -> 'auto' (pull-tab)
+    assert.equal(computeNextPinToggleTopBarMode("auto", true), "pinned");
+    assert.equal(computeNextPinToggleTopBarMode("pinned", true), "auto");
+    assert.equal(computeNextPinToggleTopBarMode("auto_hide", true), "pinned");
+  });
+
+  void it("locks top bar with floating ball auto-link on desktop and restores previous mode on unlock", () => {
+    installMockWindow();
+    const initial = loadStageShortcutPreferences();
+    assert.equal(initial.stageTopBarMode, DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarMode);
+    assert.equal(initial.stageFloatingBallEnabled, false);
+
+    // User pins top bar in fullscreen, then locks/hides via button or Ctrl+Alt+Shift+H
+    const pinnedPrefs = saveStageShortcutPreferences({ stageTopBarMode: "pinned" });
+    assert.equal(pinnedPrefs.stageTopBarMode, "pinned");
+    assert.equal(pinnedPrefs.stageTopBarPrevMode, "pinned");
+
+    const lockStep = computeToggleLockHideTopBarPatch(pinnedPrefs, true);
+    assert.equal(lockStep.locked, true);
+    const lockedPrefs = saveStageShortcutPreferences(lockStep.patch);
+    assert.equal(lockedPrefs.stageTopBarMode, "locked_hidden");
+    assert.equal(lockedPrefs.stageTopBarPrevMode, "pinned");
+    assert.equal(lockedPrefs.stageFloatingBallEnabled, true);
+
+    // Unlocking restores exact prior 'pinned' mode
+    const unlockStep = computeToggleLockHideTopBarPatch(lockedPrefs, true);
+    assert.equal(unlockStep.locked, false);
+    const unlockedPrefs = saveStageShortcutPreferences(unlockStep.patch);
+    assert.equal(unlockedPrefs.stageTopBarMode, "pinned");
+  });
+
+  void it("does not force desktop floating ball when locking mobile top HUD", () => {
+    installMockWindow();
+    const prefs = loadStageShortcutPreferences();
+    const mobileLock = computeToggleLockHideTopBarPatch(prefs, false);
+    const saved = saveStageShortcutPreferences(mobileLock.patch);
+    assert.equal(saved.stageTopBarMode, "locked_hidden");
+    assert.equal(saved.stageFloatingBallEnabled, false);
+  });
+
+  void it("clamps top pull-tab away from macOS overlay traffic lights and Android right dock rail", () => {
+    // macOS standalone overlay window (`macTrafficLightInset = 76`) clamps left edge >= 84px
+    const macLeft = clampDesktopPullTabLeftPx({
+      ratio: 0.01,
+      viewportWidth: 1200,
+      pillWidth: 64,
+      macTrafficLightInset: 76,
+      hasRightAndroidDockRail: false,
+    });
+    assert.equal(macLeft, 84);
+
+    // Standard Windows/Linux window (`macTrafficLightInset = 10`) allows left edge down to 40px (0.06 ratio) or >= 14px
+    const winLeft = clampDesktopPullTabLeftPx({
+      ratio: 0.5,
+      viewportWidth: 1000,
+      pillWidth: 64,
+      macTrafficLightInset: 10,
+      hasRightAndroidDockRail: false,
+    });
+    assert.equal(winLeft, 468);
+
+    // Controlling Android/iOS target on desktop reserves 68px on the right for the 54px dock rail
+    const androidTargetRight = clampDesktopPullTabLeftPx({
+      ratio: 0.99,
+      viewportWidth: 1000,
+      pillWidth: 64,
+      macTrafficLightInset: 10,
+      hasRightAndroidDockRail: true,
+    });
+    assert.equal(androidTargetRight, 1000 - 64 - 68);
+  });
+
+  void it("snaps floating ball away from Android right dock rail and detects left-edge inward expansion", () => {
+    // Desktop target right snap -> 14px, snappedLeft = false
+    const desktopRight = clampFloatingBallPosition({
+      rightPx: 30,
+      topPx: 90,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      hasRightAndroidDockRail: false,
+      snapToEdge: true,
+    });
+    assert.equal(desktopRight.right, 14);
+    assert.equal(desktopRight.snappedLeft, false);
+
+    // Android target right snap -> 68px (clears 54px right dock rail!), snappedLeft = false
+    const androidRight = clampFloatingBallPosition({
+      rightPx: 20,
+      topPx: 90,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      hasRightAndroidDockRail: true,
+      snapToEdge: true,
+    });
+    assert.equal(androidRight.right, 68);
+    assert.equal(androidRight.snappedLeft, false);
+
+    // Dragged past center to left side -> snaps to left edge (`1280 - 44 - 14 = 1222`), snappedLeft = true
+    const leftEdge = clampFloatingBallPosition({
+      rightPx: 980,
+      topPx: 120,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      hasRightAndroidDockRail: true,
+      snapToEdge: true,
+    });
+    assert.equal(leftEdge.right, 1222);
+    assert.equal(leftEdge.snappedLeft, true);
+  });
+});
+
+void describe("stageViewportPreferences per-host & global stage display persistence", () => {
+  void it("falls back from per-host -> globalDefault -> built-in adaptive default across simulated window reopens", () => {
+    installMockWindow();
+
+    // Fresh boot with no saved prefs -> built-in default
+    assert.deepEqual(resolveInitialStageDisplayPrefs("host-alpha"), DEFAULT_STAGE_DISPLAY_PREFS);
+    assert.deepEqual(resolveInitialStageDisplayPrefs(null), DEFAULT_STAGE_DISPLAY_PREFS);
+
+    // User switches host-alpha to Actual 1:1 + Original quality + 120 FPS
+    saveStageDisplayPreferences(
+      "host-alpha",
+      {
+        scaleMode: "actual_1_1",
+        qualityPreset: "original",
+        userStreamFps: 120,
+      },
+      1000
+    );
+
+    // Reopening host-alpha in a dedicated `?view=vm&hostId=host-alpha` window restores exact per-host prefs
+    const alphaReopened = resolveInitialStageDisplayPrefs("host-alpha");
+    assert.equal(alphaReopened.scaleMode, "actual_1_1");
+    assert.equal(alphaReopened.qualityPreset, "original");
+    assert.equal(alphaReopened.userStreamFps, 120);
+    assert.equal(alphaReopened.customBitrateMbps, null);
+
+    // Connecting to a brand-new host-beta inherits the user's latest globalDefault preference
+    const betaFirstOpen = resolveInitialStageDisplayPrefs("host-beta");
+    assert.equal(betaFirstOpen.scaleMode, "actual_1_1");
+    assert.equal(betaFirstOpen.qualityPreset, "original");
+    assert.equal(betaFirstOpen.userStreamFps, 120);
+
+    // Customizing host-beta to Stretch + 1080p + 12 Mbps does NOT overwrite host-alpha's per-host Actual 1:1!
+    saveStageDisplayPreferences(
+      "host-beta",
+      {
+        scaleMode: "stretch",
+        qualityPreset: "p1080",
+        customBitrateMbps: 12.5,
+        userStreamFps: null,
+      },
+      2000
+    );
+
+    const alphaAfterBeta = resolveInitialStageDisplayPrefs("host-alpha");
+    assert.equal(alphaAfterBeta.scaleMode, "actual_1_1");
+    assert.equal(alphaAfterBeta.qualityPreset, "original");
+    assert.equal(alphaAfterBeta.userStreamFps, 120);
+
+    const betaReopened = resolveInitialStageDisplayPrefs("host-beta");
+    assert.equal(betaReopened.scaleMode, "stretch");
+    assert.equal(betaReopened.qualityPreset, "p1080");
+    assert.equal(betaReopened.customBitrateMbps, 12.5);
+    assert.equal(betaReopened.userStreamFps, null);
+
+    // Brand-new host-gamma inherits latest globalDefault ("stretch", "p1080", 12.5 Mbps)
+    const gammaFirstOpen = resolveInitialStageDisplayPrefs("host-gamma");
+    assert.equal(gammaFirstOpen.scaleMode, "stretch");
+    assert.equal(gammaFirstOpen.qualityPreset, "p1080");
+    assert.equal(gammaFirstOpen.customBitrateMbps, 12.5);
+  });
+
+  void it("clamps customPhysicalScale and prunes per-host map via 128-entry LRU", () => {
+    installMockWindow();
+
+    for (let i = 1; i <= 135; i++) {
+      saveStageDisplayPreferences(
+        `host-${i}`,
+        {
+          scaleMode: "custom",
+          customPhysicalScale: 0.5 + (i % 10) * 0.1,
+        },
+        10_000 + i
+      );
+    }
+
+    const store = loadStageDisplayPreferencesStore();
+    const keys = Object.keys(store.byHost);
+    assert.equal(keys.length, MAX_STAGE_DISPLAY_HOST_ENTRIES);
+    assert.equal("host-1" in store.byHost, false);
+    assert.equal("host-7" in store.byHost, false);
+    assert.equal("host-8" in store.byHost, true);
+    assert.equal("host-135" in store.byHost, true);
+
+    // Out-of-range scale values are safely clamped to [0.25, 4.0]
+    const clamped = saveStageDisplayPreferences("host-135", {
+      scaleMode: "custom",
+      customPhysicalScale: 99,
+    });
+    assert.equal(clamped.customPhysicalScale, 4.0);
+  });
+
+  void it("defaults macWinKeymapMode to smart_hybrid, cycles cleanly, and persists across reloads", () => {
+    const store = installMockWindow();
+    const defaults = loadStageShortcutPreferences();
+    assert.equal(defaults.macWinKeymapMode, "smart_hybrid");
+
+    assert.equal(cycleNextMacWinKeymapMode("smart_hybrid"), "direct");
+    assert.equal(cycleNextMacWinKeymapMode("direct"), "swap_cmd_ctrl");
+    assert.equal(cycleNextMacWinKeymapMode("swap_cmd_ctrl"), "smart_hybrid");
+
+    const direct = saveStageShortcutPreferences({ macWinKeymapMode: "direct" });
+    assert.equal(direct.macWinKeymapMode, "direct");
+    assert.equal(loadStageShortcutPreferences().macWinKeymapMode, "direct");
+
+    const swapped = saveStageShortcutPreferences({ macWinKeymapMode: "swap_cmd_ctrl" });
+    assert.equal(swapped.macWinKeymapMode, "swap_cmd_ctrl");
+    assert.equal(loadStageShortcutPreferences().macWinKeymapMode, "swap_cmd_ctrl");
+
+    const backToHybrid = saveStageShortcutPreferences({ macWinKeymapMode: "smart_hybrid" });
+    assert.equal(backToHybrid.macWinKeymapMode, "smart_hybrid");
+
+    // Corrupt stored value safely falls back to "smart_hybrid"
+    store.set("kuku.remote.stagePrefs.v2", JSON.stringify({ macWinKeymapMode: "bogus" }));
+    assert.equal(loadStageShortcutPreferences().macWinKeymapMode, "smart_hybrid");
+  });
+
+  void it("preserves classic_2page & standard defaults for mobile keyboard/IME bar and persists toggles", () => {
+    const store = installMockWindow();
+    const defaults = loadStageShortcutPreferences();
+    assert.equal(defaults.mobilePcKeyboardLayout, "classic_2page");
+    assert.equal(defaults.mobileImeShortcutBarStyle, "standard");
+
+    assert.equal(normalizeMobilePcKeyboardLayout("full_pc"), "full_pc");
+    assert.equal(normalizeMobilePcKeyboardLayout("invalid"), "classic_2page");
+    assert.equal(normalizeMobileImeShortcutBarStyle("termux"), "termux");
+    assert.equal(normalizeMobileImeShortcutBarStyle("invalid"), "standard");
+
+    const updated = saveStageShortcutPreferences({
+      mobilePcKeyboardLayout: "full_pc",
+      mobileImeShortcutBarStyle: "termux",
+    });
+    assert.equal(updated.mobilePcKeyboardLayout, "full_pc");
+    assert.equal(updated.mobileImeShortcutBarStyle, "termux");
+
+    const reloaded = loadStageShortcutPreferences();
+    assert.equal(reloaded.mobilePcKeyboardLayout, "full_pc");
+    assert.equal(reloaded.mobileImeShortcutBarStyle, "termux");
+
+    // Corrupt stored values fall back safely to preserved defaults
+    store.set(
+      "kuku.remote.stagePrefs.v2",
+      JSON.stringify({
+        mobilePcKeyboardLayout: "unknown_layout",
+        mobileImeShortcutBarStyle: 123,
+      })
+    );
+    const fallback = loadStageShortcutPreferences();
+    assert.equal(fallback.mobilePcKeyboardLayout, "classic_2page");
+    assert.equal(fallback.mobileImeShortcutBarStyle, "standard");
+  });
+
+  void it("defaults desktopStageWindowMode to tabs, normalizes safely, and persists across reloads", () => {
+    const store = installMockWindow();
+    const defaults = loadStageShortcutPreferences();
+    assert.equal(defaults.desktopStageWindowMode, "tabs");
+
+    assert.equal(normalizeDesktopStageWindowMode("tabs"), "tabs");
+    assert.equal(normalizeDesktopStageWindowMode("separate"), "separate");
+    assert.equal(normalizeDesktopStageWindowMode("bogus"), "tabs");
+    assert.equal(normalizeDesktopStageWindowMode(null, "separate"), "separate");
+
+    const separate = saveStageShortcutPreferences({ desktopStageWindowMode: "separate" });
+    assert.equal(separate.desktopStageWindowMode, "separate");
+    assert.equal(loadStageShortcutPreferences().desktopStageWindowMode, "separate");
+
+    const backToTabs = saveStageShortcutPreferences({ desktopStageWindowMode: "tabs" });
+    assert.equal(backToTabs.desktopStageWindowMode, "tabs");
+    assert.equal(loadStageShortcutPreferences().desktopStageWindowMode, "tabs");
+
+    // Corrupt stored value safely falls back to "tabs"
+    store.set("kuku.remote.stagePrefs.v2", JSON.stringify({ desktopStageWindowMode: 42 }));
+    assert.equal(loadStageShortcutPreferences().desktopStageWindowMode, "tabs");
+  });
+
+  void it("defaults desktopSeparateStageWindow to true and persists boolean toggles safely", () => {
+    const store = installMockWindow();
+    const initial = loadStageShortcutPreferences();
+    assert.equal(initial.desktopSeparateStageWindow, true);
+
+    const collapsed = saveStageShortcutPreferences({ desktopSeparateStageWindow: false });
+    assert.equal(collapsed.desktopSeparateStageWindow, false);
+    assert.equal(loadStageShortcutPreferences().desktopSeparateStageWindow, false);
+
+    const restored = saveStageShortcutPreferences({ desktopSeparateStageWindow: true });
+    assert.equal(restored.desktopSeparateStageWindow, true);
+    assert.equal(loadStageShortcutPreferences().desktopSeparateStageWindow, true);
+
+    store.set("kuku.remote.stagePrefs.v2", JSON.stringify({ desktopSeparateStageWindow: "nope" }));
+    assert.equal(loadStageShortcutPreferences().desktopSeparateStageWindow, true);
+  });
+
+  void it("defaults clipboardFilePromptEnabled to true and persists boolean toggles safely", () => {
+    const store = installMockWindow();
+    const initial = loadStageShortcutPreferences();
+    assert.equal(initial.clipboardFilePromptEnabled, true);
+
+    const muted = saveStageShortcutPreferences({ clipboardFilePromptEnabled: false });
+    assert.equal(muted.clipboardFilePromptEnabled, false);
+    assert.equal(loadStageShortcutPreferences().clipboardFilePromptEnabled, false);
+
+    const reenabled = saveStageShortcutPreferences({ clipboardFilePromptEnabled: true });
+    assert.equal(reenabled.clipboardFilePromptEnabled, true);
+    assert.equal(loadStageShortcutPreferences().clipboardFilePromptEnabled, true);
+
+    store.set("kuku.remote.stagePrefs.v2", JSON.stringify({ clipboardFilePromptEnabled: 0 }));
+    assert.equal(loadStageShortcutPreferences().clipboardFilePromptEnabled, true);
+  });
+
+  void it("defaults global privacy blackout & auto-lock to false and resolves per-host overrides", () => {
+    const store = installMockWindow();
+    const initial = loadStageShortcutPreferences();
+    assert.equal(initial.defaultPrivacyBlackoutOnConnect, false);
+    assert.equal(initial.defaultLockHostOnDisconnect, false);
+
+    // Per-host false override beats global true, and untouched host follows global defaults.
+    const savedGlobal = saveStageShortcutPreferences({
+      defaultPrivacyBlackoutOnConnect: true,
+      defaultLockHostOnDisconnect: true,
+    });
+    assert.equal(savedGlobal.defaultPrivacyBlackoutOnConnect, true);
+    assert.equal(savedGlobal.defaultLockHostOnDisconnect, true);
+
+    const untouched = resolveHostPrivacyPreferences("host-untouched", savedGlobal);
+    assert.deepEqual(untouched, {
+      blackoutEnabled: true,
+      lockHostOnExit: true,
+      hasBlackoutOverride: false,
+      hasLockOnExitOverride: false,
+    });
+
+    // Partial per-host override on lockHostOnExit keeps blackout following global default.
+    saveHostPrivacyPreference("host-partial", { lockHostOnExit: false }, 1000);
+    const partialResolved = resolveHostPrivacyPreferences("host-partial", savedGlobal);
+    assert.deepEqual(partialResolved, {
+      blackoutEnabled: true,
+      lockHostOnExit: false,
+      hasBlackoutOverride: false,
+      hasLockOnExitOverride: true,
+    });
+
+    // Updating blackout on same host preserves existing lockHostOnExit override.
+    saveHostPrivacyPreference("host-partial", { blackoutEnabled: false }, 2000);
+    const bothOverridden = resolveHostPrivacyPreferences("host-partial", savedGlobal);
+    assert.deepEqual(bothOverridden, {
+      blackoutEnabled: false,
+      lockHostOnExit: false,
+      hasBlackoutOverride: true,
+      hasLockOnExitOverride: true,
+    });
+
+    // Per-host true override beats global false when global defaults are reset off.
+    const offGlobal = saveStageShortcutPreferences({
+      defaultPrivacyBlackoutOnConnect: false,
+      defaultLockHostOnDisconnect: false,
+    });
+    saveHostPrivacyPreference("host-office", { blackoutEnabled: true, lockHostOnExit: true }, 3000);
+    const officeResolved = resolveHostPrivacyPreferences("host-office", offGlobal);
+    assert.deepEqual(officeResolved, {
+      blackoutEnabled: true,
+      lockHostOnExit: true,
+      hasBlackoutOverride: true,
+      hasLockOnExitOverride: true,
+    });
+
+    // Malformed per-host storage falls back cleanly without throwing.
+    store.set(STAGE_PRIVACY_PREFS_STORAGE_KEY, "{broken-json");
+    assert.deepEqual(loadHostPrivacyPreferencesMap(), {});
+  });
+
+  void it("prunes per-host privacy preferences to 128 entries via LRU", () => {
+    installMockWindow();
+    for (let i = 0; i < 135; i++) {
+      saveHostPrivacyPreference(`host-${i}`, { blackoutEnabled: i % 2 === 0 }, i + 1);
+    }
+    const map = loadHostPrivacyPreferencesMap();
+    assert.equal(Object.keys(map).length, 128);
+    assert.equal(map["host-0"], undefined);
+    assert.equal(map["host-6"], undefined);
+    assert.equal(map["host-7"]?.blackoutEnabled, false);
+    assert.equal(map["host-134"]?.blackoutEnabled, true);
+  });
+
+  void it("persists mobile edge shortcuts, auto-hide toolbar, and quick-bar mic toggles safely", () => {
+    // Missing/SSR window falls back cleanly to defaults without throwing
+    const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const prevStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    try {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: undefined,
+      });
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        writable: true,
+        value: undefined,
+      });
+      assert.equal(loadMobileEdgeShortcutsVisible(), true);
+      assert.equal(loadMobileAutoHideToolbar(), false);
+      assert.equal(loadMobileShowMicInQuickBar(), false);
+      assert.equal(saveMobileEdgeShortcutsVisible(false), false);
+      assert.equal(saveMobileAutoHideToolbar(true), true);
+      assert.equal(saveMobileShowMicInQuickBar(true), true);
+    } finally {
+      if (prevWindowDesc) {
+        Object.defineProperty(globalThis, "window", prevWindowDesc);
+      }
+      if (prevStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevStorageDesc);
+      }
+    }
+
+    const store = installMockWindow();
+    assert.equal(loadMobileEdgeShortcutsVisible(), true);
+    assert.equal(loadMobileAutoHideToolbar(), false);
+    assert.equal(loadMobileShowMicInQuickBar(), false);
+
+    assert.equal(saveMobileEdgeShortcutsVisible(false), false);
+    assert.equal(saveMobileAutoHideToolbar(true), true);
+    assert.equal(saveMobileShowMicInQuickBar(true), true);
+
+    assert.equal(loadMobileEdgeShortcutsVisible(), false);
+    assert.equal(loadMobileAutoHideToolbar(), true);
+    assert.equal(loadMobileShowMicInQuickBar(), true);
+
+    const reloaded = loadStageShortcutPreferences();
+    assert.equal(reloaded.mobileEdgeShortcutsVisible, false);
+    assert.equal(reloaded.mobileAutoHideToolbar, true);
+    assert.equal(reloaded.mobileShowMicInQuickBar, true);
+
+    // Corrupt non-boolean values fall back to defaults
+    store.set(
+      "kuku.remote.stagePrefs.v2",
+      JSON.stringify({
+        mobileEdgeShortcutsVisible: "invalid",
+        mobileAutoHideToolbar: 1,
+        mobileShowMicInQuickBar: null,
+      })
+    );
+    assert.equal(loadMobileEdgeShortcutsVisible(), true);
+    assert.equal(loadMobileAutoHideToolbar(), false);
+    assert.equal(loadMobileShowMicInQuickBar(), false);
+  });
+
+  void it("supports cover scaleMode, mobileAutoVddOnAspectMismatch, and preferYuv444 persistence", () => {
+    const store = installMockWindow();
+    assert.equal(normalizeStageScaleMode("cover"), "cover");
+    assert.equal(normalizeStageScaleMode("bogus_mode"), "adaptive");
+
+    assert.equal(loadMobileAutoVddOnAspectMismatch(), false);
+    assert.equal(saveMobileAutoVddOnAspectMismatch(true), true);
+    assert.equal(loadMobileAutoVddOnAspectMismatch(), true);
+    assert.equal(loadStageShortcutPreferences().mobileAutoVddOnAspectMismatch, true);
+
+    assert.equal(loadPreferYuv444("host-yuv"), false);
+    assert.equal(savePreferYuv444(true, "host-yuv"), true);
+    assert.equal(loadPreferYuv444("host-yuv"), true);
+    assert.equal(resolveInitialStageDisplayPrefs("host-yuv").preferYuv444, true);
+
+    saveStageDisplayPreferences("host-cover", { scaleMode: "cover" });
+    assert.equal(resolveInitialStageDisplayPrefs("host-cover").scaleMode, "cover");
+
+    store.set(
+      "kuku.remote.stagePrefs.v2",
+      JSON.stringify({ mobileAutoVddOnAspectMismatch: "not_bool" })
+    );
+    assert.equal(loadMobileAutoVddOnAspectMismatch(), false);
+  });
+});

@@ -1,0 +1,78 @@
+[package]
+name = "kuku-remote-app"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+authors.workspace = true
+description = "KuKu Remote (KuKu远程) 5-platform Tauri 2 client & Android 3-flavor agent/controller"
+
+[lib]
+name = "kuku_remote_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["flavor-full"]
+role-controller = ["kuku-remote-backend/role-controller"]
+role-agent = ["kuku-remote-backend/role-agent"]
+# 1. App-Store Controller flavor (`com.kukuvm.remote`, 0 sensitive permissions)
+flavor-controller = ["role-controller"]
+# 2. Website Lightweight Agent flavor (`com.kukuvm.remote.agent`)
+flavor-agent = ["role-agent"]
+# 3. Website Flagship All-in-One flavor (`com.kukuvm.remote.full`)
+flavor-full = ["role-controller", "role-agent"]
+# 4. Community / third-party self-compiled build: disables official Split OTA auto-pull so custom
+#    source modifications are never overwritten by official UIBundle/CorePatch artifacts.
+community-build = ["kuku-remote-backend/community-build"]
+# Production embedded frontendDist protocol (`tauri://localhost/` instead of `devUrl`)
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+kuku-remote-backend = { path = "../backend", default-features = false }
+kuku-core.workspace = true
+kuku-apk.workspace = true
+kuku-proto.workspace = true
+kuku-remote.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+tauri.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+] }

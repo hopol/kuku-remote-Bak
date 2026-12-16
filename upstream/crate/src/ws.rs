@@ -1,0 +1,2833 @@
+//! Self-contained async RFC 6455 WebSocket framing & pure-Rust TLS (`wss://`) transport for `kuku-remote`.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::net::TcpStream;
+
+const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_WS_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HTTP_HEADER_LINES: usize = 64;
+const MAX_HTTP_HEADER_LINE_BYTES: usize = 8192;
+
+static RUSTLS_CLIENT_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+
+pub(crate) fn rustls_client_config() -> io::Result<Arc<rustls::ClientConfig>> {
+    if let Some(cfg) = RUSTLS_CLIENT_CONFIG.get() {
+        return Ok(cfg.clone());
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::other(format!("TLS protocol config error: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let arc = Arc::new(config);
+    let _ = RUSTLS_CLIENT_CONFIG.set(arc.clone());
+    Ok(arc)
+}
+
+/// Pure-Rust `rustls::ClientConfig` (bundled `webpki-roots` + `ring`, HTTP/1.1 ALPN) for `reqwest`
+/// on Android where `rustls-platform-verifier-android` is not JVM-initialized by Tauri, and for
+/// pooled multi-connection OTA range downloads (clones the shared `ClientConfig` so TLS 1.3 session
+/// tickets resume in 0-RTT across parallel range workers while matching `reqwest`'s HTTP/1.1 codec).
+pub fn rustls_http_client_config() -> io::Result<rustls::ClientConfig> {
+    let mut cfg = (*rustls_client_config()?).clone();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(cfg)
+}
+
+/// Lock-free transport byte counter shared across a relay session's main WebSocket, all striped
+/// `__media_*` / `__raw_*` substreams, and `KRP-UDP` datagrams so clients attest real bytes to
+/// `KuKu Cloud` without adding a single mutex on the 144Hz media path.
+pub struct RelayByteMeter {
+    pub rx_bytes: AtomicU64,
+    pub tx_bytes: AtomicU64,
+    pub active_conns: AtomicU32,
+    pub created_at: Instant,
+}
+
+impl RelayByteMeter {
+    pub fn new() -> Self {
+        Self {
+            rx_bytes: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            active_conns: AtomicU32::new(0),
+            created_at: Instant::now(),
+        }
+    }
+}
+
+impl Default for RelayByteMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct RelayByteMeterGuard {
+    pub meter: Arc<RelayByteMeter>,
+}
+
+impl RelayByteMeterGuard {
+    pub fn new(meter: Arc<RelayByteMeter>) -> Self {
+        meter.active_conns.fetch_add(1, Ordering::Relaxed);
+        Self { meter }
+    }
+}
+
+impl Drop for RelayByteMeterGuard {
+    fn drop(&mut self) {
+        self.meter.active_conns.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+static RELAY_SESSION_METERS: OnceLock<RwLock<HashMap<String, Arc<RelayByteMeter>>>> =
+    OnceLock::new();
+
+fn relay_meter_map() -> &'static RwLock<HashMap<String, Arc<RelayByteMeter>>> {
+    RELAY_SESSION_METERS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn get_or_create_relay_byte_meter(session_id: &str, role: &'static str) -> Arc<RelayByteMeter> {
+    let key = format!("{}:{role}", session_id.trim());
+    if let Ok(g) = relay_meter_map().read()
+        && let Some(m) = g.get(&key)
+    {
+        return Arc::clone(m);
+    }
+    let m = Arc::new(RelayByteMeter::new());
+    if let Ok(mut g) = relay_meter_map().write() {
+        if g.len() >= 512 {
+            g.retain(|_, v| {
+                v.active_conns.load(Ordering::Relaxed) > 0
+                    || v.created_at.elapsed() < Duration::from_secs(30)
+            });
+        }
+        return Arc::clone(g.entry(key).or_insert_with(|| Arc::clone(&m)));
+    }
+    m
+}
+
+pub fn lookup_relay_byte_meter(session_id: &str, role: &'static str) -> Option<Arc<RelayByteMeter>> {
+    let key = format!("{}:{role}", session_id.trim());
+    relay_meter_map()
+        .read()
+        .ok()
+        .and_then(|g| g.get(&key).cloned())
+}
+
+pub fn remove_relay_byte_meter(session_id: &str, role: &'static str) {
+    let key = format!("{}:{role}", session_id.trim());
+    if let Ok(mut g) = relay_meter_map().write() {
+        g.remove(&key);
+    }
+}
+
+/// Extracts `(base_session_id, role)` from `/v1/relay/{sid}[__media_*]?role=controller|host&...`.
+pub fn extract_relay_base_session_and_role(url: &str) -> Option<(String, &'static str)> {
+    let (_, after_prefix) = url.split_once("/v1/relay/")?;
+    let (raw_sid, query) = match after_prefix.split_once('?') {
+        Some((s, q)) => (s, q),
+        None => (after_prefix, ""),
+    };
+    let clean_raw = raw_sid.trim_end_matches('/');
+    if clean_raw.is_empty() {
+        return None;
+    }
+    let (base_sid, _) = kuku_proto::split_relay_substream_sid(clean_raw);
+    let mut role: Option<&'static str> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case("role")
+        {
+            if v.eq_ignore_ascii_case("host") {
+                role = Some("host");
+            } else if v.eq_ignore_ascii_case("controller") {
+                role = Some("controller");
+            }
+        }
+    }
+    Some((base_sid.to_owned(), role?))
+}
+
+/// Unified WebSocket byte stream supporting plain `ws://` TCP, `wss://` TLS, and NAT-punched `udp://` connections.
+pub enum WsStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Udp(crate::udp_stream::UdpReliableStream),
+    Metered {
+        inner: Box<WsStream>,
+        guard: RelayByteMeterGuard,
+    },
+}
+
+impl WsStream {
+    pub fn shared_client_udp(&self) -> Option<Arc<crate::udp_stream::SharedClientUdpTransport>> {
+        match self {
+            WsStream::Udp(u) => u.shared_client_udp(),
+            WsStream::Metered { inner, .. } => inner.shared_client_udp(),
+            _ => None,
+        }
+    }
+
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        match self {
+            WsStream::Plain(tcp) => tcp.peer_addr().ok(),
+            WsStream::Tls(tls) => tls.get_ref().0.peer_addr().ok(),
+            WsStream::Udp(udp) => Some(udp.peer_addr),
+            WsStream::Metered { inner, .. } => inner.peer_addr(),
+        }
+    }
+
+    pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
+        match self {
+            WsStream::Plain(tcp) => tcp.local_addr().ok(),
+            WsStream::Tls(tls) => tls.get_ref().0.local_addr().ok(),
+            WsStream::Udp(udp) => udp.shared_client_udp()?.socket.local_addr().ok(),
+            WsStream::Metered { inner, .. } => inner.local_addr(),
+        }
+    }
+}
+
+impl AsyncRead for WsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            WsStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            WsStream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
+            WsStream::Udp(s) => Pin::new(s).poll_read(cx, buf),
+            WsStream::Metered { inner, guard } => {
+                let before = buf.filled().len();
+                let poll = Pin::new(&mut **inner).poll_read(cx, buf);
+                if matches!(poll, Poll::Ready(Ok(()))) {
+                    let delta = buf.filled().len().saturating_sub(before);
+                    if delta > 0 {
+                        guard.meter.rx_bytes.fetch_add(delta as u64, Ordering::Relaxed);
+                    }
+                }
+                poll
+            }
+        }
+    }
+}
+
+impl AsyncWrite for WsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            WsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            WsStream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            WsStream::Udp(s) => Pin::new(s).poll_write(cx, buf),
+            WsStream::Metered { inner, guard } => {
+                let poll = Pin::new(&mut **inner).poll_write(cx, buf);
+                if let Poll::Ready(Ok(n)) = poll
+                    && n > 0
+                {
+                    guard.meter.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                poll
+            }
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            WsStream::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            WsStream::Tls(s) => Pin::new(&mut **s).poll_write_vectored(cx, bufs),
+            WsStream::Udp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            WsStream::Metered { inner, guard } => {
+                let poll = Pin::new(&mut **inner).poll_write_vectored(cx, bufs);
+                if let Poll::Ready(Ok(n)) = poll
+                    && n > 0
+                {
+                    guard.meter.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                poll
+            }
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            WsStream::Plain(s) => s.is_write_vectored(),
+            WsStream::Tls(s) => s.is_write_vectored(),
+            WsStream::Udp(s) => s.is_write_vectored(),
+            WsStream::Metered { inner, .. } => inner.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            WsStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            WsStream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
+            WsStream::Udp(s) => Pin::new(s).poll_flush(cx),
+            WsStream::Metered { inner, .. } => Pin::new(&mut **inner).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            WsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            WsStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
+            WsStream::Udp(s) => Pin::new(s).poll_shutdown(cx),
+            WsStream::Metered { inner, .. } => Pin::new(&mut **inner).poll_shutdown(cx),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsFrame {
+    Text(String),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(Vec<u8>),
+}
+
+/// Parses an RFC 6455 Close frame payload (`2-byte big-endian code` + optional UTF-8 reason).
+pub fn parse_ws_close_payload(payload: &[u8]) -> Option<(u16, String)> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let code = u16::from_be_bytes([payload[0], payload[1]]);
+    let reason = String::from_utf8_lossy(&payload[2..]).trim().to_owned();
+    Some((code, reason))
+}
+
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+) -> io::Result<usize> {
+    out.clear();
+    let mut total = 0usize;
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let slice = &buf[..=pos];
+            if total + slice.len() > MAX_HTTP_HEADER_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP upgrade header line exceeds limit",
+                ));
+            }
+            let chunk = std::str::from_utf8(slice).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP header")
+            })?;
+            out.push_str(chunk);
+            total += slice.len();
+            reader.consume(pos + 1);
+            return Ok(total);
+        }
+        let len = buf.len();
+        if total + len > MAX_HTTP_HEADER_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP upgrade header line exceeds limit",
+            ));
+        }
+        let chunk = std::str::from_utf8(buf).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP header")
+        })?;
+        out.push_str(chunk);
+        total += len;
+        reader.consume(len);
+    }
+}
+
+/// Performs an HTTP/1.1 WebSocket server upgrade handshake and returns `(request_path, raw_stream)`.
+pub async fn accept_ws_upgrade(stream: TcpStream) -> io::Result<(String, TcpStream)> {
+    let (path, raw, _leftover) = accept_ws_upgrade_with_leftover(stream).await?;
+    Ok((path, raw))
+}
+
+/// Performs an HTTP/1.1 WebSocket server upgrade handshake and returns
+/// `(request_path, raw_stream, pipelined_leftover_bytes)`.
+pub async fn accept_ws_upgrade_with_leftover(
+    stream: TcpStream,
+) -> io::Result<(String, TcpStream, Vec<u8>)> {
+    let (path, raw, leftover, _proxied) =
+        accept_ws_upgrade_with_leftover_and_proxy_check(stream).await?;
+    Ok((path, raw, leftover))
+}
+
+/// Same as [`accept_ws_upgrade_with_leftover`], additionally reporting `has_proxy_headers == true`
+/// when the HTTP Upgrade request carried reverse-proxy forwarding headers (`X-Forwarded-For`,
+/// `X-Real-IP`, `Forwarded`, `Via`, `CF-Connecting-IP`) so `serve_krp_ws_stream` clamps reverse-proxied
+/// sessions to mandatory `DirectCipherMode::Full`.
+pub async fn accept_ws_upgrade_with_leftover_and_proxy_check(
+    stream: TcpStream,
+) -> io::Result<(String, TcpStream, Vec<u8>, bool)> {
+    configure_low_latency_tcp(&stream);
+    accept_ws_upgrade_stream_with_leftover_and_proxy_check(stream).await
+}
+
+/// Generic HTTP/1.1 WebSocket server upgrade over any async byte stream (`TcpStream` or `UdpReliableStream`).
+pub async fn accept_ws_upgrade_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+) -> io::Result<(String, S)> {
+    let (path, raw, _leftover) = accept_ws_upgrade_stream_with_leftover(stream).await?;
+    Ok((path, raw))
+}
+
+/// Generic HTTP/1.1 WebSocket server upgrade returning any pipelined post-header WebSocket frame bytes
+/// buffered inside `BufReader` after `\r\n\r\n` so pre-auth `ClientE2eeInit` frames are never lost.
+pub async fn accept_ws_upgrade_stream_with_leftover<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+) -> io::Result<(String, S, Vec<u8>)> {
+    let (path, raw, leftover, _proxied) =
+        accept_ws_upgrade_stream_with_leftover_and_proxy_check(stream).await?;
+    Ok((path, raw, leftover))
+}
+
+pub async fn accept_ws_upgrade_stream_with_leftover_and_proxy_check<
+    S: AsyncRead + AsyncWrite + Unpin,
+>(
+    stream: S,
+) -> io::Result<(String, S, Vec<u8>, bool)> {
+    let mut reader = BufReader::new(stream);
+    let mut req_line = String::new();
+    let first_n = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_bounded_line(&mut reader, &mut req_line),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket handshake timed out"))??;
+    if first_n == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty HTTP request"));
+    }
+    let path = req_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .to_owned();
+
+    let mut ws_key: Option<String> = None;
+    let mut has_proxy_headers = false;
+    let mut saw_header_end = false;
+    for _ in 0..MAX_HTTP_HEADER_LINES {
+        let mut line = String::new();
+        let n = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_bounded_line(&mut reader, &mut line),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket handshake timed out"))??;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            saw_header_end = true;
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key_trimmed = k.trim();
+            if key_trimmed.eq_ignore_ascii_case("sec-websocket-key") {
+                ws_key = Some(v.trim().to_owned());
+            } else if key_trimmed.eq_ignore_ascii_case("x-forwarded-for")
+                || key_trimmed.eq_ignore_ascii_case("x-real-ip")
+                || key_trimmed.eq_ignore_ascii_case("forwarded")
+                || key_trimmed.eq_ignore_ascii_case("via")
+                || key_trimmed.eq_ignore_ascii_case("cf-connecting-ip")
+            {
+                has_proxy_headers = true;
+            }
+        }
+    }
+    if !saw_header_end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP upgrade header count exceeds limit",
+        ));
+    }
+
+    let leftover = reader.buffer().to_vec();
+    let mut raw = reader.into_inner();
+    let Some(key) = ws_key else {
+        let _ = raw
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "missing Sec-WebSocket-Key"));
+    };
+
+    let accept = compute_ws_accept_key(&key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    raw.write_all(resp.as_bytes()).await?;
+    raw.flush().await?;
+    Ok((path, raw, leftover, has_proxy_headers))
+}
+
+fn strip_port_for_sni(authority: &str) -> &str {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or(authority)
+    } else if authority.matches(':').count() == 1 {
+        authority.split(':').next().unwrap_or(authority)
+    } else {
+        authority
+    }
+}
+
+/// Parses either `host:port`, `ws://host[:port]/path?query`, `wss://host[:port]/path?query`, or `udp://host:port`.
+pub fn parse_ws_endpoint(target: &str, default_path: &str) -> io::Result<(String, String, String)> {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix("udp://") {
+        let (authority, path_and_query) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, default_path),
+        };
+        return Ok((authority.to_owned(), authority.to_owned(), path_and_query.to_owned()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("wss://") {
+        let (authority, path_and_query) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, default_path),
+        };
+        let has_port = if authority.starts_with('[') {
+            authority.contains("]:")
+        } else {
+            authority.contains(':')
+        };
+        let tcp_addr = if has_port {
+            authority.to_owned()
+        } else {
+            format!("{authority}:443")
+        };
+        return Ok((tcp_addr, authority.to_owned(), path_and_query.to_owned()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("ws://") {
+        let (authority, path_and_query) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, default_path),
+        };
+        let has_port = if authority.starts_with('[') {
+            authority.contains("]:")
+        } else {
+            authority.contains(':')
+        };
+        let tcp_addr = if has_port {
+            authority.to_owned()
+        } else {
+            format!("{authority}:80")
+        };
+        return Ok((tcp_addr, authority.to_owned(), path_and_query.to_owned()));
+    }
+    Ok((trimmed.to_owned(), trimmed.to_owned(), default_path.to_owned()))
+}
+
+fn local_ipv6_lan_prefixes() -> Vec<u64> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, Vec<u64>)>> =
+        std::sync::OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        std::sync::Mutex::new((
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(60))
+                .unwrap_or_else(std::time::Instant::now),
+            Vec::new(),
+        ))
+    });
+    if let Ok(mut guard) = lock.lock() {
+        if guard.0.elapsed() < std::time::Duration::from_secs(20) {
+            return guard.1.clone();
+        }
+        let mut prefixes = Vec::new();
+        for raw in crate::discovery::detect_local_lan_ips(0) {
+            if let Ok(sa) = raw.parse::<std::net::SocketAddr>()
+                && let std::net::IpAddr::V6(v6) = sa.ip()
+                && crate::discovery::is_usable_direct_ipv6(v6)
+            {
+                let o = v6.octets();
+                let pfx = u64::from_be_bytes([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]);
+                if !prefixes.contains(&pfx) {
+                    prefixes.push(pfx);
+                }
+            }
+        }
+        *guard = (std::time::Instant::now(), prefixes.clone());
+        return prefixes;
+    }
+    Vec::new()
+}
+
+/// Returns true when the IP belongs to a private/loopback LAN network or shares a local `/64`
+/// IPv6 subnet with this host (eligible for LAN FPS tiers without WAN micro-pacing).
+pub fn is_private_lan_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local() {
+                return true;
+            }
+            if crate::discovery::is_usable_direct_ipv6(*v6) {
+                let o = v6.octets();
+                let pfx = u64::from_be_bytes([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]);
+                return local_ipv6_lan_prefixes().contains(&pfx);
+            }
+            false
+        }
+    }
+}
+
+/// Returns true when `ip` is a non-global IPv4/IPv6 address (loopback, RFC1918 private, link-local
+/// `169.254.0.0/16` / `fe80::/10`, CGNAT `100.64.0.0/10`, `0.0.0.0/8`, multicast/broadcast, IPv6 ULA
+/// `fc00::/7`, unspecified `::`, or IPv4-mapped/compatible IPv6 such as `::ffff:127.0.0.1`) that
+/// MUST NEVER be reached via DNS resolution of a public Official / Community WAN relay domain.
+pub fn is_non_global_relay_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || oct[0] == 0
+                || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_global_relay_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            if segs[..6] == [0, 0, 0, 0, 0, 0] {
+                return true;
+            }
+            let seg0 = segs[0];
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 || v6.is_multicast()
+        }
+    }
+}
+
+/// Returns true when `host` is a DNS domain name (not empty, not `localhost` / `*.localhost`, and
+/// not an IPv4/IPv6 literal).
+pub fn is_domain_hostname(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    !clean.is_empty()
+        && !clean.eq_ignore_ascii_case("localhost")
+        && !clean.to_ascii_lowercase().ends_with(".localhost")
+        && clean.parse::<std::net::IpAddr>().is_err()
+}
+
+static PUBLIC_WAN_RELAY_GUARDS: OnceLock<RwLock<HashMap<String, Instant>>> = OnceLock::new();
+
+fn public_wan_relay_guard_map() -> &'static RwLock<HashMap<String, Instant>> {
+    PUBLIC_WAN_RELAY_GUARDS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Marks an Official / Community WAN relay WebSocket URL (`!is_self_hosted && !cloud_is_local`) so
+/// both the primary `/v1/relay/{sid}` handshake and any spawned `__media_*` lane connections reject
+/// DNS-rebinding resolutions to loopback / RFC1918 / link-local / CGNAT / ULA addresses.
+pub fn mark_public_wan_relay_target(ws_url: &str) {
+    let Ok((tcp_addr, host_hdr, path)) = parse_ws_endpoint(ws_url, "/") else {
+        return;
+    };
+    if !path.starts_with("/v1/relay/") || !is_domain_hostname(strip_port_for_sni(&host_hdr)) {
+        return;
+    }
+    let now = Instant::now();
+    if let Ok(mut g) = public_wan_relay_guard_map().write() {
+        if g.len() >= 512 {
+            g.retain(|_, ts| ts.elapsed() < Duration::from_secs(600));
+        }
+        if let Some((base_sid, role)) = extract_relay_base_session_and_role(ws_url) {
+            g.insert(format!("sid:{base_sid}:{role}"), now);
+        }
+        g.insert(format!("auth:{}", tcp_addr.to_ascii_lowercase()), now);
+    }
+}
+
+/// Returns true if `ws_url` was marked as an Official / Community public WAN relay target whose
+/// DNS resolution must strictly yield global unicast IPs.
+pub fn is_marked_public_wan_relay_target(ws_url: &str) -> bool {
+    let Ok((tcp_addr, host_hdr, path)) = parse_ws_endpoint(ws_url, "/") else {
+        return false;
+    };
+    if !path.starts_with("/v1/relay/") || !is_domain_hostname(strip_port_for_sni(&host_hdr)) {
+        return false;
+    }
+    let Ok(g) = public_wan_relay_guard_map().read() else {
+        return false;
+    };
+    let ttl = Duration::from_secs(600);
+    if let Some((base_sid, role)) = extract_relay_base_session_and_role(ws_url)
+        && let Some(ts) = g.get(&format!("sid:{base_sid}:{role}"))
+        && ts.elapsed() < ttl
+    {
+        return true;
+    }
+    g.get(&format!("auth:{}", tcp_addr.to_ascii_lowercase()))
+        .is_some_and(|ts| ts.elapsed() < ttl)
+}
+
+/// Returns true when `v4` is a real public unicast IPv4 (excluding RFC1918 private LAN, loopback,
+/// link-local, CGNAT/overlay `100.64.0.0/10`, and `198.18.0.0/15` Fake-IP TUN ranges).
+pub fn is_public_unicast_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    !v4.is_private()
+        && !v4.is_loopback()
+        && !v4.is_link_local()
+        && !v4.is_broadcast()
+        && !v4.is_multicast()
+        && !v4.is_unspecified()
+        && o[0] != 0
+        && !(o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+}
+
+pub(crate) fn is_fake_tun_ipv4(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+/// Resolves real public `A` records directly over the physical hardware NIC (`223.5.5.5:53` &
+/// `119.29.29.29:53`) when OS DNS is intercepted by a `198.18.0.0/15` Fake-IP TUN interface,
+/// allowing domestic Cloud/Relay/STUN domains to bypass overseas VPN tunnels while keeping the Fake-IP
+/// fallback intact for genuinely proxy-only destinations.
+pub(crate) async fn resolve_real_ipv4_via_physical_dns(
+    host: &str,
+    port: u16,
+    phys_bind: (std::net::Ipv4Addr, Option<u32>),
+    timeout: Duration,
+) -> Vec<SocketAddr> {
+    let clean = host.trim().trim_end_matches('.');
+    if clean.is_empty() || clean.contains(':') || clean.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Vec::new();
+    }
+    let mut q = Vec::with_capacity(64);
+    let txid: u16 = rand::random();
+    q.extend_from_slice(&txid.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in clean.split('.') {
+        let b = label.as_bytes();
+        if b.is_empty() || b.len() > 63 {
+            return Vec::new();
+        }
+        q.push(b.len() as u8);
+        q.extend_from_slice(b);
+    }
+    q.push(0);
+    q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE = A, QCLASS = IN
+
+    let Ok(s2) = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    ) else {
+        return Vec::new();
+    };
+    let sref = socket2::SockRef::from(&s2);
+    crate::discovery::disable_windows_udp_connreset_raw(&sref);
+    crate::discovery::bind_ipv4_socket_to_interface(&sref, phys_bind.1);
+    let bind_sa = SocketAddr::from((phys_bind.0, 0));
+    if s2.bind(&bind_sa.into()).is_err() {
+        return Vec::new();
+    }
+    let _ = s2.set_nonblocking(true);
+    let std_u: std::net::UdpSocket = s2.into();
+    let Ok(sock) = tokio::net::UdpSocket::from_std(std_u) else {
+        return Vec::new();
+    };
+    for ns in [
+        SocketAddr::from(([223, 5, 5, 5], 53)),
+        SocketAddr::from(([119, 29, 29, 29], 53)),
+        SocketAddr::from(([114, 114, 114, 114], 53)),
+    ] {
+        let _ = sock.send_to(&q, ns).await;
+    }
+
+    let mut buf = [0u8; 512];
+    let Ok(Ok((n, _))) = tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await else {
+        return Vec::new();
+    };
+    if n < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
+        return Vec::new();
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut pos = 12usize;
+    let skip_name = |b: &[u8], mut p: usize| -> Option<usize> {
+        let mut jumps = 0usize;
+        loop {
+            if p >= b.len() || jumps > 16 {
+                return None;
+            }
+            let len = b[p];
+            if len == 0 {
+                return Some(p + 1);
+            }
+            if (len & 0xC0) == 0xC0 {
+                return (p + 2 <= b.len()).then_some(p + 2);
+            }
+            p = p.checked_add(1 + (len as usize))?;
+            jumps += 1;
+        }
+    };
+    for _ in 0..qdcount {
+        let Some(next) = skip_name(&buf[..n], pos) else {
+            return Vec::new();
+        };
+        if next + 4 > n {
+            return Vec::new();
+        }
+        pos = next + 4;
+    }
+    let mut out = Vec::new();
+    for _ in 0..ancount.min(8) {
+        let Some(next) = skip_name(&buf[..n], pos) else {
+            break;
+        };
+        if next + 10 > n {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[next], buf[next + 1]]);
+        let rclass = u16::from_be_bytes([buf[next + 2], buf[next + 3]]);
+        let rdlen = u16::from_be_bytes([buf[next + 8], buf[next + 9]]) as usize;
+        let rdata = next + 10;
+        if rdata + rdlen > n {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            let v4 = std::net::Ipv4Addr::new(
+                buf[rdata],
+                buf[rdata + 1],
+                buf[rdata + 2],
+                buf[rdata + 3],
+            );
+            if is_public_unicast_ipv4(v4) {
+                let sa = SocketAddr::new(std::net::IpAddr::V4(v4), port);
+                if !out.contains(&sa) {
+                    out.push(sa);
+                }
+            }
+        }
+        pos = rdata + rdlen;
+    }
+    out
+}
+
+#[allow(clippy::type_complexity)]
+static DNS_CACHE: OnceLock<RwLock<HashMap<String, (Vec<SocketAddr>, Instant)>>> = OnceLock::new();
+
+/// Clears cached DNS resolutions so reconnects after Windows sleep/wake or NIC switches resolve fresh routes.
+pub fn flush_dns_cache() {
+    if let Some(cache) = DNS_CACHE.get()
+        && let Ok(mut g) = cache.write()
+    {
+        g.clear();
+    }
+}
+
+fn promote_winning_addr(tcp_addr: &str, winner: SocketAddr) {
+    let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(mut g) = cache.write()
+        && let Some((addrs, _)) = g.get_mut(tcp_addr) {
+            if let Some(pos) = addrs.iter().position(|&a| a == winner) {
+                if pos > 0 {
+                    addrs.remove(pos);
+                    addrs.insert(0, winner);
+                }
+            } else {
+                addrs.insert(0, winner);
+            }
+        }
+}
+
+/// Tunes a localhost `127.0.0.1` `frame_ws` socket with `TCP_NODELAY` and `4 MiB` kernel buffers so
+/// Win32 modal window drag/resize loops (`WM_ENTERSIZEMOVE`) never stall or drop the WebView stream.
+pub fn tune_loopback_frame_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let sock_ref = socket2::SockRef::from(stream);
+        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+    }
+}
+
+pub(crate) fn configure_low_latency_tcp(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock_ref = socket2::SockRef::from(stream);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    {
+        use std::os::fd::AsRawFd;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        const KUKU_TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const KUKU_TCP_NOTSENT_LOWAT: libc::c_int = 25;
+        let lowat: libc::c_int = 128 * 1024;
+        unsafe {
+            let _ = libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                KUKU_TCP_NOTSENT_LOWAT,
+                (&raw const lowat).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    if !crate::p2p_config::is_relay_dscp_disabled() {
+        let _ = sock_ref.set_tos_v4(0x88); // DSCP AF41 low-latency WMM AC_VI queue
+    }
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
+    let _ = sock_ref.set_tcp_keepalive(&ka);
+}
+
+fn build_tuned_v4_socket(
+    bind_if: Option<(std::net::Ipv4Addr, Option<u32>)>,
+) -> Option<tokio::net::TcpSocket> {
+    let s = tokio::net::TcpSocket::new_v4().ok()?;
+    let sref = socket2::SockRef::from(&s);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+    }
+    if let Some((local_v4, if_idx)) = bind_if {
+        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+        if s.bind(SocketAddr::new(std::net::IpAddr::V4(local_v4), 0)).is_err() {
+            return None;
+        }
+    }
+    Some(s)
+}
+
+async fn connect_v4_fallback_virtual_or_os(
+    sock_addr: SocketAddr,
+    v4: std::net::Ipv4Addr,
+) -> io::Result<TcpStream> {
+    if let Some(virt_bind) = crate::discovery::find_local_virtual_nic_bind_v4(v4)
+        && let Some(vs) = build_tuned_v4_socket(Some(virt_bind))
+            && let Ok(stream) = vs.connect(sock_addr).await {
+                return Ok(stream);
+            }
+    match build_tuned_v4_socket(None) {
+        Some(os_sock) => match os_sock.connect(sock_addr).await {
+            Ok(stream) => Ok(stream),
+            Err(_) => TcpStream::connect(sock_addr).await,
+        },
+        None => TcpStream::connect(sock_addr).await,
+    }
+}
+
+fn build_tuned_v6_socket(
+    bind_if: Option<(std::net::Ipv6Addr, Option<u32>)>,
+) -> Option<tokio::net::TcpSocket> {
+    let s = tokio::net::TcpSocket::new_v6().ok()?;
+    let sref = socket2::SockRef::from(&s);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+    }
+    if let Some((local_v6, if_idx)) = bind_if {
+        crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+        if s.bind(SocketAddr::new(std::net::IpAddr::V6(local_v6), 0)).is_err() {
+            crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
+            return None;
+        }
+    }
+    Some(s)
+}
+
+async fn connect_v6_fallback_os(sock_addr: SocketAddr) -> io::Result<TcpStream> {
+    match build_tuned_v6_socket(None) {
+        Some(os_sock) => match os_sock.connect(sock_addr).await {
+            Ok(stream) => Ok(stream),
+            Err(_) => TcpStream::connect(sock_addr).await,
+        },
+        None => TcpStream::connect(sock_addr).await,
+    }
+}
+
+const ECMP_RACE_WIDTH_WAN: usize = 2;
+const ECMP_RACE_WIDTH_LAN: usize = 1;
+const ECMP_FAST_PATH_TARGET: Duration = Duration::from_millis(15);
+const ECMP_RERACE_CEILING: Duration = Duration::from_millis(180);
+
+struct RacedSocketGuard<T, F: FnOnce(T)> {
+    inner: Option<T>,
+    on_discard: Option<F>,
+}
+
+impl<T, F: FnOnce(T)> RacedSocketGuard<T, F> {
+    fn new(val: T, on_discard: F) -> Self {
+        Self {
+            inner: Some(val),
+            on_discard: Some(on_discard),
+        }
+    }
+
+    fn take(mut self) -> T {
+        self.on_discard = None;
+        self.inner.take().expect("raced socket guard already taken")
+    }
+}
+
+impl<T, F: FnOnce(T)> Drop for RacedSocketGuard<T, F> {
+    fn drop(&mut self) {
+        if let (Some(val), Some(discard)) = (self.inner.take(), self.on_discard.take()) {
+            discard(val);
+        }
+    }
+}
+
+fn abort_losing_tcp_stream(stream: TcpStream) {
+    let sock_ref = socket2::SockRef::from(&stream);
+    let _ = sock_ref.set_linger(Some(Duration::ZERO));
+    drop(stream);
+}
+
+fn abort_losing_ws_reader(reader: BufReader<WsStream>) {
+    match reader.into_inner() {
+        WsStream::Plain(tcp) => abort_losing_tcp_stream(tcp),
+        WsStream::Tls(tls) => {
+            let (tcp, _) = tls.into_inner();
+            abort_losing_tcp_stream(tcp);
+        }
+        WsStream::Udp(udp) => drop(udp),
+        WsStream::Metered { inner, .. } => abort_losing_ws_reader(BufReader::new(*inner)),
+    }
+}
+
+fn ecmp_race_width_for_ip(ip: &std::net::IpAddr) -> usize {
+    if ip.is_loopback() {
+        1
+    } else if is_private_lan_ip(ip) {
+        ECMP_RACE_WIDTH_LAN
+    } else {
+        // Public WAN IPv4/IPv6, Carrier CGNAT / `100.64.0.0/10` SD-WAN overlays
+        ECMP_RACE_WIDTH_WAN
+    }
+}
+
+/// Native ECMP 5-Tuple Happy Eyeballs Racer (`docs/11` §4.3):
+/// 1. Concurrently launches `width` (`8` on WAN/Overlay, `4` on LAN) independent TCP handshakes so
+///    each socket receives a distinct OS ephemeral source port (`src_port`), hashing across ECMP
+///    backbone/SD-WAN paths simultaneously (`(1 - p_fast)^8` miss rate).
+/// 2. Immediately selects the first socket completing `SYN -> SYN-ACK` and aborts all losing sockets
+///    via `SO_LINGER(0)` (`RST`, zero `TIME_WAIT` accumulation, zero application bytes sent).
+/// 3. If Round-1's winning `SYN-ACK` RTT exceeds `fast_target` (`15ms`) while `< 180ms` (indicating
+///    JIT jitter or unlucky 8/8 slow-path collision), holds `winner_1` as a zero-risk fallback and
+///    runs one bounded Round-2 race (`<= min(rtt_1 - 3ms, 75ms)`) to lock onto a `< 15ms` fast path.
+async fn ecmp_race_with_dialer<T, D, Fut, F>(
+    width: usize,
+    fast_target: Duration,
+    dial: D,
+    discard_loser: F,
+) -> io::Result<(T, Duration)>
+where
+    T: Send + 'static,
+    D: Fn(usize) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = io::Result<T>> + Send + 'static,
+    F: Fn(T) + Clone + Send + Sync + 'static,
+{
+    if width <= 1 {
+        let t0 = Instant::now();
+        let s = dial(0).await?;
+        return Ok((s, t0.elapsed()));
+    }
+
+    let run_round = |round_offset: usize| {
+        let dial_fn = dial.clone();
+        let discard_fn = discard_loser.clone();
+        async move {
+            let mut set: tokio::task::JoinSet<io::Result<(RacedSocketGuard<T, F>, Duration)>> =
+                tokio::task::JoinSet::new();
+            for i in 0..width {
+                let d = dial_fn.clone();
+                let disc = discard_fn.clone();
+                let slot = round_offset + i;
+                set.spawn(async move {
+                    let t0 = Instant::now();
+                    let s = d(slot).await?;
+                    let rtt = t0.elapsed();
+                    Ok((RacedSocketGuard::new(s, disc), rtt))
+                });
+            }
+            let mut last_err: Option<io::Error> = None;
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok((winner_guard, rtt))) => {
+                        set.abort_all();
+                        return Ok((winner_guard, rtt));
+                    }
+                    Ok(Err(e)) => last_err = Some(e),
+                    Err(_) => {}
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::ConnectionRefused, "ECMP TCP race failed")
+            }))
+        }
+    };
+
+    let (winner1_guard, rtt1) = run_round(0).await?;
+    if rtt1 <= fast_target || rtt1 >= ECMP_RERACE_CEILING {
+        return Ok((winner1_guard.take(), rtt1));
+    }
+
+    let rerace_budget = rtt1
+        .saturating_sub(Duration::from_millis(3))
+        .clamp(fast_target, Duration::from_millis(75));
+    match tokio::time::timeout(rerace_budget, run_round(width)).await {
+        Ok(Ok((winner2_guard, rtt2))) if rtt2 < rtt1 => {
+            drop(winner1_guard);
+            Ok((winner2_guard.take(), rtt2))
+        }
+        _ => Ok((winner1_guard.take(), rtt1)),
+    }
+}
+
+/// Connects a single candidate `TcpStream` with pre-SYN `4 MiB` window scaling across macOS, Windows, and Linux:
+/// 1. When `sock_addr` matches a local **physical** NIC (`IP_BOUND_IF` / `IP_UNICAST_IF`), dials the
+///    hardware wire immediately at `t = 0ms` (`<1.5ms` LAN bypass past userspace TUN proxy interfaces);
+/// 2. **Automatic Virtual-NIC Fallback**: if the physical NIC fails or does not complete within
+///    `120ms` (e.g. VLAN isolation or peer reachable only over a virtual overlay / VPN adapter),
+///    concurrently races the virtual NIC / OS routing table so whichever NIC achieves P2P wins!
+static LAST_TUN_BYPASS_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+fn should_log_tun_bypass_warn() -> bool {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let prev = LAST_TUN_BYPASS_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 3_000 {
+        return false;
+    }
+    LAST_TUN_BYPASS_LOG_MS
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
+async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> {
+    let is_explicit_direct = crate::system_proxy::current_user_proxy_settings().mode
+        == crate::system_proxy::NetworkProxyMode::Direct;
+    let tcp = match sock_addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            let (phys_cand, headstart_ms) =
+                if let Some(lan_phys) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
+                    (Some(lan_phys), if is_explicit_direct { 400u64 } else { 120u64 })
+                } else if crate::discovery::should_bypass_tun_for_v4(v4) {
+                    (
+                        crate::discovery::find_primary_physical_egress_v4_if_tun_active(),
+                        if is_explicit_direct { 400u64 } else { 65u64 },
+                    )
+                } else {
+                    (None, 120u64)
+                };
+            if let Some(phys_bind) = phys_cand {
+                if let Some(phys_sock) = build_tuned_v4_socket(Some(phys_bind)) {
+                    let phys_fut = phys_sock.connect(sock_addr);
+                    tokio::pin!(phys_fut);
+                    let headstart = tokio::time::sleep(Duration::from_millis(headstart_ms));
+                    tokio::pin!(headstart);
+                    tokio::select! {
+                        biased;
+                        res = &mut phys_fut => match res {
+                            Ok(stream) => stream,
+                            Err(phys_err) => {
+                                if should_log_tun_bypass_warn() {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "net.tun_bypass",
+                                        &format!("phys_sock connect to {sock_addr} via {:?} failed ({phys_err}); falling back to OS/VPN", phys_bind),
+                                    );
+                                }
+                                connect_v4_fallback_virtual_or_os(sock_addr, v4).await?
+                            }
+                        },
+                        _ = &mut headstart => {
+                            let fb_fut = connect_v4_fallback_virtual_or_os(sock_addr, v4);
+                            tokio::pin!(fb_fut);
+                            tokio::select! {
+                                r1 = &mut phys_fut => match r1 {
+                                    Ok(stream) => stream,
+                                    Err(_) => fb_fut.await?,
+                                },
+                                r2 = &mut fb_fut => match r2 {
+                                    Ok(stream) => {
+                                        if should_log_tun_bypass_warn() {
+                                            kuku_proto::record_diag(
+                                                kuku_proto::DiagLevel::Warn,
+                                                "net.tun_bypass",
+                                                &format!("phys_sock to {sock_addr} exceeded {headstart_ms}ms headstart; OS/VPN fallback won"),
+                                            );
+                                        }
+                                        stream
+                                    }
+                                    Err(_) => phys_fut.await?,
+                                },
+                            }
+                        }
+                    }
+                } else {
+                    connect_v4_fallback_virtual_or_os(sock_addr, v4).await?
+                }
+            } else {
+                connect_v4_fallback_virtual_or_os(sock_addr, v4).await?
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            let phys_v6_cand = if crate::discovery::is_global_unicast_ipv6(v6) {
+                crate::discovery::find_primary_physical_egress_v6_if_tun_active()
+            } else {
+                None
+            };
+            if let Some(phys_bind) = phys_v6_cand
+                && let Some(phys_sock) = build_tuned_v6_socket(Some(phys_bind))
+            {
+                let phys_fut = phys_sock.connect(sock_addr);
+                tokio::pin!(phys_fut);
+                let headstart = tokio::time::sleep(Duration::from_millis(if is_explicit_direct {
+                    400
+                } else {
+                    65
+                }));
+                tokio::pin!(headstart);
+                tokio::select! {
+                    biased;
+                    res = &mut phys_fut => match res {
+                        Ok(stream) => stream,
+                        Err(_) => connect_v6_fallback_os(sock_addr).await?,
+                    },
+                    _ = &mut headstart => {
+                        let fb_fut = connect_v6_fallback_os(sock_addr);
+                        tokio::pin!(fb_fut);
+                        tokio::select! {
+                            r1 = &mut phys_fut => match r1 {
+                                Ok(stream) => stream,
+                                Err(_) => fb_fut.await?,
+                            },
+                            r2 = &mut fb_fut => match r2 {
+                                Ok(stream) => stream,
+                                Err(_) => phys_fut.await?,
+                            },
+                        }
+                    }
+                }
+            } else {
+                connect_v6_fallback_os(sock_addr).await?
+            }
+        }
+    };
+    configure_low_latency_tcp(&tcp);
+    Ok(tcp)
+}
+
+async fn connect_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> {
+    let width = ecmp_race_width_for_ip(&sock_addr.ip());
+    let (stream, _) = ecmp_race_with_dialer(
+        width,
+        ECMP_FAST_PATH_TARGET,
+        move |_| connect_single_tuned_tcp_addr(sock_addr),
+        abort_losing_tcp_stream,
+    )
+    .await?;
+    Ok(stream)
+}
+
+/// Fast 8-byte word XOR for RFC 6455 WebSocket payload masking/unmasking (~8x faster on video frames).
+#[inline]
+pub(crate) fn xor_mask_in_place(data: &mut [u8], mask: [u8; 4]) {
+    let mask64 = u64::from_ne_bytes([
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ]);
+    let (chunks, rem) = data.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        *chunk = (w ^ mask64).to_ne_bytes();
+    }
+    for (i, b) in rem.iter_mut().enumerate() {
+        *b ^= mask[i & 3];
+    }
+}
+
+/// Resolves `tcp_addr` (120s cached with winning-IP promotion) and races IPv4/IPv6 candidates
+/// concurrently (Happy Eyeballs) so dead addresses never stall connection setup sequentially.
+/// When `reject_non_global_dns` is `true` and `tcp_addr` is a domain name, filters out all
+/// non-global resolved IPs to defeat DNS-rebinding SSRF from untrusted community relay domains.
+async fn fast_tcp_connect_opts(
+    tcp_addr: &str,
+    timeout: Duration,
+    reject_non_global_dns: bool,
+) -> io::Result<TcpStream> {
+    if let Ok(sock_addr) = tcp_addr.parse::<SocketAddr>() {
+        let tcp = tokio::time::timeout(timeout, connect_tuned_tcp_addr(sock_addr))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket TCP connect timed out"))??;
+        return Ok(tcp);
+    }
+
+    let host_only = tcp_addr
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(tcp_addr);
+    let enforce_global_dns = reject_non_global_dns && is_domain_hostname(host_only);
+
+    let is_explicit_direct = crate::system_proxy::current_user_proxy_settings().mode
+        == crate::system_proxy::NetworkProxyMode::Direct;
+    let cached_addrs = DNS_CACHE
+        .get_or_init(|| RwLock::new(HashMap::new()))
+        .read()
+        .ok()
+        .and_then(|g| {
+            g.get(tcp_addr)
+                .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(120))
+                .map(|(addrs, _)| addrs.clone())
+        })
+        .filter(|addrs| {
+            !(is_explicit_direct
+                && addrs.iter().all(|a| is_fake_tun_ipv4(a.ip()))
+                && crate::discovery::find_primary_physical_egress_v4_if_tun_active().is_some())
+        });
+
+    let addrs = if let Some(list) = cached_addrs {
+        if is_explicit_direct && list.iter().any(|a| a.is_ipv4() && !is_fake_tun_ipv4(a.ip())) {
+            list.into_iter()
+                .filter(|a| !is_fake_tun_ipv4(a.ip()))
+                .collect()
+        } else {
+            list
+        }
+    } else {
+        let lookup = tokio::time::timeout(timeout, tokio::net::lookup_host(tcp_addr))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))??;
+        let resolved: Vec<SocketAddr> = lookup.collect();
+        if resolved.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no resolved addresses for {tcp_addr}"),
+            ));
+        }
+        // Interleave IPv4 & IPv6 candidates per RFC 8305 Happy Eyeballs v2 (`[v4_0, v6_0, v4_1, v6_1, ...]`,
+        // starting with IPv4 first to avoid broken IPv6 blackholes while ensuring `take(6)` never
+        // starves IPv6 behind 6+ CDN IPv4 `A` records!).
+        let mut v4_list = Vec::new();
+        let mut v6_list = Vec::new();
+        for sa in resolved {
+            if sa.is_ipv4() {
+                v4_list.push(sa);
+            } else {
+                v6_list.push(sa);
+            }
+        }
+        let mut interleaved = Vec::with_capacity(v4_list.len() + v6_list.len());
+        let mut i4 = v4_list.into_iter();
+        let mut i6 = v6_list.into_iter();
+        loop {
+            let a4 = i4.next();
+            let a6 = i6.next();
+            if a4.is_none() && a6.is_none() {
+                break;
+            }
+            if let Some(v4) = a4 {
+                interleaved.push(v4);
+            }
+            if let Some(v6) = a6 {
+                interleaved.push(v6);
+            }
+        }
+        let mut resolved = interleaved;
+        // If OS DNS returned a `198.18.0.0/15` Fake-IP TUN address, query real public `A`
+        // records over the physical NIC (`223.5.5.5` / `119.29.29.29`) and try real direct IPs first
+        // while keeping the Fake-IP fallback for genuinely blocked/overseas domains (unless Direct
+        // proxy mode explicitly requires bypassing TUN when real IPv4s succeeded)!
+        if resolved.iter().any(|a| is_fake_tun_ipv4(a.ip()))
+            && let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+            && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
+            && let Ok(port_num) = port_part.parse::<u16>()
+        {
+            let real_v4s = resolve_real_ipv4_via_physical_dns(
+                host_part,
+                port_num,
+                phys_bind,
+                Duration::from_millis(if is_explicit_direct { 400 } else { 220 }),
+            )
+            .await;
+            if !real_v4s.is_empty() {
+                let mut merged = real_v4s;
+                for orig in resolved {
+                    if is_explicit_direct && is_fake_tun_ipv4(orig.ip()) {
+                        continue;
+                    }
+                    if !merged.contains(&orig) {
+                        merged.push(orig);
+                    }
+                }
+                resolved = merged;
+            }
+        }
+        if is_explicit_direct
+            && resolved
+                .iter()
+                .any(|a| a.is_ipv4() && !is_fake_tun_ipv4(a.ip()))
+        {
+            resolved.retain(|a| !is_fake_tun_ipv4(a.ip()));
+        }
+        let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(mut g) = cache.write() {
+            if g.len() > 256 {
+                g.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(120));
+            }
+            g.insert(tcp_addr.to_owned(), (resolved.clone(), Instant::now()));
+        }
+        resolved
+    };
+
+    let addrs = if enforce_global_dns {
+        let filtered: Vec<SocketAddr> = addrs
+            .into_iter()
+            .filter(|sa| !is_non_global_relay_ip(sa.ip()))
+            .collect();
+        if filtered.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("blocked non-global DNS resolution for public relay {tcp_addr}"),
+            ));
+        }
+        filtered
+    } else {
+        addrs
+    };
+
+    let addr_key = tcp_addr.to_owned();
+    tokio::time::timeout(timeout, async move {
+        #[allow(clippy::type_complexity)]
+        let mut set: tokio::task::JoinSet<(
+            SocketAddr,
+            io::Result<RacedSocketGuard<TcpStream, fn(TcpStream)>>,
+        )> = tokio::task::JoinSet::new();
+        let spawn_guarded = |set: &mut tokio::task::JoinSet<_>, target: SocketAddr| {
+            set.spawn(async move {
+                let res = connect_tuned_tcp_addr(target)
+                    .await
+                    .map(|s| RacedSocketGuard::new(s, abort_losing_tcp_stream as fn(TcpStream)));
+                (target, res)
+            });
+        };
+        let mut iter = addrs.into_iter().take(6);
+        if let Some(first) = iter.next() {
+            spawn_guarded(&mut set, first);
+        }
+        let rest: Vec<SocketAddr> = iter.collect();
+        if !rest.is_empty() {
+            // Brief 25ms head-start for primary/winning address, then race all remaining candidates concurrently.
+            let stagger = tokio::time::sleep(Duration::from_millis(25));
+            tokio::pin!(stagger);
+            let mut rest_launched = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    joined = set.join_next(), if !set.is_empty() => {
+                        if let Some(Ok((winner, Ok(stream_guard)))) = joined {
+                            set.abort_all();
+                            promote_winning_addr(&addr_key, winner);
+                            return Ok(stream_guard.take());
+                        }
+                        if !rest_launched {
+                            rest_launched = true;
+                            for addr in &rest {
+                                spawn_guarded(&mut set, *addr);
+                            }
+                        } else if set.is_empty() {
+                            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "all resolved endpoints unreachable"));
+                        }
+                    }
+                    _ = &mut stagger, if !rest_launched => {
+                        rest_launched = true;
+                        for addr in &rest {
+                            spawn_guarded(&mut set, *addr);
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok((winner, Ok(stream_guard))) = res {
+                set.abort_all();
+                promote_winning_addr(&addr_key, winner);
+                return Ok(stream_guard.take());
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::ConnectionRefused, "TCP connect failed"))
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket TCP connect timed out"))?
+}
+
+/// Performs an HTTP/1.1 WebSocket client upgrade handshake (with native TLS for `wss://`).
+pub async fn client_ws_connect(addr_or_ws_url: &str, default_path: &str) -> io::Result<(WsStream, Vec<u8>)> {
+    let (stream, leftover, _caps) =
+        client_ws_connect_with_caps(addr_or_ws_url, default_path).await?;
+    Ok((stream, leftover))
+}
+
+type WsUpgrade = (WsStream, Vec<u8>, Option<kuku_proto::RelayTransportCapabilities>);
+
+/// Performs a WebSocket client upgrade and returns optional `X-KuKu-Relay-Caps` capabilities
+/// advertised by v0.1.9+ Official & Self-Hosted relays in 0 extra RTT!
+pub async fn client_ws_connect_with_caps(
+    addr_or_ws_url: &str,
+    default_path: &str,
+) -> io::Result<WsUpgrade> {
+    client_ws_connect_with_route(addr_or_ws_url, default_path, false)
+        .await
+        .map(|(upgrade, _)| upgrade)
+}
+
+/// Connects to an Official / Community public WAN relay WebSocket endpoint while strictly blocking
+/// DNS-rebinding resolutions of domain names to private/loopback/link-local/CGNAT/ULA addresses.
+pub async fn client_ws_connect_public_wan_relay(
+    addr_or_ws_url: &str,
+    default_path: &str,
+) -> io::Result<WsUpgrade> {
+    client_ws_connect_with_route(addr_or_ws_url, default_path, true)
+        .await
+        .map(|(upgrade, _)| upgrade)
+}
+
+fn split_host_and_port(tcp_addr: &str) -> Option<(String, u16)> {
+    let trimmed = tcp_addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, after) = rest.split_once("]:")?;
+        let port = after.parse::<u16>().ok()?;
+        return Some((host.to_owned(), port));
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    Some((host.to_owned(), port))
+}
+
+fn is_lan_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty()
+        || clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean.ends_with(".local")
+    {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return is_private_lan_ip(&ip);
+    }
+    // Single-label hostnames (no dot and not an IPv6 literal) belong to local LAN/intranet.
+    !clean.contains('.') && !clean.contains(':')
+}
+
+async fn handshake_tls_ws_stream(tcp: TcpStream, host_hdr: &str) -> io::Result<WsStream> {
+    let tls_cfg = rustls_client_config()?;
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+    let sni_host = strip_port_for_sni(host_hdr).to_owned();
+    let server_name = ServerName::try_from(sni_host).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host: {e}"))
+    })?;
+    let tls_stream = tokio::time::timeout(
+        Duration::from_secs(6),
+        Box::pin(connector.connect(server_name, tcp)),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WSS TLS handshake timed out"))?
+    .map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            format!("TLS handshake failed: {e}"),
+        )
+    })?;
+    Ok(WsStream::Tls(Box::new(tls_stream)))
+}
+
+/// Opens a raw TCP tunnel to `target_host:target_port` through an HTTP/1.1 `CONNECT` proxy.
+/// Reads response headers byte-by-byte up to `\r\n\r\n` (max 8 KiB) so zero post-header bytes
+/// (such as TLS ServerHello or WebSocket frames) are ever consumed or lost.
+pub async fn connect_via_http_proxy(
+    proxy_host: &str,
+    proxy_port: u16,
+    proxy_auth: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    use tokio::io::AsyncReadExt as _;
+
+    const MAX_CONNECT_HEADER_BYTES: usize = 8192;
+
+    let clean_proxy_host = proxy_host.trim().trim_matches(['[', ']']);
+    if clean_proxy_host.is_empty() || proxy_port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid HTTP proxy endpoint",
+        ));
+    }
+    let proxy_addr = if clean_proxy_host.contains(':') {
+        format!("[{clean_proxy_host}]:{proxy_port}")
+    } else {
+        format!("{clean_proxy_host}:{proxy_port}")
+    };
+
+    let clean_target_host = target_host.trim().trim_matches(['[', ']']);
+    if clean_target_host.is_empty()
+        || target_port == 0
+        || clean_target_host
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid target host for HTTP CONNECT",
+        ));
+    }
+    let target_authority = if clean_target_host.contains(':') {
+        format!("[{clean_target_host}]:{target_port}")
+    } else {
+        format!("{clean_target_host}:{target_port}")
+    };
+
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(&proxy_addr))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("HTTP proxy TCP connect timed out ({proxy_addr})"),
+            )
+        })?
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("HTTP proxy TCP connect failed ({proxy_addr}): {e}"),
+            )
+        })?;
+    let _ = stream.set_nodelay(true);
+
+    let mut req = format!(
+        "CONNECT {target_authority} HTTP/1.1\r\n\
+         Host: {target_authority}\r\n"
+    );
+    if let Some(auth) = proxy_auth {
+        let clean_auth = auth.trim();
+        if !clean_auth.is_empty() && !clean_auth.bytes().any(|b| b == b'\r' || b == b'\n') {
+            req.push_str("Proxy-Authorization: ");
+            req.push_str(clean_auth);
+            req.push_str("\r\n");
+        }
+    }
+    req.push_str("Proxy-Connection: Keep-Alive\r\n\r\n");
+
+    tokio::time::timeout(timeout, async {
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP proxy CONNECT write timed out"))??;
+
+    let mut header_buf = Vec::with_capacity(256);
+    tokio::time::timeout(timeout, async {
+        let mut b = [0u8; 1];
+        while header_buf.len() < MAX_CONNECT_HEADER_BYTES {
+            let n = stream.read(&mut b).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "HTTP proxy closed connection before CONNECT response completed",
+                ));
+            }
+            header_buf.push(b[0]);
+            if header_buf.ends_with(b"\r\n\r\n") {
+                return Ok(());
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP proxy CONNECT response headers exceed 8 KiB",
+        ))
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "HTTP proxy CONNECT response timed out",
+        )
+    })??;
+
+    let header_str = String::from_utf8_lossy(&header_buf);
+    let status_line = header_str.lines().next().unwrap_or("").trim();
+    let mut parts = status_line.split_whitespace();
+    let http_ver = parts.next().unwrap_or("");
+    let status_code = parts.next().unwrap_or("");
+    if !http_ver.starts_with("HTTP/1.") || status_code != "200" {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("HTTP proxy CONNECT rejected for {target_authority}: {status_line}"),
+        ));
+    }
+
+    Ok(stream)
+}
+
+/// Returns the upgrade and whether the winning connection used HTTP CONNECT.
+pub(crate) async fn client_ws_connect_with_route(
+    addr_or_ws_url: &str,
+    default_path: &str,
+    force_public_wan_relay: bool,
+) -> io::Result<(WsUpgrade, bool)> {
+    // Heap-box WebSocket + rustls handshake state machine so callers (including Android's 1 MiB
+    // JVM WebView IPC thread) hold a tiny pointer rather than an unboxed TLS state machine.
+    Box::pin(async move {
+        let trimmed_target = addr_or_ws_url.trim();
+        let use_udp = trimmed_target.starts_with("udp://");
+        let use_tls = trimmed_target.starts_with("wss://");
+        let (tcp_addr, host_hdr, path) = parse_ws_endpoint(addr_or_ws_url, default_path)?;
+        let reject_non_global_dns =
+            force_public_wan_relay || is_marked_public_wan_relay_target(trimmed_target);
+
+        let (stream, via_proxy) = if use_udp {
+            let peer_sock = tcp_addr.parse::<SocketAddr>().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid UDP endpoint {tcp_addr}: {e}"),
+                )
+            })?;
+            let udp_s = crate::udp_stream::connect_udp_reliable_stream(
+                peer_sock,
+                Duration::from_millis(2200),
+            )
+            .await?;
+            (WsStream::Udp(udp_s), false)
+        } else {
+            let is_control_plane =
+                !force_public_wan_relay && crate::system_proxy::is_control_plane_ws_path(&path);
+            let user_proxy_mode = crate::system_proxy::current_user_proxy_settings().mode;
+            let custom_proxy_first =
+                if user_proxy_mode == crate::system_proxy::NetworkProxyMode::Custom
+                    && let Some((target_host, target_port)) = split_host_and_port(&tcp_addr)
+                    && !is_lan_host(&target_host)
+                {
+                    crate::system_proxy::resolve_connect_proxy_for_ws(
+                        &target_host,
+                        target_port,
+                        use_tls,
+                        is_control_plane,
+                    )
+                    .map(|(ph, pp, pa)| (target_host, target_port, ph, pp, pa))
+                } else {
+                    None
+                };
+
+            if let Some((target_host, target_port, proxy_host, proxy_port, proxy_auth)) =
+                custom_proxy_first
+            {
+                let tunneled_tcp = connect_via_http_proxy(
+                    &proxy_host,
+                    proxy_port,
+                    proxy_auth.as_deref(),
+                    &target_host,
+                    target_port,
+                    Duration::from_secs(6),
+                )
+                .await?;
+                let proxied = if use_tls {
+                    handshake_tls_ws_stream(tunneled_tcp, &host_hdr).await?
+                } else {
+                    WsStream::Plain(tunneled_tcp)
+                };
+                tracing::info!(
+                    target_host = %target_host,
+                    target_port,
+                    proxy_host = %proxy_host,
+                    proxy_port,
+                    use_tls,
+                    is_control_plane,
+                    "WAN WebSocket connected via custom HTTP proxy CONNECT"
+                );
+                (proxied, true)
+            } else {
+                let direct_result: io::Result<WsStream> = async {
+                    let tcp = fast_tcp_connect_opts(
+                        &tcp_addr,
+                        Duration::from_secs(6),
+                        reject_non_global_dns,
+                    )
+                    .await?;
+                    if use_tls {
+                        handshake_tls_ws_stream(tcp, &host_hdr).await
+                    } else {
+                        Ok(WsStream::Plain(tcp))
+                    }
+                }
+                .await;
+
+                match direct_result {
+                    Ok(s) => (s, false),
+                    Err(direct_err) => {
+                        // Never bypass DNS-rebinding security rejections via HTTP proxy fallback.
+                        if direct_err.kind() == io::ErrorKind::PermissionDenied {
+                            return Err(direct_err);
+                        }
+                        if let Some((target_host, target_port)) = split_host_and_port(&tcp_addr)
+                            && !is_lan_host(&target_host)
+                        {
+                            crate::system_proxy::invalidate_cache();
+                            if let Some((proxy_host, proxy_port, proxy_auth)) =
+                                crate::system_proxy::resolve_connect_proxy_for_ws(
+                                    &target_host,
+                                    target_port,
+                                    use_tls,
+                                    is_control_plane,
+                                )
+                            {
+                                match connect_via_http_proxy(
+                                    &proxy_host,
+                                    proxy_port,
+                                    proxy_auth.as_deref(),
+                                    &target_host,
+                                    target_port,
+                                    Duration::from_secs(6),
+                                )
+                                .await
+                                {
+                                    Ok(tunneled_tcp) => {
+                                        let proxied = if use_tls {
+                                            handshake_tls_ws_stream(tunneled_tcp, &host_hdr).await?
+                                        } else {
+                                            WsStream::Plain(tunneled_tcp)
+                                        };
+                                        tracing::info!(
+                                            target_host = %target_host,
+                                            target_port,
+                                            proxy_host = %proxy_host,
+                                            proxy_port,
+                                            use_tls,
+                                            is_control_plane,
+                                            "WAN WebSocket connected via system HTTP proxy CONNECT fallback"
+                                        );
+                                        (proxied, true)
+                                    }
+                                    Err(proxy_err) => {
+                                        tracing::warn!(
+                                            target_host = %target_host,
+                                            target_port,
+                                            proxy_host = %proxy_host,
+                                            proxy_port,
+                                            direct_error = %direct_err,
+                                            proxy_error = %proxy_err,
+                                            "WAN WebSocket direct and system HTTP proxy CONNECT fallback both failed"
+                                        );
+                                        return Err(direct_err);
+                                    }
+                                }
+                            } else {
+                                return Err(direct_err);
+                            }
+                        } else {
+                            return Err(direct_err);
+                        }
+                    }
+                }
+            }
+        };
+
+        let nonce_bytes = uuid::Uuid::new_v4().into_bytes();
+        let key = base64_encode(&nonce_bytes);
+        let expected_accept = compute_ws_accept_key(&key);
+
+        let ua_ver = kuku_proto::app_display_version();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {host_hdr}\r\n\
+             User-Agent: KuKuRemote/{ua_ver}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {key}\r\n\r\n"
+        );
+
+        let mut reader_guard = RacedSocketGuard::new(
+            BufReader::new(stream),
+            abort_losing_ws_reader as fn(BufReader<WsStream>),
+        );
+        let reader = reader_guard.inner.as_mut().expect("ws reader guard active");
+        reader.get_mut().write_all(req.as_bytes()).await?;
+        reader.get_mut().flush().await?;
+
+        let mut status_line = String::new();
+        let status_n = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_bounded_line(reader, &mut status_line),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "WebSocket upgrade response timeout",
+            )
+        })??;
+        if status_n == 0 || !status_line.contains("101") {
+            let trimmed_status = status_line.trim();
+            let err_msg = if status_n == 0 || trimmed_status.is_empty() {
+                "WebSocket upgrade rejected (connection closed by host before HTTP response)"
+                    .to_owned()
+            } else {
+                format!("WebSocket upgrade rejected: {trimmed_status}")
+            };
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, err_msg));
+        }
+
+        let mut got_accept = None;
+        let mut relay_caps: Option<kuku_proto::RelayTransportCapabilities> = None;
+        let mut saw_header_end = false;
+        for _ in 0..MAX_HTTP_HEADER_LINES {
+            let mut line = String::new();
+            let n = tokio::time::timeout(
+                Duration::from_secs(10),
+                read_bounded_line(reader, &mut line),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket header timeout"))??;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                saw_header_end = true;
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let k_trim = k.trim();
+                if k_trim.eq_ignore_ascii_case("sec-websocket-accept") {
+                    got_accept = Some(v.trim().to_owned());
+                } else if k_trim.eq_ignore_ascii_case("x-kuku-relay-caps") {
+                    relay_caps =
+                        serde_json::from_str::<kuku_proto::RelayTransportCapabilities>(v.trim())
+                            .ok();
+                }
+            }
+        }
+        if !saw_header_end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WebSocket response header count exceeds limit",
+            ));
+        }
+
+        if got_accept.as_deref() != Some(expected_accept.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Sec-WebSocket-Accept mismatch",
+            ));
+        }
+
+        let finished_reader = reader_guard.take();
+        let leftover = finished_reader.buffer().to_vec();
+        let raw = finished_reader.into_inner();
+        let stream = if let Some((base_sid, role)) =
+            extract_relay_base_session_and_role(trimmed_target)
+            && let Some(meter) = lookup_relay_byte_meter(&base_sid, role)
+        {
+            if !leftover.is_empty() {
+                meter
+                    .rx_bytes
+                    .fetch_add(leftover.len() as u64, Ordering::Relaxed);
+            }
+            WsStream::Metered {
+                inner: Box::new(raw),
+                guard: RelayByteMeterGuard::new(meter),
+            }
+        } else {
+            raw
+        };
+        Ok(((stream, leftover, relay_caps), via_proxy))
+    })
+    .await
+}
+
+/// Writes an unmasked server-to-client WebSocket frame or CSPRNG-masked client-to-server frame.
+pub async fn write_ws_frame<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+    mask_client: bool,
+) -> io::Result<()> {
+    let mut header = [0u8; 14];
+    header[0] = 0x80 | (opcode & 0x0f);
+    let mask_bit = if mask_client { 0x80u8 } else { 0x00u8 };
+    let mut hdr_len = if payload.len() < 126 {
+        header[1] = mask_bit | (payload.len() as u8);
+        2
+    } else if payload.len() <= u16::MAX as usize {
+        header[1] = mask_bit | 126;
+        header[2..4].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        4
+    } else {
+        header[1] = mask_bit | 127;
+        header[2..10].copy_from_slice(&(payload.len() as u64).to_be_bytes());
+        10
+    };
+
+    if mask_client {
+        let mask: [u8; 4] = rand::random();
+        header[hdr_len..hdr_len + 4].copy_from_slice(&mask);
+        hdr_len += 4;
+        let mut frame = Vec::with_capacity(hdr_len + payload.len());
+        frame.extend_from_slice(&header[..hdr_len]);
+        let payload_start = frame.len();
+        frame.extend_from_slice(payload);
+        xor_mask_in_place(&mut frame[payload_start..], mask);
+        writer.write_all(&frame).await?;
+    } else if payload.len() <= 256 * 1024 {
+        let mut frame = Vec::with_capacity(hdr_len + payload.len());
+        frame.extend_from_slice(&header[..hdr_len]);
+        frame.extend_from_slice(payload);
+        writer.write_all(&frame).await?;
+    } else {
+        writer.write_all(&header[..hdr_len]).await?;
+        writer.write_all(payload).await?;
+    }
+    writer.flush().await
+}
+
+/// Writes a split `[head, tail]` WebSocket frame using zero-copy vectored `IoSlice` I/O on unmasked
+/// Direct server->client streams (`mask_client == false`) and a single combined allocation on
+/// client-masked streams (`mask_client == true`).
+pub async fn write_ws_frame_split<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    head: &[u8],
+    tail: &[u8],
+    mask_client: bool,
+) -> io::Result<()> {
+    let total_len = head.len() + tail.len();
+    if mask_client {
+        let mut ws_hdr = [0u8; 14];
+        ws_hdr[0] = 0x80 | (opcode & 0x0f);
+        let base_len = if total_len < 126 {
+            ws_hdr[1] = 0x80 | (total_len as u8);
+            2
+        } else if total_len <= u16::MAX as usize {
+            ws_hdr[1] = 0x80 | 126;
+            ws_hdr[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            4
+        } else {
+            ws_hdr[1] = 0x80 | 127;
+            ws_hdr[2..10].copy_from_slice(&(total_len as u64).to_be_bytes());
+            10
+        };
+        let mask: [u8; 4] = rand::random();
+        ws_hdr[base_len..base_len + 4].copy_from_slice(&mask);
+        let hdr_len = base_len + 4;
+        let mut frame = Vec::with_capacity(hdr_len + total_len);
+        frame.extend_from_slice(&ws_hdr[..hdr_len]);
+        let payload_start = frame.len();
+        frame.extend_from_slice(head);
+        frame.extend_from_slice(tail);
+        xor_mask_in_place(&mut frame[payload_start..], mask);
+        writer.write_all(&frame).await?;
+        return writer.flush().await;
+    }
+
+    let mut ws_hdr = [0u8; 10];
+    ws_hdr[0] = 0x80 | (opcode & 0x0f);
+    let ws_hdr_len = if total_len < 126 {
+        ws_hdr[1] = total_len as u8;
+        2
+    } else if total_len <= u16::MAX as usize {
+        ws_hdr[1] = 126;
+        ws_hdr[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        4
+    } else {
+        ws_hdr[1] = 127;
+        ws_hdr[2..10].copy_from_slice(&(total_len as u64).to_be_bytes());
+        10
+    };
+
+    let mut s0 = &ws_hdr[..ws_hdr_len];
+    let mut s1 = head;
+    let mut s2 = tail;
+    while !s0.is_empty() || !s1.is_empty() || !s2.is_empty() {
+        let mut slices = [
+            io::IoSlice::new(&[]),
+            io::IoSlice::new(&[]),
+            io::IoSlice::new(&[]),
+        ];
+        let mut count = 0usize;
+        if !s0.is_empty() {
+            slices[count] = io::IoSlice::new(s0);
+            count += 1;
+        }
+        if !s1.is_empty() {
+            slices[count] = io::IoSlice::new(s1);
+            count += 1;
+        }
+        if !s2.is_empty() {
+            slices[count] = io::IoSlice::new(s2);
+            count += 1;
+        }
+        let written = writer.write_vectored(&slices[..count]).await?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write vectored WebSocket frame",
+            ));
+        }
+        let mut rem = written;
+        if rem > 0 && !s0.is_empty() {
+            let take = rem.min(s0.len());
+            s0 = &s0[take..];
+            rem -= take;
+        }
+        if rem > 0 && !s1.is_empty() {
+            let take = rem.min(s1.len());
+            s1 = &s1[take..];
+            rem -= take;
+        }
+        if rem > 0 && !s2.is_empty() {
+            let take = rem.min(s2.len());
+            s2 = &s2[take..];
+        }
+    }
+    writer.flush().await
+}
+
+/// Attempts to decode one complete WebSocket frame from `buf`, draining consumed bytes.
+/// Supports fragmented continuation frames (`!fin` + `opcode == 0x0`) when all fragments are in `buf`.
+pub fn try_pop_ws_frame(buf: &mut Vec<u8>) -> io::Result<Option<WsFrame>> {
+    let mut frag = None;
+    try_pop_ws_frame_stateful(buf, &mut frag)
+}
+
+/// Stateful RFC 6455 frame decoder that accumulates fragmented continuation frames across multiple reads.
+pub fn try_pop_ws_frame_stateful(
+    buf: &mut Vec<u8>,
+    frag: &mut Option<(u8, Vec<u8>)>,
+) -> io::Result<Option<WsFrame>> {
+    loop {
+        if buf.len() < 2 {
+            return Ok(None);
+        }
+        let fin = (buf[0] & 0x80) != 0;
+        let rsv = buf[0] & 0x70;
+        let opcode = buf[0] & 0x0f;
+        if rsv != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WebSocket non-zero RSV bits without negotiated extension",
+            ));
+        }
+        let masked = (buf[1] & 0x80) != 0;
+        let mut payload_len = (buf[1] & 0x7f) as usize;
+        // RFC 6455 §5.5: Control frames (0x8..=0xF) MUST NOT be fragmented and MUST have payload <= 125 bytes.
+        if (opcode & 0x08) != 0 && (!fin || payload_len > 125) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid fragmented or oversized WebSocket control frame",
+            ));
+        }
+        let mut offset = 2usize;
+
+        if payload_len == 126 {
+            if buf.len() < 4 {
+                return Ok(None);
+            }
+            payload_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+            offset = 4;
+        } else if payload_len == 127 {
+            if buf.len() < 10 {
+                return Ok(None);
+            }
+            let len64 = u64::from_be_bytes([
+                buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+            ]);
+            if len64 > MAX_WS_FRAME_BYTES as u64 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame too large"));
+            }
+            payload_len = len64 as usize;
+            offset = 10;
+        }
+
+        if payload_len > MAX_WS_FRAME_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame too large"));
+        }
+
+        let mask_len = if masked { 4 } else { 0 };
+        let Some(total) = offset.checked_add(mask_len).and_then(|v| v.checked_add(payload_len)) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame length overflow"));
+        };
+        if buf.len() < total {
+            return Ok(None);
+        }
+
+        let mut payload = vec![0u8; payload_len];
+        if masked {
+            let mask = [buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]];
+            let start = offset + 4;
+            payload.copy_from_slice(&buf[start..start + payload_len]);
+            xor_mask_in_place(&mut payload, mask);
+        } else {
+            payload.copy_from_slice(&buf[offset..offset + payload_len]);
+        }
+        buf.drain(..total);
+        if buf.is_empty() && buf.capacity() > 256 * 1024 {
+            buf.shrink_to(64 * 1024);
+        }
+
+        // Control frames (0x8..=0xA) can arrive interleaved between fragments per RFC 6455.
+        match opcode {
+            0x8 => return Ok(Some(WsFrame::Close(payload))),
+            0x9 => return Ok(Some(WsFrame::Ping(payload))),
+            0xA => return Ok(Some(WsFrame::Pong(payload))),
+            0x0 => {
+                let Some((orig_op, mut acc)) = frag.take() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected continuation frame without initial fragment",
+                    ));
+                };
+                if acc.len().saturating_add(payload.len()) > MAX_WS_FRAME_BYTES {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "fragmented WebSocket frame too large"));
+                }
+                acc.extend_from_slice(&payload);
+                if fin {
+                    return decode_completed_data_frame(orig_op, acc).map(Some);
+                }
+                *frag = Some((orig_op, acc));
+            }
+            0x1 | 0x2 => {
+                if !fin {
+                    if frag.is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "interleaved non-control fragmented frame",
+                        ));
+                    }
+                    *frag = Some((opcode, payload));
+                    continue;
+                }
+                return decode_completed_data_frame(opcode, payload).map(Some);
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported WebSocket opcode 0x{opcode:x}"),
+                ));
+            }
+        }
+    }
+}
+
+fn decode_completed_data_frame(opcode: u8, payload: Vec<u8>) -> io::Result<WsFrame> {
+    match opcode {
+        0x1 => {
+            let txt = String::from_utf8(payload).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in WebSocket text frame")
+            })?;
+            Ok(WsFrame::Text(txt))
+        }
+        0x2 => Ok(WsFrame::Binary(payload)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported WebSocket opcode 0x{opcode:x}"),
+        )),
+    }
+}
+
+pub fn compute_ws_accept_key(client_key: &str) -> String {
+    let mut input = Vec::with_capacity(client_key.len() + WS_MAGIC_GUID.len());
+    input.extend_from_slice(client_key.trim().as_bytes());
+    input.extend_from_slice(WS_MAGIC_GUID.as_bytes());
+    base64_encode(&sha1_digest(&input))
+}
+
+pub fn compute_ws_accept_key_compat(client_key: &str) -> String {
+    compute_ws_accept_key(client_key)
+}
+
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val: u32 = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xefcd_ab89;
+    let mut h2: u32 = 0x98ba_dcfe;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xc3d2_e1f0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, slot) in w[..16].iter_mut().enumerate() {
+            let j = i * 4;
+            *slot = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdcu32),
+                _ => (b ^ c ^ d, 0xca62_c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_word_xor_mask_matches_rfc6455_across_lengths() {
+        let mask = [0x37, 0xfa, 0x21, 0x3d];
+        for len in [0usize, 1, 3, 4, 7, 8, 15, 16, 33, 1027] {
+            let orig: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+            let expected: Vec<u8> = orig
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| b ^ mask[i & 3])
+                .collect();
+            let mut got = orig.clone();
+            xor_mask_in_place(&mut got, mask);
+            assert_eq!(got, expected, "mismatch at len {len}");
+            // Self-inverse check
+            xor_mask_in_place(&mut got, mask);
+            assert_eq!(got, orig, "inverse mismatch at len {len}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ecmp_five_tuple_happy_eyeballs_selects_fast_path_reraces_slow_round_and_discards_losers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Round 1 mixed ECMP buckets (5 slow 55ms buckets + 3 fast 4ms buckets):
+        //    Must pick a 4ms fast-path bucket immediately on Round 1 without needing Round 2!
+        let discarded = Arc::new(AtomicUsize::new(0));
+        let dialed = Arc::new(AtomicUsize::new(0));
+        let d_cnt = Arc::clone(&dialed);
+        let disc_cnt = Arc::clone(&discarded);
+        let (winner_slot, rtt) = ecmp_race_with_dialer(
+            8,
+            Duration::from_millis(15),
+            move |slot| {
+                d_cnt.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let delay_ms = if slot == 5 || slot == 2 || slot == 7 {
+                        4
+                    } else {
+                        55
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    Ok(slot)
+                }
+            },
+            move |_loser| {
+                disc_cnt.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(winner_slot, 2 | 5 | 7), "must pick fast 4ms ECMP path, got {winner_slot}");
+        assert!(rtt < Duration::from_millis(25));
+        assert_eq!(dialed.load(Ordering::SeqCst), 8, "Round 1 alone should suffice when <= 15ms");
+
+        // 2. Unlucky Round 1 (all 8 sockets hit 45ms > 15ms) while Round 2 slot 11 hits 4ms:
+        //    Must automatically trigger Round 2, promote slot 11, AND discard Round 1's winner!
+        let discarded2 = Arc::new(AtomicUsize::new(0));
+        let dialed2 = Arc::new(AtomicUsize::new(0));
+        let d2 = Arc::clone(&dialed2);
+        let disc2 = Arc::clone(&discarded2);
+        let (winner2, rtt2) = ecmp_race_with_dialer(
+            8,
+            Duration::from_millis(15),
+            move |slot| {
+                d2.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let delay_ms = if slot == 11 { 4 } else { 45 };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    Ok(slot)
+                }
+            },
+            move |_loser| {
+                disc2.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner2, 11, "Round 2 re-race must lock onto 4ms fast path!");
+        assert!(rtt2 < Duration::from_millis(20));
+        assert_eq!(dialed2.load(Ordering::SeqCst), 16, "must run Round 1 (8) + Round 2 (8)");
+        assert!(
+            discarded2.load(Ordering::SeqCst) >= 1,
+            "Round 1 slow winner must be cleanly discarded via abort callback"
+        );
+
+        // 3. True 55ms physical link (no <15ms path exists in Round 2 either):
+        //    Must safely retain and return Round 1's already-connected winner without failing!
+        let (winner3, _rtt3) = ecmp_race_with_dialer(
+            8,
+            Duration::from_millis(15),
+            move |slot| async move {
+                let delay_ms = if slot < 8 { 55 } else { 85 };
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                Ok(slot)
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(winner3 < 8, "must fall back to Round 1 winner when Round 2 is not faster");
+    }
+
+    #[test]
+    fn rfc6455_decoder_rejects_oversized_or_fragmented_control_frames_and_nonzero_rsv() {
+        // 1. Non-zero RSV1 bit (`0xC2`) without negotiated extension must be rejected
+        let mut bad_rsv = vec![0xC2, 0x02, 0xAA, 0xBB];
+        assert!(try_pop_ws_frame(&mut bad_rsv).is_err());
+
+        // 2. Fragmented Ping (`FIN=0, opcode=0x9`) must be rejected immediately
+        let mut frag_ping = vec![0x09, 0x02, 0x01, 0x02];
+        assert!(try_pop_ws_frame(&mut frag_ping).is_err());
+
+        // 3. Oversized Ping (`payload_len = 126` > 125-byte RFC 6455 control limit) must be rejected
+        //    at the 2-byte header without waiting for or allocating payload!
+        let mut huge_ping = vec![0x89, 126, 0x10, 0x00];
+        assert!(try_pop_ws_frame(&mut huge_ping).is_err());
+    }
+
+    #[test]
+    fn non_global_relay_ip_blocks_mapped_private_loopback_cgnat_and_allows_public_wan() {
+        for blocked in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "0.0.0.0",
+            "0.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.100.100.200",
+            "100.127.255.254",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:10.0.0.1",
+            "::ffff:100.64.0.1",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "febf::abcd",
+            "fc00::1",
+            "fd7a:115c::1",
+            "ff02::1",
+        ] {
+            let ip: std::net::IpAddr = blocked.parse().expect(blocked);
+            assert!(
+                is_non_global_relay_ip(ip),
+                "expected {blocked} ({ip}) to be blocked as non-global relay IP"
+            );
+        }
+
+        for allowed in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "203.0.113.10",
+            "100.63.255.255",
+            "100.128.0.1",
+            "::ffff:8.8.8.8",
+            "2606:4700:4700::1111",
+            "240e:390:1234::5",
+        ] {
+            let ip: std::net::IpAddr = allowed.parse().expect(allowed);
+            assert!(
+                !is_non_global_relay_ip(ip),
+                "expected {allowed} ({ip}) to be allowed as public WAN relay IP"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn public_wan_relay_dns_rebinding_guard_blocks_rebound_loopback_without_syn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let acc_ref = Arc::clone(&accepted);
+        let srv = tokio::spawn(async move {
+            while let Ok((_s, _)) = listener.accept().await {
+                acc_ref.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let fake_domain_tcp = format!("rebind-audit.kukuvm.example:{port}");
+        {
+            let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+            let mut g = cache.write().unwrap();
+            g.insert(
+                fake_domain_tcp.clone(),
+                (
+                    vec![
+                        SocketAddr::new("127.0.0.1".parse().unwrap(), port),
+                        SocketAddr::new("::ffff:192.168.1.1".parse().unwrap(), port),
+                    ],
+                    Instant::now(),
+                ),
+            );
+        }
+
+        let main_url =
+            format!("ws://rebind-audit.kukuvm.example:{port}/v1/relay/rebind-s1?role=host&token=t1");
+        mark_public_wan_relay_target(&main_url);
+
+        let err_main = client_ws_connect(&main_url, "/").await.err().unwrap();
+        assert_eq!(err_main.kind(), io::ErrorKind::PermissionDenied);
+
+        let media_url = format!(
+            "ws://rebind-audit.kukuvm.example:{port}/v1/relay/rebind-s1__media?role=host&token=t1"
+        );
+        let err_media = client_ws_connect(&media_url, "/").await.err().unwrap();
+        assert_eq!(err_media.kind(), io::ErrorKind::PermissionDenied);
+
+        let err_direct = client_ws_connect_public_wan_relay(
+            &format!("ws://rebind-audit.kukuvm.example:{port}/v1/relay/other?role=controller&token=t1"),
+            "/krp",
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err_direct.kind(), io::ErrorKind::PermissionDenied);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "DNS-rebound public relay domain must be rejected before opening any TCP socket"
+        );
+
+        if let Some(cache) = DNS_CACHE.get()
+            && let Ok(mut g) = cache.write()
+        {
+            g.remove(&fake_domain_tcp);
+        }
+        srv.abort();
+    }
+
+    #[test]
+    fn relay_byte_meter_retains_inflight_handshakes_under_512_eviction_pressure() {
+        let stale_ts = Instant::now()
+            .checked_sub(Duration::from_secs(45))
+            .unwrap_or_else(Instant::now);
+        {
+            let mut g = relay_meter_map().write().unwrap();
+            for i in 0..520 {
+                g.insert(
+                    format!("stale-evict-test-{i}:controller"),
+                    Arc::new(RelayByteMeter {
+                        rx_bytes: AtomicU64::new(0),
+                        tx_bytes: AtomicU64::new(0),
+                        active_conns: AtomicU32::new(0),
+                        created_at: stale_ts,
+                    }),
+                );
+            }
+            g.insert(
+                "inflight-fresh-handshake:controller".to_owned(),
+                Arc::new(RelayByteMeter {
+                    rx_bytes: AtomicU64::new(0),
+                    tx_bytes: AtomicU64::new(0),
+                    active_conns: AtomicU32::new(0),
+                    created_at: Instant::now(),
+                }),
+            );
+            let active_meter = RelayByteMeter {
+                rx_bytes: AtomicU64::new(0),
+                tx_bytes: AtomicU64::new(0),
+                active_conns: AtomicU32::new(1),
+                created_at: stale_ts,
+            };
+            g.insert(
+                "long-lived-active-conn:host".to_owned(),
+                Arc::new(active_meter),
+            );
+        }
+
+        let _ = get_or_create_relay_byte_meter("trigger-pressure-sweep", "controller");
+
+        assert!(
+            lookup_relay_byte_meter("stale-evict-test-0", "controller").is_none(),
+            "stale (>30s, active_conns==0) meter must be evicted under >=512 pressure"
+        );
+        assert!(
+            lookup_relay_byte_meter("inflight-fresh-handshake", "controller").is_some(),
+            "fresh (<30s, active_conns==0) in-flight handshake meter must NEVER be prematurely evicted"
+        );
+        assert!(
+            lookup_relay_byte_meter("long-lived-active-conn", "host").is_some(),
+            "active connection (active_conns > 0) meter must be retained beyond 30s"
+        );
+
+        remove_relay_byte_meter("inflight-fresh-handshake", "controller");
+        remove_relay_byte_meter("long-lived-active-conn", "host");
+        remove_relay_byte_meter("trigger-pressure-sweep", "controller");
+    }
+
+    #[tokio::test]
+    async fn accept_ws_upgrade_with_leftover_preserves_pipelined_post_header_frames_and_decodes_close_code() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_fut = tokio::spawn(async move {
+            let mut cli = TcpStream::connect(addr).await.unwrap();
+            let mut req = b"GET /krp HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".to_vec();
+            // Coalesce a pipelined binary E2EE init frame in the exact same TCP segment!
+            req.extend_from_slice(&[0x82, 0x04, 0xDE, 0xAD, 0xBE, 0xEF]);
+            cli.write_all(&req).await.unwrap();
+            cli.flush().await.unwrap();
+            cli
+        });
+
+        let (srv_sock, _) = listener.accept().await.unwrap();
+        let (path, _raw, mut leftover) = accept_ws_upgrade_with_leftover(srv_sock).await.unwrap();
+        let _cli_keep = client_fut.await.unwrap();
+        assert_eq!(path, "/krp");
+        let popped = try_pop_ws_frame(&mut leftover).unwrap();
+        assert_eq!(popped, Some(WsFrame::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF])));
+
+        let mut close_raw = Vec::new();
+        close_raw.push(0x88);
+        let mut close_body = Vec::new();
+        close_body.extend_from_slice(&4408u16.to_be_bytes());
+        close_body.extend_from_slice(b"relay_host_join_timeout");
+        close_raw.push(close_body.len() as u8);
+        close_raw.extend_from_slice(&close_body);
+        let close_frame = try_pop_ws_frame(&mut close_raw).unwrap();
+        let Some(WsFrame::Close(payload)) = close_frame else {
+            panic!("expected WsFrame::Close(payload)");
+        };
+        assert_eq!(
+            parse_ws_close_payload(&payload),
+            Some((4408, "relay_host_join_timeout".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn http_proxy_connect_tunnel_succeeds_and_rejects_non_200() {
+        use tokio::io::AsyncReadExt as _;
+
+        // 1. Mock HTTP CONNECT proxy returning 200 Connection Established and echoing tunneled payload.
+        let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_srv = tokio::spawn(async move {
+            let (mut sock, _) = ok_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                let n = sock.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                req_buf.push(b[0]);
+            }
+            let req_str = String::from_utf8_lossy(&req_buf);
+            assert!(
+                req_str.starts_with("CONNECT 103.118.198.210:17690 HTTP/1.1\r\n"),
+                "unexpected CONNECT line: {req_str}"
+            );
+            assert!(req_str.contains("Host: 103.118.198.210:17690\r\n"));
+            assert!(req_str.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+            assert!(req_str.contains("Proxy-Connection: Keep-Alive\r\n"));
+
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nKUKU_TUNNEL_OK")
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+
+            let mut reply = [0u8; 4];
+            sock.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"PING");
+        });
+
+        let mut tunneled = connect_via_http_proxy(
+            "127.0.0.1",
+            ok_port,
+            Some("Basic dXNlcjpwYXNz"),
+            "103.118.198.210",
+            17690,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("HTTP CONNECT 200 tunnel must succeed");
+
+        // Verify zero over-read: pipelined post-header bytes arrive intact.
+        let mut greeting = [0u8; 14];
+        tunneled.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"KUKU_TUNNEL_OK");
+        tunneled.write_all(b"PING").await.unwrap();
+        tunneled.flush().await.unwrap();
+        ok_srv.await.unwrap();
+
+        // 2. Mock HTTP CONNECT proxy rejecting with 407 Proxy Authentication Required.
+        let err_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_port = err_listener.local_addr().unwrap().port();
+        let err_srv = tokio::spawn(async move {
+            let (mut sock, _) = err_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                let n = sock.read(&mut b).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_buf.push(b[0]);
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            let _ = sock.flush().await;
+        });
+
+        let err = connect_via_http_proxy(
+            "127.0.0.1",
+            err_port,
+            None,
+            "control-remote.kukuvm.com",
+            443,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("non-200 HTTP CONNECT response must fail");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(
+            err.to_string().contains("407"),
+            "error must include proxy status line: {err}"
+        );
+        err_srv.await.unwrap();
+    }
+}

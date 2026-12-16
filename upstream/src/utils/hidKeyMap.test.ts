@@ -1,0 +1,336 @@
+interface NodeTestApi {
+  describe(name: string, fn: () => void | Promise<void>): Promise<void>;
+  it(name: string, fn: () => void | Promise<void>): Promise<void>;
+}
+
+interface NodeAssertStrict {
+  equal<T>(actual: T, expected: T, message?: string): void;
+  deepEqual<T>(actual: T, expected: T, message?: string): void;
+}
+
+const NODE_TEST_SPEC: string = "node:test";
+const NODE_ASSERT_SPEC: string = "node:assert/strict";
+
+const { describe, it }: NodeTestApi = (await import(NODE_TEST_SPEC)) as NodeTestApi;
+const assert: NodeAssertStrict = (
+  (await import(NODE_ASSERT_SPEC)) as { default: NodeAssertStrict }
+).default;
+
+import {
+  adaptHidForTargetDesktop,
+  isPrimaryClipboardChord,
+  modifierBitForDomCode,
+  normalizeModifiersForKeyUp,
+  reconcileStaleHeldModifiers,
+  resolveKeyboardEventHid,
+  shouldSwapMacWinChords,
+  SmartHybridMetaController,
+} from "./hidKeyMap.ts";
+
+describe("hidKeyMap modifier reconciliation & anti-sticky guards", () => {
+  it("evicts stale AltLeft when KeyF arrives with alt=false (Windows -> macOS lost/raced Alt keyup)", () => {
+    const held = new Map<string, number>([["AltLeft", 0xe2]]);
+    const stale = reconcileStaleHeldModifiers(
+      held,
+      { ctrl: false, shift: false, alt: false, meta: false },
+      { exemptCode: "KeyF" }
+    );
+    assert.deepEqual(stale, [0xe2]);
+    assert.equal(held.size, 0);
+  });
+
+  it("evicts adapted remote HID usage for stale ControlLeft on Windows -> macOS smart mapping", () => {
+    // On Windows -> macOS with smartMacWinMap=true, physical ControlLeft was sent as macOS MetaLeft (0xE3).
+    const held = new Map<string, number>([
+      ["ControlLeft", 0xe3],
+      ["AltRight", 0xe6],
+    ]);
+    const stale = reconcileStaleHeldModifiers(
+      held,
+      { ctrl: false, shift: false, alt: true, meta: false },
+      { exemptCode: "KeyF" }
+    );
+    assert.deepEqual(stale, [0xe3]);
+    assert.equal(held.has("ControlLeft"), false);
+    assert.equal(held.get("AltRight"), 0xe6);
+  });
+
+  it("preserves virtual sticky modifiers and exempts the currently processed key", () => {
+    const held = new Map<string, number>([
+      ["AltLeft", 0xe2],
+      ["ShiftLeft", 0xe1],
+    ]);
+    const stale = reconcileStaleHeldModifiers(
+      held,
+      { ctrl: false, shift: false, alt: false, meta: false },
+      { exemptCode: "AltLeft", stickyMask: 0x02 }
+    );
+    assert.deepEqual(stale, []);
+    assert.equal(held.get("AltLeft"), 0xe2);
+    assert.equal(held.get("ShiftLeft"), 0xe1);
+  });
+
+  it("strips stale self-modifier bit on AltLeft keyup unless AltRight or sticky Alt is still active", () => {
+    const emptyHeld = new Map<string, number>();
+    assert.equal(normalizeModifiersForKeyUp(0x04, "AltLeft", emptyHeld, 0), 0x00);
+    assert.equal(normalizeModifiersForKeyUp(0x06, "AltLeft", emptyHeld, 0), 0x02);
+    assert.equal(normalizeModifiersForKeyUp(0x04, "AltLeft", emptyHeld, 0x04), 0x04);
+
+    const rightStillHeld = new Map<string, number>([["AltRight", 0xe6]]);
+    assert.equal(normalizeModifiersForKeyUp(0x04, "AltLeft", rightStillHeld, 0), 0x04);
+  });
+
+  it("identifies modifier DOM codes accurately and preserves Alt across Mac/Win adaptation", () => {
+    assert.equal(modifierBitForDomCode("AltLeft"), 0x04);
+    assert.equal(modifierBitForDomCode("AltRight"), 0x04);
+    assert.equal(modifierBitForDomCode("ControlLeft"), 0x01);
+    assert.equal(modifierBitForDomCode("ShiftRight"), 0x02);
+    assert.equal(modifierBitForDomCode("MetaLeft"), 0x08);
+    assert.equal(modifierBitForDomCode("KeyF"), 0);
+
+    const adaptedAlt = adaptHidForTargetDesktop(0xe2, 0x04, "mac_os_desktop", true);
+    assert.deepEqual(adaptedAlt, { usage: 0xe2, modifiers: 0x04 });
+  });
+
+  it("maps Command <-> Win directly when smartMacWinMap=false and evaluates clipboard chords cleanly", () => {
+    // Direct mode (`smartMacWinMap=false`): MetaLeft (0xE3) stays 0xE3 (Win), ControlLeft (0xE0) stays 0xE0 (Ctrl)
+    assert.deepEqual(adaptHidForTargetDesktop(0xe3, 0x08, "windows_desktop", false), {
+      usage: 0xe3,
+      modifiers: 0x08,
+    });
+    assert.deepEqual(adaptHidForTargetDesktop(0xe0, 0x01, "windows_desktop", false), {
+      usage: 0xe0,
+      modifiers: 0x01,
+    });
+
+    // Mac -> Windows in direct mode: Cmd+V (adaptedModifiers=0x08) is NOT primary paste -> passes through as Win+V
+    assert.equal(
+      isPrimaryClipboardChord({
+        isDesktopTarget: true,
+        targetNodeKind: "windows_desktop",
+        adaptedModifiers: 0x08,
+        rawCtrl: false,
+        rawMeta: true,
+        rawAlt: false,
+        rawShift: false,
+        localMac: true,
+      }),
+      false
+    );
+    // Mac -> Windows in direct mode: Ctrl+V (adaptedModifiers=0x01) IS primary paste
+    assert.equal(
+      isPrimaryClipboardChord({
+        isDesktopTarget: true,
+        targetNodeKind: "windows_desktop",
+        adaptedModifiers: 0x01,
+        rawCtrl: true,
+        rawMeta: false,
+        rawAlt: false,
+        rawShift: false,
+        localMac: true,
+      }),
+      true
+    );
+    // Mac -> Windows in swap mode (`smartMacWinMap=true`): Cmd+V adapts to Ctrl (0x01) -> IS primary paste
+    assert.equal(
+      isPrimaryClipboardChord({
+        isDesktopTarget: true,
+        targetNodeKind: "windows_desktop",
+        adaptedModifiers: 0x01,
+        rawCtrl: false,
+        rawMeta: true,
+        rawAlt: false,
+        rawShift: false,
+        localMac: true,
+      }),
+      true
+    );
+    // Windows -> macOS in direct mode: Win+V (0x08) IS primary paste, Ctrl+V (0x01) is NOT
+    assert.equal(
+      isPrimaryClipboardChord({
+        isDesktopTarget: true,
+        targetNodeKind: "mac_os_desktop",
+        adaptedModifiers: 0x08,
+        rawCtrl: false,
+        rawMeta: true,
+        rawAlt: false,
+        rawShift: false,
+        localMac: false,
+      }),
+      true
+    );
+    assert.equal(
+      isPrimaryClipboardChord({
+        isDesktopTarget: true,
+        targetNodeKind: "mac_os_desktop",
+        adaptedModifiers: 0x01,
+        rawCtrl: true,
+        rawMeta: false,
+        rawAlt: false,
+        rawShift: false,
+        localMac: false,
+      }),
+      false
+    );
+    // macOS -> macOS: Cmd+V (0x08) IS primary paste
+    assert.equal(
+      isPrimaryClipboardChord({
+        isDesktopTarget: true,
+        targetNodeKind: "mac_os_desktop",
+        adaptedModifiers: 0x08,
+        rawCtrl: false,
+        rawMeta: true,
+        rawAlt: false,
+        rawShift: false,
+        localMac: true,
+      }),
+      true
+    );
+    // Android / KuKuVM non-desktop target: Cmd+V on Mac or Ctrl+V on Win triggers clipboard sync
+    assert.equal(
+      isPrimaryClipboardChord({
+        isDesktopTarget: false,
+        targetNodeKind: "android_device",
+        adaptedModifiers: 0x08,
+        rawCtrl: false,
+        rawMeta: true,
+        rawAlt: false,
+        rawShift: false,
+        localMac: true,
+      }),
+      true
+    );
+  });
+
+  it("handles SmartHybridMetaController: standalone Cmd tap -> Win, Cmd+C/V/A/Click -> Ctrl", () => {
+    assert.equal(shouldSwapMacWinChords("smart_hybrid"), true);
+    assert.equal(shouldSwapMacWinChords("swap_cmd_ctrl"), true);
+    assert.equal(shouldSwapMacWinChords("direct"), false);
+
+    const ctrl = new SmartHybridMetaController();
+    assert.equal(
+      ctrl.isActive({ mode: "smart_hybrid", targetNodeKind: "windows_desktop", localMac: true }),
+      true
+    );
+    assert.equal(
+      ctrl.isActive({ mode: "smart_hybrid", targetNodeKind: "mac_os_desktop", localMac: true }),
+      false
+    );
+    assert.equal(
+      ctrl.isActive({ mode: "direct", targetNodeKind: "windows_desktop", localMac: true }),
+      false
+    );
+
+    // 1. Standalone MetaLeft tap -> defers down, emits tap_win (0xE3) on up
+    assert.equal(ctrl.onMetaKeyDown("MetaLeft", false, 0x05), "defer");
+    assert.equal(ctrl.onMetaKeyDown("MetaLeft", true, 0x05), "ignore");
+    assert.deepEqual(ctrl.onMetaKeyUp("MetaLeft", 0x05), {
+      kind: "tap_win",
+      usage: 0xe3,
+      lockFlags: 0x05,
+    });
+
+    // 2. MetaLeft + KeyC -> promotes to CtrlLeft (0xE0) on KeyC, releases 0xE0 on MetaLeft up (NO Win tap)
+    assert.equal(ctrl.onMetaKeyDown("MetaLeft", false, 0x01), "defer");
+    assert.deepEqual(ctrl.promoteForChord(), {
+      domCode: "MetaLeft",
+      ctrlUsage: 0xe0,
+      lockFlags: 0x01,
+    });
+    assert.equal(ctrl.promoteForChord(), null);
+    assert.deepEqual(ctrl.onMetaKeyUp("MetaLeft", 0x01), {
+      kind: "release_ctrl",
+      domCode: "MetaLeft",
+      usage: 0xe0,
+      lockFlags: 0x01,
+    });
+
+    // 3. MetaLeft + KeyV (clipboard paste) -> markConsumedByClipboardPaste() -> noop on up (NO Win tap)
+    assert.equal(ctrl.onMetaKeyDown("MetaLeft", false, 0x01), "defer");
+    assert.equal(ctrl.markConsumedByClipboardPaste(), true);
+    assert.deepEqual(ctrl.onMetaKeyUp("MetaLeft", 0x01), { kind: "noop" });
+
+    // 4. MetaLeft + pointer click (`promoteForChord()`) -> promotes to CtrlLeft
+    assert.equal(ctrl.onMetaKeyDown("OSLeft", false, 0), "defer");
+    assert.deepEqual(ctrl.promoteForChord(), {
+      domCode: "MetaLeft",
+      ctrlUsage: 0xe0,
+      lockFlags: 0,
+    });
+    assert.deepEqual(ctrl.onMetaKeyUp("OSLeft", 0), {
+      kind: "release_ctrl",
+      domCode: "MetaLeft",
+      usage: 0xe0,
+      lockFlags: 0,
+    });
+
+    // 5. MetaRight tap -> tap_win (0xE7); MetaRight + KeyA -> CtrlRight (0xE4)
+    assert.equal(ctrl.onMetaKeyDown("MetaRight", false, 0), "defer");
+    assert.deepEqual(ctrl.onMetaKeyUp("MetaRight", 0), {
+      kind: "tap_win",
+      usage: 0xe7,
+      lockFlags: 0,
+    });
+    assert.equal(ctrl.onMetaKeyDown("MetaRight", false, 0), "defer");
+    assert.deepEqual(ctrl.promoteForChord(), {
+      domCode: "MetaRight",
+      ctrlUsage: 0xe4,
+      lockFlags: 0,
+    });
+    assert.deepEqual(ctrl.onMetaKeyUp("MetaRight", 0), {
+      kind: "release_ctrl",
+      domCode: "MetaRight",
+      usage: 0xe4,
+      lockFlags: 0,
+    });
+
+    // 6. reconcileMetaReleased(false) & reset() clear pending state cleanly without firing Win tap
+    assert.equal(ctrl.onMetaKeyDown("MetaLeft", false, 0), "defer");
+    assert.equal(ctrl.reconcileMetaReleased(false), null);
+    assert.equal(ctrl.onMetaKeyUp("MetaLeft", 0), null);
+
+    assert.equal(ctrl.onMetaKeyDown("MetaLeft", false, 0), "defer");
+    ctrl.promoteForChord();
+    assert.deepEqual(ctrl.reconcileMetaReleased(false), {
+      domCode: "MetaLeft",
+      usage: 0xe0,
+    });
+
+    assert.equal(ctrl.onMetaKeyDown("MetaLeft", false, 0), "defer");
+    ctrl.reset();
+    assert.equal(ctrl.onMetaKeyUp("MetaLeft", 0), null);
+  });
+
+  it("resolves numeric keyCode fallbacks for arrows, navigation keys, and F1..F12 when code/key are blanked", () => {
+    const cases: Array<[number, string, number]> = [
+      [33, "PageUp", 0x4b],
+      [34, "PageDown", 0x4e],
+      [35, "End", 0x4d],
+      [36, "Home", 0x4a],
+      [37, "ArrowLeft", 0x50],
+      [38, "ArrowUp", 0x52],
+      [39, "ArrowRight", 0x4f],
+      [40, "ArrowDown", 0x51],
+      [45, "Insert", 0x49],
+      [46, "Delete", 0x4c],
+      [112, "F1", 0x3a],
+      [115, "F4", 0x3d],
+      [123, "F12", 0x45],
+    ];
+    for (const [keyCode, expectedCode, expectedUsage] of cases) {
+      assert.deepEqual(resolveKeyboardEventHid({ code: "", key: "", keyCode }), {
+        code: expectedCode,
+        usage: expectedUsage,
+      });
+      assert.deepEqual(
+        resolveKeyboardEventHid({ code: "", key: "Unidentified", keyCode }),
+        { code: expectedCode, usage: expectedUsage }
+      );
+    }
+    // Canonical code/key still takes precedence over keyCode
+    assert.deepEqual(
+      resolveKeyboardEventHid({ code: "ArrowUp", key: "ArrowUp", keyCode: 40 }),
+      { code: "ArrowUp", usage: 0x52 }
+    );
+  });
+});

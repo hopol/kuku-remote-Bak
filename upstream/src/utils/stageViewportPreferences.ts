@@ -1,0 +1,1214 @@
+/**
+ * Persisted stage shortcut, panning, and minimap preferences synchronized across
+ * KuKu Remote windows (`main`, `?view=vm`, `?view=settings`) via `localStorage`.
+ */
+
+import type { StreamQualityPreset } from "../types/remote.ts";
+import {
+  normalizeSmartClipboardWindowMinutes,
+  type SmartClipboardWindowMinutes,
+} from "./smartClipboard.ts";
+import {
+  clampPhysicalScale,
+  type StageScaleMode,
+} from "./stageViewportEngine.ts";
+
+export type { SmartClipboardWindowMinutes };
+export type MobileImeShortcutBarMode = "always" | "landscape_auto" | "never";
+
+export type MobileImeShortcutBarStyle = "standard" | "termux";
+
+export type MobilePcKeyboardLayout = "classic_2page" | "full_pc";
+
+export type MobileLongPressAction = "right_click" | "drag";
+
+export type MobileStageOrientationMode = "auto_landscape" | "always_landscape" | "keep_portrait";
+
+export type StageTopBarMode = "auto" | "pinned" | "auto_hide" | "locked_hidden";
+
+export type StageNonLockedTopBarMode = Exclude<StageTopBarMode, "locked_hidden">;
+
+export type DesktopStageWindowMode = "tabs" | "separate";
+
+export type MacWinKeymapMode = "smart_hybrid" | "direct" | "swap_cmd_ctrl";
+
+export type MobileNativeOrientationCommand =
+  | "auto"
+  | "auto_landscape"
+  | "manual_landscape"
+  | "manual_portrait"
+  | "landscape"
+  | "portrait";
+
+export type CssStageRotationDeg = 0 | 90 | -90;
+
+export function normalizeCssRotationDeg(
+  val: boolean | number | null | undefined
+): CssStageRotationDeg {
+  if (val === -90) return -90;
+  if (val === 90 || val === true) return 90;
+  return 0;
+}
+
+export interface StageShortcutPreferences {
+  doubleTapCtrlUnlock: boolean;
+  doubleTapEscExit: boolean;
+  doubleTapIntervalMs: number;
+  customIntervalAdjusted: boolean;
+  spacebarHandPan: boolean;
+  showMinimapOnOverflow: boolean;
+  /** Keep the underlying KRP session connected when exiting the remote view (excluding mobile OS backgrounding). */
+  keepConnectionOnStageExit: boolean;
+  /** Automatically enter OS-level Picture-in-Picture when backgrounding the mobile app during a remote session. */
+  mobileAutoPipOnBackground: boolean;
+  /** Intercept OS-level shortcuts (`Win`, `Alt+Tab`, `Cmd+Tab`, `Cmd+Space`, `Ctrl+Arrows`) while the remote desktop window is focused. */
+  captureSystemShortcuts: boolean;
+  /** Cross-OS Command / Win / Ctrl modifier mapping mode (`"smart_hybrid"` [default]: single-tap Command = Win, chords/clicks Command+... = Ctrl+..., Control = Win; `"direct"`: 1:1 Command <-> Win & Control <-> Ctrl; `"swap_cmd_ctrl"`: full Command <-> Ctrl swap). */
+  macWinKeymapMode: MacWinKeymapMode;
+  /** Forward multi-touch trackpad gestures (pinch zoom, rotate, smart zoom, 2/3/4-finger swipes, Force Touch) directly to the remote host instead of zooming the local stage canvas. */
+  trackpadGesturePassthrough: boolean;
+  /** Controls visibility of the mobile IME auxiliary shortcut bar (`Esc`/`Tab`/`Ctrl`...) above the soft keyboard. */
+  mobileImeShortcutBarMode: MobileImeShortcutBarMode;
+  /** Visual layout style of the mobile IME auxiliary shortcut bar (`"standard"` single-row vs `"termux"` 2-row extra-keys bar). */
+  mobileImeShortcutBarStyle: MobileImeShortcutBarStyle;
+  /** Virtual PC keyboard layout in the mobile keyboard dock (`"classic_2page"` vs single-screen `"full_pc"` ANSI layout). */
+  mobilePcKeyboardLayout: MobilePcKeyboardLayout;
+  /** Single-finger long-press action on mobile remote desktop (`"right_click"` default with double-tap-and-drag, or `"drag"` to hold left button). */
+  mobileLongPressAction: MobileLongPressAction;
+  /** Default screen orientation behavior when entering a remote control session on a mobile device. */
+  mobileDefaultOrientation: MobileStageOrientationMode;
+  /** Enables timestamp-aware Smart Clipboard auto-sync upon entering/focusing a remote session and during active control. */
+  smartClipboardEnabled: boolean;
+  /** Freshness window in minutes (`1` | `5` | `15` | `0` for unlimited) for automatic entry/focus clipboard sync. */
+  smartClipboardWindowMinutes: SmartClipboardWindowMinutes;
+  /**
+   * Controls the remote stage top bar / top HUD anti-misclick behavior across all controller & target OS combinations:
+   * - `"auto"` (default): Desktop docks in windowed mode & collapses to a narrow draggable pull-tab in fullscreen; Mobile shows collapsible top HUD.
+   * - `"pinned"`: Desktop keeps top bar docked as a non-overlapping flex row even in fullscreen; Mobile keeps top HUD expanded.
+   * - `"auto_hide"`: Desktop collapses top bar to the narrow draggable pull-tab in both windowed and fullscreen; Mobile collapses top HUD to a draggable side-edge tab.
+   * - `"locked_hidden"`: Completely hides and locks top bar / top pull-tab / mobile top HUD against top-edge misclicks; auto-enables side FloatingBall on desktop and restores via FloatingBall, Mobile Control Center, or `Ctrl+Alt+Shift+H`.
+   */
+  stageTopBarMode: StageTopBarMode;
+  /** Remembers the last non-locked top bar mode so unlocking from `"locked_hidden"` restores the user's prior preference. */
+  stageTopBarPrevMode: StageNonLockedTopBarMode;
+  /** Normalized horizontal center ratio (`[0.06, 0.94]`) of the ~64px draggable top pull-tab on desktop/web stages. */
+  stageTopBarPullTabRatio: number;
+  /** Persists visibility of the edge-snapping stage FloatingBall (auto-enabled when entering `"locked_hidden"`). */
+  stageFloatingBallEnabled: boolean;
+  /** Normalized vertical position ratio (`[0.12, 0.86]`) of the collapsed mobile top HUD edge reveal tab, avoiding `y=0` browser/app close buttons. */
+  mobileTopHudRailRatio: number;
+  /** Desktop control window mode: `"tabs"` (Chrome-style multi-tab single window) or `"separate"` (independent window per device). */
+  desktopStageWindowMode: DesktopStageWindowMode;
+  /** Keep the main devices/settings window open independently (`true`), or auto-hide it into a toggle button on the remote control bar (`false`). */
+  desktopSeparateStageWindow: boolean;
+  /** Show bottom prompt banner when files are copied locally or remotely (`true` default; disable permanently via banner button or Settings). */
+  clipboardFilePromptEnabled: boolean;
+  /** Default to enabling host privacy blackout automatically when entering a graphical remote session (`false` default). */
+  defaultPrivacyBlackoutOnConnect: boolean;
+  /** Default to locking the remote host screen when disconnecting a remote session (`false` default). */
+  defaultLockHostOnDisconnect: boolean;
+  /** Show left-edge mobile shortcut trigger handles during a mobile remote session (`true` default). */
+  mobileEdgeShortcutsVisible: boolean;
+  /** Auto-hide the floating mobile quick-action bar after 4s of inactivity (`false` default). */
+  mobileAutoHideToolbar: boolean;
+  /** Show microphone toggle directly inside the mobile floating quick-action bar (`false` default). */
+  mobileShowMicInQuickBar: boolean;
+  /** Automatically create a matching virtual display on mobile when host aspect ratio differs > 4% (`false` default). */
+  mobileAutoVddOnAspectMismatch: boolean;
+}
+
+export const STAGE_PREFS_STORAGE_KEY = "kuku.remote.stagePrefs.v2";
+const LEGACY_STAGE_PREFS_STORAGE_KEY = "kuku.remote.stagePrefs.v1";
+export const STAGE_PREFS_SYNC_EVENT = "kuku-stage-prefs-changed";
+
+export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
+  doubleTapCtrlUnlock: true,
+  doubleTapEscExit: true,
+  doubleTapIntervalMs: 350,
+  customIntervalAdjusted: false,
+  spacebarHandPan: false,
+  showMinimapOnOverflow: true,
+  keepConnectionOnStageExit: true,
+  mobileAutoPipOnBackground: true,
+  captureSystemShortcuts: true,
+  macWinKeymapMode: "smart_hybrid",
+  trackpadGesturePassthrough: true,
+  mobileImeShortcutBarMode: "landscape_auto",
+  mobileImeShortcutBarStyle: "standard",
+  mobilePcKeyboardLayout: "classic_2page",
+  mobileLongPressAction: "right_click",
+  mobileDefaultOrientation: "keep_portrait",
+  smartClipboardEnabled: true,
+  smartClipboardWindowMinutes: 5,
+  stageTopBarMode: "auto",
+  stageTopBarPrevMode: "auto",
+  stageTopBarPullTabRatio: 0.5,
+  stageFloatingBallEnabled: false,
+  mobileTopHudRailRatio: 0.26,
+  desktopStageWindowMode: "tabs",
+  desktopSeparateStageWindow: true,
+  clipboardFilePromptEnabled: true,
+  defaultPrivacyBlackoutOnConnect: false,
+  defaultLockHostOnDisconnect: false,
+  mobileEdgeShortcutsVisible: true,
+  mobileAutoHideToolbar: false,
+  mobileShowMicInQuickBar: false,
+  mobileAutoVddOnAspectMismatch: false,
+};
+
+function getStorageSafe(): Storage | null {
+  if (typeof window !== "undefined") {
+    try {
+      return window.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof globalThis !== "undefined") {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    if (desc && "value" in desc && desc.value) {
+      return desc.value as Storage;
+    }
+  }
+  return null;
+}
+
+function clampInterval(ms: unknown, fallback: number): number {
+  const num = Number(ms);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(500, Math.max(200, Math.round(num)));
+}
+
+export function normalizeImeShortcutBarMode(
+  val: unknown,
+  fallback: MobileImeShortcutBarMode
+): MobileImeShortcutBarMode {
+  if (val === "always" || val === "landscape_auto" || val === "never") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeMobileImeShortcutBarStyle(
+  val: unknown,
+  fallback: MobileImeShortcutBarStyle = DEFAULT_STAGE_SHORTCUT_PREFS.mobileImeShortcutBarStyle
+): MobileImeShortcutBarStyle {
+  if (val === "standard" || val === "termux") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeMobilePcKeyboardLayout(
+  val: unknown,
+  fallback: MobilePcKeyboardLayout = DEFAULT_STAGE_SHORTCUT_PREFS.mobilePcKeyboardLayout
+): MobilePcKeyboardLayout {
+  if (val === "classic_2page" || val === "full_pc") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeMobileLongPressAction(
+  val: unknown,
+  fallback: MobileLongPressAction = DEFAULT_STAGE_SHORTCUT_PREFS.mobileLongPressAction
+): MobileLongPressAction {
+  if (val === "right_click" || val === "drag") {
+    return val;
+  }
+  return fallback;
+}
+
+export function shouldShowMobileImeShortcutBar(
+  mode: MobileImeShortcutBarMode | undefined,
+  isLandscape: boolean
+): boolean {
+  const resolved = mode ?? "landscape_auto";
+  if (resolved === "never") return false;
+  if (resolved === "always") return true;
+  return !isLandscape;
+}
+
+export function normalizeMobileStageOrientationMode(
+  val: unknown,
+  fallback: MobileStageOrientationMode
+): MobileStageOrientationMode {
+  if (val === "auto_landscape" || val === "always_landscape" || val === "keep_portrait") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeStageTopBarMode(
+  val: unknown,
+  fallback: StageTopBarMode = DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarMode
+): StageTopBarMode {
+  if (val === "auto" || val === "pinned" || val === "auto_hide" || val === "locked_hidden") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeStageNonLockedTopBarMode(
+  val: unknown,
+  fallback: StageNonLockedTopBarMode = DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarPrevMode
+): StageNonLockedTopBarMode {
+  if (val === "auto" || val === "pinned" || val === "auto_hide") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeDesktopStageWindowMode(
+  val: unknown,
+  fallback: DesktopStageWindowMode = DEFAULT_STAGE_SHORTCUT_PREFS.desktopStageWindowMode
+): DesktopStageWindowMode {
+  if (val === "tabs" || val === "separate") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeMacWinKeymapMode(
+  val: unknown,
+  fallback: MacWinKeymapMode = DEFAULT_STAGE_SHORTCUT_PREFS.macWinKeymapMode
+): MacWinKeymapMode {
+  if (val === "smart_hybrid" || val === "direct" || val === "swap_cmd_ctrl") {
+    return val;
+  }
+  return fallback;
+}
+
+export function cycleNextMacWinKeymapMode(cur: MacWinKeymapMode): MacWinKeymapMode {
+  if (cur === "smart_hybrid") return "direct";
+  if (cur === "direct") return "swap_cmd_ctrl";
+  return "smart_hybrid";
+}
+
+export function clampNormalizedRatio(
+  val: unknown,
+  min: number,
+  max: number,
+  fallback: number
+): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num * 10000) / 10000));
+}
+
+/**
+ * Returns `true` when `DesktopStageBar` should occupy its dedicated 38px flex row above the
+ * remote canvas (guaranteeing 0px overlap with remote browser tabs, macOS menu bar, or window close buttons).
+ */
+export function isDesktopTopBarEffectivelyPinned(
+  mode: StageTopBarMode,
+  isFullscreen: boolean
+): boolean {
+  if (mode === "pinned") return true;
+  if (mode === "auto") return !isFullscreen;
+  return false;
+}
+
+/**
+ * Computes the next `StageNonLockedTopBarMode` when the user clicks the Pin / Collapse button on `DesktopStageBar`.
+ */
+export function computeNextPinToggleTopBarMode(
+  currentMode: StageTopBarMode,
+  isFullscreen: boolean
+): StageNonLockedTopBarMode {
+  const currentlyPinned = isDesktopTopBarEffectivelyPinned(currentMode, isFullscreen);
+  if (currentlyPinned) {
+    return isFullscreen ? "auto" : "auto_hide";
+  }
+  return isFullscreen ? "pinned" : "auto";
+}
+
+/**
+ * Computes the preference patch for toggling `"locked_hidden"` mode (`🔒 锁定隐藏顶栏` / `Ctrl+Alt+Shift+H`),
+ * automatically linking `stageFloatingBallEnabled = true` when locking so touch and mouse users always have
+ * an off-top-edge restore entry.
+ */
+export function computeToggleLockHideTopBarPatch(
+  prefs: Pick<
+    StageShortcutPreferences,
+    "stageTopBarMode" | "stageTopBarPrevMode" | "stageFloatingBallEnabled"
+  >,
+  enableFloatingBallOnLock = true
+): {
+  patch: Partial<StageShortcutPreferences>;
+  locked: boolean;
+} {
+  if (prefs.stageTopBarMode !== "locked_hidden") {
+    const prevMode: StageNonLockedTopBarMode = normalizeStageNonLockedTopBarMode(
+      prefs.stageTopBarMode,
+      prefs.stageTopBarPrevMode
+    );
+    return {
+      locked: true,
+      patch: {
+        stageTopBarMode: "locked_hidden",
+        stageTopBarPrevMode: prevMode,
+        stageFloatingBallEnabled: enableFloatingBallOnLock
+          ? true
+          : prefs.stageFloatingBallEnabled,
+      },
+    };
+  }
+  const restoredMode = normalizeStageNonLockedTopBarMode(prefs.stageTopBarPrevMode, "auto");
+  return {
+    locked: false,
+    patch: {
+      stageTopBarMode: restoredMode,
+    },
+  };
+}
+
+/**
+ * Computes a clamped pixel `left` position for the ~64px top pull-tab capsule so it never overlaps
+ * macOS overlay traffic lights (`x < 84px`) or the right-edge Android action dock rail (`54px`).
+ */
+export function clampDesktopPullTabLeftPx(params: {
+  ratio: number;
+  viewportWidth: number;
+  pillWidth?: number;
+  macTrafficLightInset?: number;
+  hasRightAndroidDockRail?: boolean;
+}): number {
+  const pillW = Math.max(40, params.pillWidth ?? 64);
+  const vw = Math.max(240, params.viewportWidth || 1200);
+  const minLeft = Math.max(14, (params.macTrafficLightInset ?? 10) > 40 ? 84 : 14);
+  const rightReserve = params.hasRightAndroidDockRail ? 68 : 14;
+  const maxLeft = Math.max(minLeft, vw - pillW - rightReserve);
+  const safeRatio = clampNormalizedRatio(params.ratio, 0.06, 0.94, 0.5);
+  const desiredLeft = Math.round(vw * safeRatio - pillW / 2);
+  return Math.min(maxLeft, Math.max(minLeft, desiredLeft));
+}
+
+/**
+ * Clamps the edge-snapping `FloatingBall` horizontal `right` offset so it avoids the 54px right-side
+ * `.kr-android-dock-rail` when controlling Android/iOS targets and reports `snappedLeft` so the expanded
+ * quick-action bar always opens inward toward the center of the viewport without clipping off-screen.
+ */
+export function clampFloatingBallPosition(params: {
+  rightPx: number;
+  topPx: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  hasRightAndroidDockRail: boolean;
+  snapToEdge?: boolean;
+}): { right: number; top: number; snappedLeft: boolean } {
+  const vw = Math.max(280, params.viewportWidth || 1200);
+  const vh = Math.max(240, params.viewportHeight || 720);
+  const ballSize = 44;
+  const minRight = params.hasRightAndroidDockRail ? 68 : 14;
+  const maxRight = Math.max(minRight, vw - ballSize - 14);
+  const minTop = 52;
+  const maxTop = Math.max(minTop, vh - ballSize - 16);
+  let clampedRight = Math.min(maxRight, Math.max(minRight, Math.round(params.rightPx)));
+  const clampedTop = Math.min(maxTop, Math.max(minTop, Math.round(params.topPx)));
+  const midpointRight = (minRight + maxRight) / 2;
+  if (params.snapToEdge) {
+    clampedRight = clampedRight > midpointRight ? maxRight : minRight;
+  }
+  return {
+    right: clampedRight,
+    top: clampedTop,
+    snappedLeft: clampedRight > midpointRight,
+  };
+}
+
+/**
+ * Resolves the desired mobile stage orientation command without disabling OS Auto-Rotate:
+ * - `"always_landscape"` -> `"landscape"` (`+90°` & `-90°` sensor landscape)
+ * - `"keep_portrait"` -> `"auto"` (starts without forcing landscape jump and follows OS Auto-Rotate `0°` / `+90°` / `-90°`)
+ * - `"auto_landscape"` -> `"auto_landscape"` for wide/desktop streams (initial landscape nudge that unlocks to full
+ *   `0°` / `+90°` / `-90°` OS Auto-Rotate on physical phone rotation), or `"auto"` for portrait streams.
+ */
+export function resolveDesiredMobileStageOrientation(params: {
+  mode: MobileStageOrientationMode;
+  isDesktopTarget: boolean;
+  frameWidth: number;
+  frameHeight: number;
+  launchOrientation?: string | null;
+}): "auto" | "auto_landscape" | "landscape" {
+  if (params.mode === "always_landscape") return "landscape";
+  if (params.mode === "keep_portrait") return "auto";
+
+  const launch = params.launchOrientation?.trim().toLowerCase();
+  if (launch === "landscape") return "auto_landscape";
+  if (launch === "portrait") return "auto";
+
+  if (params.frameWidth > 0 && params.frameHeight > 0) {
+    return params.frameWidth >= params.frameHeight ? "auto_landscape" : "auto";
+  }
+  return params.isDesktopTarget ? "auto_landscape" : "auto";
+}
+
+function normalizeStageShortcutPreferences(
+  parsed: Partial<StageShortcutPreferences>,
+  preserveSpacebarHandPan: boolean
+): StageShortcutPreferences {
+  return {
+    doubleTapCtrlUnlock:
+      typeof parsed.doubleTapCtrlUnlock === "boolean"
+        ? parsed.doubleTapCtrlUnlock
+        : DEFAULT_STAGE_SHORTCUT_PREFS.doubleTapCtrlUnlock,
+    doubleTapEscExit:
+      typeof parsed.doubleTapEscExit === "boolean"
+        ? parsed.doubleTapEscExit
+        : DEFAULT_STAGE_SHORTCUT_PREFS.doubleTapEscExit,
+    doubleTapIntervalMs: clampInterval(
+      parsed.doubleTapIntervalMs,
+      DEFAULT_STAGE_SHORTCUT_PREFS.doubleTapIntervalMs
+    ),
+    customIntervalAdjusted: Boolean(parsed.customIntervalAdjusted),
+    spacebarHandPan:
+      preserveSpacebarHandPan && typeof parsed.spacebarHandPan === "boolean"
+        ? parsed.spacebarHandPan
+        : DEFAULT_STAGE_SHORTCUT_PREFS.spacebarHandPan,
+    showMinimapOnOverflow:
+      typeof parsed.showMinimapOnOverflow === "boolean"
+        ? parsed.showMinimapOnOverflow
+        : DEFAULT_STAGE_SHORTCUT_PREFS.showMinimapOnOverflow,
+    keepConnectionOnStageExit:
+      typeof parsed.keepConnectionOnStageExit === "boolean"
+        ? parsed.keepConnectionOnStageExit
+        : DEFAULT_STAGE_SHORTCUT_PREFS.keepConnectionOnStageExit,
+    mobileAutoPipOnBackground:
+      typeof parsed.mobileAutoPipOnBackground === "boolean"
+        ? parsed.mobileAutoPipOnBackground
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileAutoPipOnBackground,
+    captureSystemShortcuts:
+      typeof parsed.captureSystemShortcuts === "boolean"
+        ? parsed.captureSystemShortcuts
+        : DEFAULT_STAGE_SHORTCUT_PREFS.captureSystemShortcuts,
+    macWinKeymapMode: normalizeMacWinKeymapMode(
+      parsed.macWinKeymapMode,
+      DEFAULT_STAGE_SHORTCUT_PREFS.macWinKeymapMode
+    ),
+    trackpadGesturePassthrough:
+      typeof parsed.trackpadGesturePassthrough === "boolean"
+        ? parsed.trackpadGesturePassthrough
+        : DEFAULT_STAGE_SHORTCUT_PREFS.trackpadGesturePassthrough,
+    mobileImeShortcutBarMode: normalizeImeShortcutBarMode(
+      parsed.mobileImeShortcutBarMode,
+      DEFAULT_STAGE_SHORTCUT_PREFS.mobileImeShortcutBarMode
+    ),
+    mobileImeShortcutBarStyle: normalizeMobileImeShortcutBarStyle(
+      parsed.mobileImeShortcutBarStyle,
+      DEFAULT_STAGE_SHORTCUT_PREFS.mobileImeShortcutBarStyle
+    ),
+    mobilePcKeyboardLayout: normalizeMobilePcKeyboardLayout(
+      parsed.mobilePcKeyboardLayout,
+      DEFAULT_STAGE_SHORTCUT_PREFS.mobilePcKeyboardLayout
+    ),
+    mobileLongPressAction: normalizeMobileLongPressAction(
+      parsed.mobileLongPressAction,
+      DEFAULT_STAGE_SHORTCUT_PREFS.mobileLongPressAction
+    ),
+    mobileDefaultOrientation: normalizeMobileStageOrientationMode(
+      parsed.mobileDefaultOrientation,
+      DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation
+    ),
+    smartClipboardEnabled:
+      typeof parsed.smartClipboardEnabled === "boolean"
+        ? parsed.smartClipboardEnabled
+        : DEFAULT_STAGE_SHORTCUT_PREFS.smartClipboardEnabled,
+    smartClipboardWindowMinutes: normalizeSmartClipboardWindowMinutes(
+      parsed.smartClipboardWindowMinutes,
+      DEFAULT_STAGE_SHORTCUT_PREFS.smartClipboardWindowMinutes
+    ),
+    stageTopBarMode: normalizeStageTopBarMode(
+      parsed.stageTopBarMode,
+      DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarMode
+    ),
+    stageTopBarPrevMode: normalizeStageNonLockedTopBarMode(
+      parsed.stageTopBarPrevMode,
+      parsed.stageTopBarMode && parsed.stageTopBarMode !== "locked_hidden"
+        ? normalizeStageNonLockedTopBarMode(parsed.stageTopBarMode, "auto")
+        : DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarPrevMode
+    ),
+    stageTopBarPullTabRatio: clampNormalizedRatio(
+      parsed.stageTopBarPullTabRatio,
+      0.06,
+      0.94,
+      DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarPullTabRatio
+    ),
+    stageFloatingBallEnabled:
+      typeof parsed.stageFloatingBallEnabled === "boolean"
+        ? parsed.stageFloatingBallEnabled
+        : DEFAULT_STAGE_SHORTCUT_PREFS.stageFloatingBallEnabled,
+    mobileTopHudRailRatio: clampNormalizedRatio(
+      parsed.mobileTopHudRailRatio,
+      0.12,
+      0.86,
+      DEFAULT_STAGE_SHORTCUT_PREFS.mobileTopHudRailRatio
+    ),
+    desktopStageWindowMode: normalizeDesktopStageWindowMode(
+      parsed.desktopStageWindowMode,
+      DEFAULT_STAGE_SHORTCUT_PREFS.desktopStageWindowMode
+    ),
+    desktopSeparateStageWindow:
+      typeof parsed.desktopSeparateStageWindow === "boolean"
+        ? parsed.desktopSeparateStageWindow
+        : DEFAULT_STAGE_SHORTCUT_PREFS.desktopSeparateStageWindow,
+    clipboardFilePromptEnabled:
+      typeof parsed.clipboardFilePromptEnabled === "boolean"
+        ? parsed.clipboardFilePromptEnabled
+        : DEFAULT_STAGE_SHORTCUT_PREFS.clipboardFilePromptEnabled,
+    defaultPrivacyBlackoutOnConnect:
+      typeof parsed.defaultPrivacyBlackoutOnConnect === "boolean"
+        ? parsed.defaultPrivacyBlackoutOnConnect
+        : DEFAULT_STAGE_SHORTCUT_PREFS.defaultPrivacyBlackoutOnConnect,
+    defaultLockHostOnDisconnect:
+      typeof parsed.defaultLockHostOnDisconnect === "boolean"
+        ? parsed.defaultLockHostOnDisconnect
+        : DEFAULT_STAGE_SHORTCUT_PREFS.defaultLockHostOnDisconnect,
+    mobileEdgeShortcutsVisible:
+      typeof parsed.mobileEdgeShortcutsVisible === "boolean"
+        ? parsed.mobileEdgeShortcutsVisible
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileEdgeShortcutsVisible,
+    mobileAutoHideToolbar:
+      typeof parsed.mobileAutoHideToolbar === "boolean"
+        ? parsed.mobileAutoHideToolbar
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileAutoHideToolbar,
+    mobileShowMicInQuickBar:
+      typeof parsed.mobileShowMicInQuickBar === "boolean"
+        ? parsed.mobileShowMicInQuickBar
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileShowMicInQuickBar,
+    mobileAutoVddOnAspectMismatch:
+      typeof parsed.mobileAutoVddOnAspectMismatch === "boolean"
+        ? parsed.mobileAutoVddOnAspectMismatch
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileAutoVddOnAspectMismatch,
+  };
+}
+
+export function loadStageShortcutPreferences(): StageShortcutPreferences {
+  const storage = getStorageSafe();
+  if (!storage) {
+    return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
+  }
+  try {
+    const raw = storage.getItem(STAGE_PREFS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<StageShortcutPreferences>;
+      if (parsed && typeof parsed === "object") {
+        return normalizeStageShortcutPreferences(parsed, true);
+      }
+    }
+  } catch {
+    // Fall through to legacy v1 or defaults if v2 payload is malformed
+  }
+  try {
+    const legacyRaw = storage.getItem(LEGACY_STAGE_PREFS_STORAGE_KEY);
+    if (!legacyRaw) return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
+    const legacyParsed = JSON.parse(legacyRaw) as Partial<StageShortcutPreferences>;
+    if (!legacyParsed || typeof legacyParsed !== "object") {
+      return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
+    }
+    return normalizeStageShortcutPreferences(legacyParsed, false);
+  } catch {
+    return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
+  }
+}
+
+export function saveStageShortcutPreferences(
+  patch: Partial<StageShortcutPreferences>
+): StageShortcutPreferences {
+  const current = loadStageShortcutPreferences();
+  const next: StageShortcutPreferences = {
+    ...current,
+    ...patch,
+    doubleTapIntervalMs:
+      patch.doubleTapIntervalMs !== undefined
+        ? clampInterval(patch.doubleTapIntervalMs, current.doubleTapIntervalMs)
+        : current.doubleTapIntervalMs,
+    customIntervalAdjusted:
+      patch.customIntervalAdjusted !== undefined
+        ? patch.customIntervalAdjusted
+        : patch.doubleTapIntervalMs !== undefined
+        ? true
+        : current.customIntervalAdjusted,
+    mobileImeShortcutBarMode:
+      patch.mobileImeShortcutBarMode !== undefined
+        ? normalizeImeShortcutBarMode(
+            patch.mobileImeShortcutBarMode,
+            current.mobileImeShortcutBarMode
+          )
+        : current.mobileImeShortcutBarMode,
+    mobileImeShortcutBarStyle:
+      patch.mobileImeShortcutBarStyle !== undefined
+        ? normalizeMobileImeShortcutBarStyle(
+            patch.mobileImeShortcutBarStyle,
+            current.mobileImeShortcutBarStyle
+          )
+        : current.mobileImeShortcutBarStyle,
+    mobilePcKeyboardLayout:
+      patch.mobilePcKeyboardLayout !== undefined
+        ? normalizeMobilePcKeyboardLayout(
+            patch.mobilePcKeyboardLayout,
+            current.mobilePcKeyboardLayout
+          )
+        : current.mobilePcKeyboardLayout,
+    mobileLongPressAction:
+      patch.mobileLongPressAction !== undefined
+        ? normalizeMobileLongPressAction(
+            patch.mobileLongPressAction,
+            current.mobileLongPressAction
+          )
+        : current.mobileLongPressAction,
+    mobileDefaultOrientation:
+      patch.mobileDefaultOrientation !== undefined
+        ? normalizeMobileStageOrientationMode(
+            patch.mobileDefaultOrientation,
+            current.mobileDefaultOrientation
+          )
+        : current.mobileDefaultOrientation,
+    smartClipboardWindowMinutes:
+      patch.smartClipboardWindowMinutes !== undefined
+        ? normalizeSmartClipboardWindowMinutes(
+            patch.smartClipboardWindowMinutes,
+            current.smartClipboardWindowMinutes
+          )
+        : current.smartClipboardWindowMinutes,
+    stageTopBarMode:
+      patch.stageTopBarMode !== undefined
+        ? normalizeStageTopBarMode(patch.stageTopBarMode, current.stageTopBarMode)
+        : current.stageTopBarMode,
+    stageTopBarPrevMode:
+      patch.stageTopBarPrevMode !== undefined
+        ? normalizeStageNonLockedTopBarMode(patch.stageTopBarPrevMode, current.stageTopBarPrevMode)
+        : patch.stageTopBarMode !== undefined && patch.stageTopBarMode !== "locked_hidden"
+        ? normalizeStageNonLockedTopBarMode(patch.stageTopBarMode, current.stageTopBarPrevMode)
+        : current.stageTopBarPrevMode,
+    stageTopBarPullTabRatio:
+      patch.stageTopBarPullTabRatio !== undefined
+        ? clampNormalizedRatio(
+            patch.stageTopBarPullTabRatio,
+            0.06,
+            0.94,
+            current.stageTopBarPullTabRatio
+          )
+        : current.stageTopBarPullTabRatio,
+    stageFloatingBallEnabled:
+      patch.stageFloatingBallEnabled !== undefined
+        ? Boolean(patch.stageFloatingBallEnabled)
+        : patch.stageTopBarMode === "locked_hidden"
+        ? true
+        : current.stageFloatingBallEnabled,
+    mobileTopHudRailRatio:
+      patch.mobileTopHudRailRatio !== undefined
+        ? clampNormalizedRatio(
+            patch.mobileTopHudRailRatio,
+            0.12,
+            0.86,
+            current.mobileTopHudRailRatio
+          )
+        : current.mobileTopHudRailRatio,
+    desktopStageWindowMode:
+      patch.desktopStageWindowMode !== undefined
+        ? normalizeDesktopStageWindowMode(
+            patch.desktopStageWindowMode,
+            current.desktopStageWindowMode
+          )
+        : current.desktopStageWindowMode,
+    desktopSeparateStageWindow:
+      patch.desktopSeparateStageWindow !== undefined
+        ? Boolean(patch.desktopSeparateStageWindow)
+        : current.desktopSeparateStageWindow,
+    clipboardFilePromptEnabled:
+      patch.clipboardFilePromptEnabled !== undefined
+        ? Boolean(patch.clipboardFilePromptEnabled)
+        : current.clipboardFilePromptEnabled,
+    defaultPrivacyBlackoutOnConnect:
+      patch.defaultPrivacyBlackoutOnConnect !== undefined
+        ? Boolean(patch.defaultPrivacyBlackoutOnConnect)
+        : current.defaultPrivacyBlackoutOnConnect,
+    defaultLockHostOnDisconnect:
+      patch.defaultLockHostOnDisconnect !== undefined
+        ? Boolean(patch.defaultLockHostOnDisconnect)
+        : current.defaultLockHostOnDisconnect,
+    mobileEdgeShortcutsVisible:
+      patch.mobileEdgeShortcutsVisible !== undefined
+        ? Boolean(patch.mobileEdgeShortcutsVisible)
+        : current.mobileEdgeShortcutsVisible,
+    mobileAutoHideToolbar:
+      patch.mobileAutoHideToolbar !== undefined
+        ? Boolean(patch.mobileAutoHideToolbar)
+        : current.mobileAutoHideToolbar,
+    mobileShowMicInQuickBar:
+      patch.mobileShowMicInQuickBar !== undefined
+        ? Boolean(patch.mobileShowMicInQuickBar)
+        : current.mobileShowMicInQuickBar,
+    mobileAutoVddOnAspectMismatch:
+      patch.mobileAutoVddOnAspectMismatch !== undefined
+        ? Boolean(patch.mobileAutoVddOnAspectMismatch)
+        : current.mobileAutoVddOnAspectMismatch,
+  };
+  const storage = getStorageSafe();
+  if (storage) {
+    try {
+      storage.setItem(STAGE_PREFS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(new CustomEvent(STAGE_PREFS_SYNC_EVENT, { detail: next }));
+  }
+  return next;
+}
+
+export function resolveEffectiveEscDoubleTapMs(prefs: StageShortcutPreferences): number {
+  return prefs.customIntervalAdjusted ? prefs.doubleTapIntervalMs : 250;
+}
+
+export function loadMobileEdgeShortcutsVisible(): boolean {
+  return loadStageShortcutPreferences().mobileEdgeShortcutsVisible;
+}
+
+export function saveMobileEdgeShortcutsVisible(visible: boolean): boolean {
+  const next = Boolean(visible);
+  saveStageShortcutPreferences({ mobileEdgeShortcutsVisible: next });
+  return next;
+}
+
+export function loadMobileAutoHideToolbar(): boolean {
+  return loadStageShortcutPreferences().mobileAutoHideToolbar;
+}
+
+export function saveMobileAutoHideToolbar(enabled: boolean): boolean {
+  const next = Boolean(enabled);
+  saveStageShortcutPreferences({ mobileAutoHideToolbar: next });
+  return next;
+}
+
+export function loadMobileShowMicInQuickBar(): boolean {
+  return loadStageShortcutPreferences().mobileShowMicInQuickBar;
+}
+
+export function saveMobileShowMicInQuickBar(enabled: boolean): boolean {
+  const next = Boolean(enabled);
+  saveStageShortcutPreferences({ mobileShowMicInQuickBar: next });
+  return next;
+}
+
+export function loadMobileAutoVddOnAspectMismatch(): boolean {
+  return loadStageShortcutPreferences().mobileAutoVddOnAspectMismatch;
+}
+
+export function saveMobileAutoVddOnAspectMismatch(enabled: boolean): boolean {
+  const next = Boolean(enabled);
+  saveStageShortcutPreferences({ mobileAutoVddOnAspectMismatch: next });
+  return next;
+}
+
+// ---- Persisted Stage Scale Mode & Stream Quality Preferences (`globalDefault` + `byHost` LRU) ----
+
+export interface StageDisplayPreferences {
+  scaleMode: StageScaleMode;
+  customPhysicalScale: number;
+  qualityPreset: StreamQualityPreset;
+  userStreamFps: number | null;
+  customBitrateMbps: number | null;
+  preferYuv444: boolean;
+}
+
+export interface StageHostDisplayPreferencesEntry extends StageDisplayPreferences {
+  updatedAtMs: number;
+}
+
+export interface StageDisplayPreferencesStore {
+  globalDefault: StageDisplayPreferences;
+  byHost: Record<string, StageHostDisplayPreferencesEntry>;
+}
+
+export const STAGE_DISPLAY_PREFS_STORAGE_KEY = "kuku.remote.stageDisplayPrefs.v1";
+export const STAGE_DISPLAY_PREFS_SYNC_EVENT = "kuku-stage-display-prefs-changed";
+export const MAX_STAGE_DISPLAY_HOST_ENTRIES = 128;
+
+export const DEFAULT_STAGE_DISPLAY_PREFS: StageDisplayPreferences = {
+  scaleMode: "adaptive",
+  customPhysicalScale: 1.0,
+  qualityPreset: "auto",
+  userStreamFps: null,
+  customBitrateMbps: null,
+  preferYuv444: false,
+};
+
+const VALID_STREAM_QUALITY_PRESETS: ReadonlySet<StreamQualityPreset> = new Set<StreamQualityPreset>([
+  "auto",
+  "p720",
+  "p1080",
+  "p2k",
+  "p4k",
+  "original",
+  "ultra",
+  "balanced",
+  "smooth",
+  "low",
+  "ultra_low",
+]);
+
+export function normalizeStageScaleMode(
+  val: unknown,
+  fallback: StageScaleMode = DEFAULT_STAGE_DISPLAY_PREFS.scaleMode
+): StageScaleMode {
+  if (
+    val === "adaptive" ||
+    val === "cover" ||
+    val === "actual_1_1" ||
+    val === "stretch" ||
+    val === "custom"
+  ) {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeStreamQualityPreset(
+  val: unknown,
+  fallback: StreamQualityPreset = DEFAULT_STAGE_DISPLAY_PREFS.qualityPreset
+): StreamQualityPreset {
+  if (typeof val === "string" && VALID_STREAM_QUALITY_PRESETS.has(val as StreamQualityPreset)) {
+    return val as StreamQualityPreset;
+  }
+  return fallback;
+}
+
+function normalizeUserStreamFps(val: unknown, fallback: number | null = null): number | null {
+  if (val === undefined) return fallback;
+  if (val === null) return null;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.min(240, Math.max(5, Math.round(num)));
+}
+
+function normalizeCustomBitrateMbps(val: unknown, fallback: number | null = null): number | null {
+  if (val === undefined) return fallback;
+  if (val === null) return null;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.min(200, Math.max(0.2, Math.round(num * 100) / 100));
+}
+
+function normalizeStageDisplayPrefsRecord(
+  raw: Partial<StageDisplayPreferences> | null | undefined,
+  fallback: StageDisplayPreferences = DEFAULT_STAGE_DISPLAY_PREFS
+): StageDisplayPreferences {
+  if (!raw || typeof raw !== "object") {
+    return { ...fallback };
+  }
+  return {
+    scaleMode: normalizeStageScaleMode(raw.scaleMode, fallback.scaleMode),
+    customPhysicalScale:
+      raw.customPhysicalScale !== undefined
+        ? clampPhysicalScale(Number(raw.customPhysicalScale))
+        : fallback.customPhysicalScale,
+    qualityPreset: normalizeStreamQualityPreset(raw.qualityPreset, fallback.qualityPreset),
+    userStreamFps:
+      "userStreamFps" in raw
+        ? normalizeUserStreamFps(raw.userStreamFps, fallback.userStreamFps)
+        : fallback.userStreamFps,
+    customBitrateMbps:
+      "customBitrateMbps" in raw
+        ? normalizeCustomBitrateMbps(raw.customBitrateMbps, fallback.customBitrateMbps)
+        : fallback.customBitrateMbps,
+    preferYuv444:
+      typeof raw.preferYuv444 === "boolean" ? raw.preferYuv444 : fallback.preferYuv444,
+  };
+}
+
+export function loadStageDisplayPreferencesStore(): StageDisplayPreferencesStore {
+  const storage = getStorageSafe();
+  if (!storage) {
+    return {
+      globalDefault: { ...DEFAULT_STAGE_DISPLAY_PREFS },
+      byHost: {},
+    };
+  }
+  try {
+    const raw = storage.getItem(STAGE_DISPLAY_PREFS_STORAGE_KEY);
+    if (!raw) {
+      return {
+        globalDefault: { ...DEFAULT_STAGE_DISPLAY_PREFS },
+        byHost: {},
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<StageDisplayPreferencesStore> | null;
+    if (!parsed || typeof parsed !== "object") {
+      return {
+        globalDefault: { ...DEFAULT_STAGE_DISPLAY_PREFS },
+        byHost: {},
+      };
+    }
+    const globalDefault = normalizeStageDisplayPrefsRecord(
+      parsed.globalDefault,
+      DEFAULT_STAGE_DISPLAY_PREFS
+    );
+    const byHost: Record<string, StageHostDisplayPreferencesEntry> = {};
+    if (parsed.byHost && typeof parsed.byHost === "object") {
+      for (const [rawHostId, rawEntry] of Object.entries(parsed.byHost)) {
+        const hid = rawHostId.trim();
+        if (!hid || !rawEntry || typeof rawEntry !== "object") continue;
+        const normEntry = normalizeStageDisplayPrefsRecord(rawEntry, globalDefault);
+        const ts = Number((rawEntry as { updatedAtMs?: unknown }).updatedAtMs);
+        byHost[hid] = {
+          ...normEntry,
+          updatedAtMs: Number.isFinite(ts) && ts > 0 ? Math.round(ts) : 0,
+        };
+      }
+    }
+    return { globalDefault, byHost };
+  } catch {
+    return {
+      globalDefault: { ...DEFAULT_STAGE_DISPLAY_PREFS },
+      byHost: {},
+    };
+  }
+}
+
+export function resolveInitialStageDisplayPrefs(
+  hostId?: string | null
+): StageDisplayPreferences {
+  const store = loadStageDisplayPreferencesStore();
+  const hid = hostId?.trim() || "";
+  if (hid && store.byHost[hid]) {
+    const entry = store.byHost[hid];
+    return {
+      scaleMode: entry.scaleMode,
+      customPhysicalScale: entry.customPhysicalScale,
+      qualityPreset: entry.qualityPreset,
+      userStreamFps: entry.userStreamFps,
+      customBitrateMbps: entry.customBitrateMbps,
+      preferYuv444: entry.preferYuv444,
+    };
+  }
+  return { ...store.globalDefault };
+}
+
+export function loadStageDisplayPreferences(
+  hostId?: string | null
+): StageDisplayPreferences {
+  return resolveInitialStageDisplayPrefs(hostId);
+}
+
+export function loadPreferYuv444(hostId?: string | null): boolean {
+  return resolveInitialStageDisplayPrefs(hostId).preferYuv444;
+}
+
+export function savePreferYuv444(enabled: boolean, hostId?: string | null): boolean {
+  const next = Boolean(enabled);
+  saveStageDisplayPreferences(hostId, { preferYuv444: next });
+  return next;
+}
+
+export function saveStageDisplayPreferences(
+  hostId: string | null | undefined,
+  patch: Partial<StageDisplayPreferences>,
+  nowMs: number = Date.now()
+): StageDisplayPreferences {
+  const store = loadStageDisplayPreferencesStore();
+  const nextGlobal = normalizeStageDisplayPrefsRecord(patch, store.globalDefault);
+  const hid = hostId?.trim() || "";
+  const safeNow = Number.isFinite(nowMs) ? Math.round(nowMs) : Date.now();
+  const nextByHost: Record<string, StageHostDisplayPreferencesEntry> = { ...store.byHost };
+
+  let resolved: StageDisplayPreferences = nextGlobal;
+  if (hid) {
+    const hostBase = store.byHost[hid] ?? store.globalDefault;
+    const nextHostPrefs = normalizeStageDisplayPrefsRecord(patch, hostBase);
+    nextByHost[hid] = {
+      ...nextHostPrefs,
+      updatedAtMs: safeNow,
+    };
+    resolved = nextHostPrefs;
+  }
+
+  const hostEntries = Object.entries(nextByHost);
+  let prunedByHost = nextByHost;
+  if (hostEntries.length > MAX_STAGE_DISPLAY_HOST_ENTRIES) {
+    hostEntries.sort((a, b) => {
+      if (a[0] === hid) return -1;
+      if (b[0] === hid) return 1;
+      return b[1].updatedAtMs - a[1].updatedAtMs;
+    });
+    prunedByHost = {};
+    for (const [k, v] of hostEntries.slice(0, MAX_STAGE_DISPLAY_HOST_ENTRIES)) {
+      prunedByHost[k] = v;
+    }
+  }
+
+  const nextStore: StageDisplayPreferencesStore = {
+    globalDefault: nextGlobal,
+    byHost: prunedByHost,
+  };
+
+  const storage = getStorageSafe();
+  if (storage) {
+    try {
+      storage.setItem(STAGE_DISPLAY_PREFS_STORAGE_KEY, JSON.stringify(nextStore));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(
+      new CustomEvent(STAGE_DISPLAY_PREFS_SYNC_EVENT, {
+        detail: { hostId: hid || null, prefs: resolved },
+      })
+    );
+  }
+  return resolved;
+}
+
+// ---- Per-Host Remembered Privacy Blackout & Auto-Lock Preferences ----
+
+export interface StageHostPrivacyPreferences {
+  blackoutEnabled?: boolean;
+  lockHostOnExit?: boolean;
+  updatedAtMs: number;
+}
+
+export interface ResolvedHostPrivacyPreferences {
+  blackoutEnabled: boolean;
+  lockHostOnExit: boolean;
+  hasBlackoutOverride: boolean;
+  hasLockOnExitOverride: boolean;
+}
+
+export const STAGE_PRIVACY_PREFS_STORAGE_KEY = "kuku.remote.hostPrivacyPrefs.v1";
+export const STAGE_PRIVACY_PREFS_SYNC_EVENT = "kuku-stage-privacy-prefs-changed";
+const MAX_STAGE_PRIVACY_HOST_ENTRIES = 128;
+
+function normalizeHostPrivacyEntry(raw: unknown): StageHostPrivacyPreferences | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const entry: StageHostPrivacyPreferences = {
+    updatedAtMs:
+      typeof obj.updatedAtMs === "number" && Number.isFinite(obj.updatedAtMs) && obj.updatedAtMs > 0
+        ? Math.round(obj.updatedAtMs)
+        : 0,
+  };
+  if (typeof obj.blackoutEnabled === "boolean") {
+    entry.blackoutEnabled = obj.blackoutEnabled;
+  }
+  if (typeof obj.lockHostOnExit === "boolean") {
+    entry.lockHostOnExit = obj.lockHostOnExit;
+  }
+  if (entry.blackoutEnabled === undefined && entry.lockHostOnExit === undefined) {
+    return null;
+  }
+  return entry;
+}
+
+export function loadHostPrivacyPreferencesMap(): Record<string, StageHostPrivacyPreferences> {
+  const storage = getStorageSafe();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(STAGE_PRIVACY_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const result: Record<string, StageHostPrivacyPreferences> = {};
+    for (const [rawHostId, rawEntry] of Object.entries(parsed)) {
+      const hid = rawHostId.trim();
+      if (!hid) continue;
+      const normalized = normalizeHostPrivacyEntry(rawEntry);
+      if (normalized) {
+        result[hid] = normalized;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function resolveHostPrivacyPreferences(
+  hostId?: string | null,
+  globalPrefs?: Pick<
+    StageShortcutPreferences,
+    "defaultPrivacyBlackoutOnConnect" | "defaultLockHostOnDisconnect"
+  >
+): ResolvedHostPrivacyPreferences {
+  const defaultBlackout = Boolean(globalPrefs?.defaultPrivacyBlackoutOnConnect);
+  const defaultLock = Boolean(globalPrefs?.defaultLockHostOnDisconnect);
+  const hid = hostId?.trim() || "";
+  if (!hid) {
+    return {
+      blackoutEnabled: defaultBlackout,
+      lockHostOnExit: defaultLock,
+      hasBlackoutOverride: false,
+      hasLockOnExitOverride: false,
+    };
+  }
+  const map = loadHostPrivacyPreferencesMap();
+  const entry = map[hid];
+  const hasBlackoutOverride = typeof entry?.blackoutEnabled === "boolean";
+  const hasLockOnExitOverride = typeof entry?.lockHostOnExit === "boolean";
+  return {
+    blackoutEnabled: hasBlackoutOverride ? Boolean(entry?.blackoutEnabled) : defaultBlackout,
+    lockHostOnExit: hasLockOnExitOverride ? Boolean(entry?.lockHostOnExit) : defaultLock,
+    hasBlackoutOverride,
+    hasLockOnExitOverride,
+  };
+}
+
+export function saveHostPrivacyPreference(
+  hostId: string,
+  patch: { blackoutEnabled?: boolean; lockHostOnExit?: boolean },
+  nowMs: number = Date.now()
+): StageHostPrivacyPreferences {
+  const hid = hostId.trim();
+  const safeNow = Number.isFinite(nowMs) ? Math.round(nowMs) : Date.now();
+  const map = loadHostPrivacyPreferencesMap();
+  const existing = (hid ? map[hid] : undefined) ?? { updatedAtMs: safeNow };
+  const nextEntry: StageHostPrivacyPreferences = {
+    ...(typeof existing.blackoutEnabled === "boolean"
+      ? { blackoutEnabled: existing.blackoutEnabled }
+      : {}),
+    ...(typeof existing.lockHostOnExit === "boolean"
+      ? { lockHostOnExit: existing.lockHostOnExit }
+      : {}),
+    ...(typeof patch.blackoutEnabled === "boolean"
+      ? { blackoutEnabled: patch.blackoutEnabled }
+      : {}),
+    ...(typeof patch.lockHostOnExit === "boolean"
+      ? { lockHostOnExit: patch.lockHostOnExit }
+      : {}),
+    updatedAtMs: safeNow,
+  };
+  if (hid) {
+    map[hid] = nextEntry;
+    const entries = Object.entries(map);
+    let nextMap = map;
+    if (entries.length > MAX_STAGE_PRIVACY_HOST_ENTRIES) {
+      entries.sort((a, b) => {
+        if (a[0] === hid) return -1;
+        if (b[0] === hid) return 1;
+        return b[1].updatedAtMs - a[1].updatedAtMs;
+      });
+      nextMap = {};
+      for (const [k, v] of entries.slice(0, MAX_STAGE_PRIVACY_HOST_ENTRIES)) {
+        nextMap[k] = v;
+      }
+    }
+    const storage = getStorageSafe();
+    if (storage) {
+      try {
+        storage.setItem(STAGE_PRIVACY_PREFS_STORAGE_KEY, JSON.stringify(nextMap));
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(
+        new CustomEvent(STAGE_PRIVACY_PREFS_SYNC_EVENT, {
+          detail: { hostId: hid, prefs: nextEntry },
+        })
+      );
+    }
+  }
+  return nextEntry;
+}

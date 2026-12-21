@@ -41,34 +41,48 @@ import {
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
+  isRemoteHostOtaIndeterminate,
 } from "../utils/remoteHostOta";
 import type { ViewportTransform } from "../utils/kukuDesktopInput";
 import {
+  normalizeStageRotationDeg,
   STAGE_CUSTOM_SCALE_PRESETS,
+  type StageRotationDeg,
   type StageScaleMode,
 } from "../utils/stageViewportEngine";
 import {
   STAGE_PREFS_SYNC_EVENT,
+  DEFAULT_WIN_TO_MAC_MODIFIER_MAP,
   clampDesktopPullTabLeftPx,
   clampFloatingBallPosition,
   clampNormalizedRatio,
   computeNextPinToggleTopBarMode,
   computeToggleLockHideTopBarPatch,
+  detectWinToMacModifierPreset,
   isDesktopTopBarEffectivelyPinned,
   loadStageShortcutPreferences,
   saveStageShortcutPreferences,
+  type MacModifierTarget,
   type MacWinKeymapMode,
+  type PreferredVideoCodec,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
+import { isLocalMacClient } from "../utils/hidKeyMap";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
+  formatHostEncryptionDetail,
   formatStageConnectionMode,
   isHostDirectWanP2p,
   isHostOnLan,
   resolveStageTransportBadge,
 } from "../utils/lanTransport";
+import {
+  compactTransportBadgeLabel,
+  resolveDesktopStageBarLayout,
+} from "../utils/desktopStageBarLayout";
 import {
   computeMatchedSecondDisplayResolution,
   shouldAutoEnableHiDpi,
@@ -79,10 +93,15 @@ import type {
 } from "../utils/displayResolutionPolicy";
 import {
   DEVICE_ROUTE_OVERRIDE_EVENT,
+  getDevicePreferredEndpoint,
   getDeviceRouteModeOverride,
+  setDevicePreferredEndpoint,
   setDeviceRouteModeOverride,
+  subscribeDevicePreferredEndpoints,
   type DeviceRouteModeOverride,
 } from "../utils/deviceRouteOverride";
+import type { DeviceEndpointCandidate } from "../types/remote";
+import { EndpointSwitchPopover, type EndpointSelectionPayload } from "./EndpointSwitchPopover";
 import {
   clearSavedDisplaySystemScale,
   getSavedDisplaySystemScale,
@@ -133,6 +152,8 @@ export interface DesktopStageBarProps {
   isTargetRunning: boolean;
   switchableTargets: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }>;
   onSelectTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  onOpenDisplayInTab?: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  onOpenAllDisplaysInTabs?: (host: ConnectedHostView, targets: RemoteTargetSummary[]) => void;
   onRefreshHosts?: () => Promise<void> | void;
   onShowToast?: (msg: string) => void;
   onShowStageHudToast?: (msg: string, durationMs?: number) => void;
@@ -157,13 +178,29 @@ export interface DesktopStageBarProps {
   preferYuv444?: boolean;
   liveYuv444?: boolean;
   onTogglePreferYuv444?: () => void;
+  hybridGfxEnabled?: boolean;
+  liveHybridGfxActive?: boolean;
+  hybridPipelineMode?: "classic_video" | "hybrid_gfx_v1" | "pure_tile_lite";
+  hybridSharpCoveragePct?: number;
+  hybridTileKbps?: number;
+  hybridTileDecodeMs?: number;
+  onToggleHybridGfx?: () => void;
+  dataSaver?: boolean;
+  onToggleDataSaver?: () => void;
+  preferredCodec?: PreferredVideoCodec;
+  supportedCodecs?: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean };
+  onChangePreferredCodec?: (codec: PreferredVideoCodec) => void;
   onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
   onChangeTargetFps?: (fps: number | null) => void;
   onApplyStreamQuality?: (preset: StreamQualityPreset, customMbps: number | null) => void;
+  desktopCursorMode?: "smart" | "controller" | "locked";
+  onChangeDesktopCursorMode?: (mode: "smart" | "controller" | "locked") => void;
   relativeMouseLocked: boolean;
   onToggleRelativeMouse?: () => void;
   pointerSpeed?: number;
   onChangePointerSpeed?: (speed: number) => void;
+  desktopRelativeSpeed?: number;
+  onChangeDesktopRelativeSpeed?: (next: number) => void;
   stageScaleMode?: StageScaleMode;
   customPhysicalScale?: number;
   effectivePhysicalScale?: number;
@@ -181,11 +218,13 @@ export interface DesktopStageBarProps {
   smartMacWinMap: boolean;
   macWinKeymapMode?: MacWinKeymapMode;
   onToggleSmartMacWinMap?: () => void;
+  winToMacModifierMap?: WinToMacModifierMap;
+  onToggleWinToMacModifierMap?: () => void;
   captureSystemShortcuts?: boolean;
   onToggleCaptureSystemShortcuts?: () => void;
   trackpadGesturePassthrough?: boolean;
   onToggleTrackpadGesturePassthrough?: () => void;
-  cssRotated90: boolean | 0 | 90 | -90;
+  cssRotated90: boolean | StageRotationDeg;
   onToggleRotateScreen?: () => void;
   viewport: ViewportTransform;
   onResetViewport?: () => void;
@@ -213,6 +252,12 @@ export interface DesktopStageBarProps {
   portMappingActiveCount?: number;
   remoteAudioEnabled?: boolean;
   onToggleRemoteAudio?: () => void;
+  micUplinkActive?: boolean;
+  micUplinkSupported?: boolean;
+  micUplinkMode?: "continuous" | "push_to_talk";
+  onToggleMicUplink?: () => void;
+  onMicUplinkPttChange?: (pressed: boolean) => void;
+  onChangeMicUplinkMode?: (mode: "continuous" | "push_to_talk") => void;
   hostMuted: boolean;
   onToggleHostMuted?: () => void;
   blackoutEnabled: boolean;
@@ -240,6 +285,10 @@ export interface DesktopStageBarProps {
   onUntrackVirtualDisplay?: (hostId: string, targetId: string) => void;
   onDisconnectSession?: () => void;
   onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
+  endpointCandidates?: DeviceEndpointCandidate[];
+  endpointDefaultPort?: number;
+  onReconnectWithEndpoint?: (deviceId: string, payload: EndpointSelectionPayload) => void;
+  onAddCustomEndpoint?: (hostId: string, addr: string) => Promise<void> | void;
   remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
   onUpdateRemoteHostUpdateStatus?: (status: RemoteHostUpdateStatus) => void;
 }
@@ -408,6 +457,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     isTargetRunning,
     switchableTargets,
     onSelectTarget,
+    onOpenDisplayInTab,
+    onOpenAllDisplaysInTabs,
     onCloseTab,
     onBackToDevices,
     streamStats,
@@ -428,13 +479,29 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     preferYuv444 = false,
     liveYuv444 = false,
     onTogglePreferYuv444,
+    hybridGfxEnabled = false,
+    liveHybridGfxActive = false,
+    hybridPipelineMode = "classic_video",
+    hybridSharpCoveragePct = 0,
+    hybridTileKbps = 0,
+    hybridTileDecodeMs = 0,
+    onToggleHybridGfx,
+    dataSaver = false,
+    onToggleDataSaver,
+    preferredCodec = "auto",
+    supportedCodecs,
+    onChangePreferredCodec,
     onChangeQualityPreset,
     onChangeTargetFps,
     onApplyStreamQuality,
+    desktopCursorMode = "smart",
+    onChangeDesktopCursorMode,
     relativeMouseLocked,
     onToggleRelativeMouse,
     pointerSpeed = 1.0,
     onChangePointerSpeed,
+    desktopRelativeSpeed,
+    onChangeDesktopRelativeSpeed,
     stageScaleMode = "adaptive",
     customPhysicalScale = 1.0,
     effectivePhysicalScale = 1.0,
@@ -452,6 +519,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     smartMacWinMap,
     macWinKeymapMode,
     onToggleSmartMacWinMap,
+    winToMacModifierMap,
+    onToggleWinToMacModifierMap,
     captureSystemShortcuts = true,
     onToggleCaptureSystemShortcuts,
     trackpadGesturePassthrough = true,
@@ -481,6 +550,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     portMappingActiveCount = 0,
     remoteAudioEnabled = true,
     onToggleRemoteAudio,
+    micUplinkActive = false,
+    micUplinkSupported,
+    micUplinkMode = "continuous",
+    onToggleMicUplink,
+    onMicUplinkPttChange,
+    onChangeMicUplinkMode,
     hostMuted,
     onToggleHostMuted,
     blackoutEnabled,
@@ -503,6 +578,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onUntrackVirtualDisplay,
     onDisconnectSession,
     onReconnectWithRouteMode,
+  endpointCandidates = [],
+  endpointDefaultPort = 17582,
+  onReconnectWithEndpoint,
+  onAddCustomEndpoint,
     onRefreshHosts,
     onShowToast,
     onShowStageHudToast,
@@ -510,9 +589,52 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onUpdateRemoteHostUpdateStatus,
   } = props;
 
-  const [openMenu, setOpenMenu] = useState<"none" | "switcher" | "signal" | "scale" | "control">(
-    "none"
-  );
+  const [openMenu, setOpenMenu] = useState<
+    "none" | "switcher" | "signal" | "scale" | "cursorMode" | "control"
+  >("none");
+  const effDesktopSpeed = desktopRelativeSpeed ?? pointerSpeed;
+  const onDesktopSpeed = onChangeDesktopRelativeSpeed ?? onChangePointerSpeed;
+  const [speedDraft, setSpeedDraft] = useState<string>(() => effDesktopSpeed.toFixed(1));
+  const speedInputFocusedRef = useRef(false);
+  const micPttHeldRef = useRef(false);
+  const onMicUplinkPttChangeRef = useRef(onMicUplinkPttChange);
+  onMicUplinkPttChangeRef.current = onMicUplinkPttChange;
+
+  useEffect(() => {
+    const releasePtt = () => {
+      if (micPttHeldRef.current) {
+        micPttHeldRef.current = false;
+        onMicUplinkPttChangeRef.current?.(false);
+      }
+    };
+    window.addEventListener("blur", releasePtt);
+    return () => {
+      window.removeEventListener("blur", releasePtt);
+      releasePtt();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!speedInputFocusedRef.current) {
+      setSpeedDraft(effDesktopSpeed.toFixed(1));
+    }
+  }, [effDesktopSpeed]);
+
+  const commitSpeedDraft = (raw: string, normalizeDraft: boolean) => {
+    if (!onDesktopSpeed) return;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || raw.trim() === "") {
+      if (normalizeDraft) {
+        setSpeedDraft(effDesktopSpeed.toFixed(1));
+      }
+      return;
+    }
+    const clamped = Math.round(Math.min(20.0, Math.max(0.2, parsed)) * 10) / 10;
+    onDesktopSpeed(clamped);
+    if (normalizeDraft) {
+      setSpeedDraft(clamped.toFixed(1));
+    }
+  };
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
   const [virtualDispBusy, setVirtualDispBusy] = useState(false);
@@ -543,10 +665,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const [deviceRouteMode, setDeviceRouteMode] = useState<DeviceRouteModeOverride>(() =>
     activeHost?.host_id ? getDeviceRouteModeOverride(activeHost.host_id) : "inherit"
   );
+  const [preferredEndpoint, setPreferredEndpoint] = useState<string | null>(() =>
+    activeHost?.host_id ? getDevicePreferredEndpoint(activeHost.host_id) : null
+  );
 
   useEffect(() => {
     const hid = activeHost?.host_id ?? "";
     setDeviceRouteMode(hid ? getDeviceRouteModeOverride(hid) : "inherit");
+    setPreferredEndpoint(hid ? getDevicePreferredEndpoint(hid) : null);
     const onRouteChange = (ev: Event) => {
       const detail = (ev as CustomEvent<{ deviceId?: string; mode?: DeviceRouteModeOverride }>)
         .detail;
@@ -555,7 +681,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       }
     };
     window.addEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
-    return () => window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
+    const unsubEp = subscribeDevicePreferredEndpoints(() => {
+      setPreferredEndpoint(hid ? getDevicePreferredEndpoint(hid) : null);
+      setDeviceRouteMode(hid ? getDeviceRouteModeOverride(hid) : "inherit");
+    });
+    return () => {
+      window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
+      unsubEp();
+    };
   }, [activeHost?.host_id]);
   const [viewBarHidden, setViewBarHidden] = useState(false);
   const [displayModesInfo, setDisplayModesInfo] = useState<RemoteDisplayModesView | null>(null);
@@ -720,10 +853,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
           [1366, 768],
           [1280, 720],
         ];
+        const isVirt = Boolean(activeTarget.capabilities.desktop?.is_virtual);
         const merged = [[cw, ch] as [number, number], ...std].filter(
           ([w, h], idx, arr) =>
-            w <= cw &&
-            h <= ch &&
+            (isVirt || (w <= cw && h <= ch)) &&
             arr.findIndex(([x, y]) => x === w && y === h) === idx
         );
         setDisplayModesInfo({
@@ -1018,7 +1151,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     }
   };
 
-  const handleSelectHostDisplayRes = (rawVal: string) => {
+  const handleSelectHostDisplayRes = (rawVal: string, explicitHiDpi?: boolean | null) => {
     if (!activeHost || !activeTarget || switchingDisplayRes) return;
     if (rawVal === "fit_window") {
       if (onRequestDisplayResolution) {
@@ -1055,11 +1188,29 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         return;
       }
     }
+    const selectedMode =
+      rawVal !== "restore"
+        ? matchedModes?.modes.find((m) => m.width === reqW && m.height === reqH)
+        : undefined;
     const reqHiDpi =
       rawVal === "restore"
         ? null
+        : explicitHiDpi !== undefined
+        ? hostSupportsHiDpi
+          ? explicitHiDpi
+          : null
+        : hiDpiOverride !== undefined && hiDpiOverride !== null
+        ? hostSupportsHiDpi
+          ? hiDpiOverride
+          : null
         : hostSupportsHiDpi
-        ? hiDpiOverride ?? (effectiveHiDpiEnabled ? true : null)
+        ? selectedMode?.has_hi_dpi === false && selectedMode?.has_lo_dpi !== false
+          ? false
+          : selectedMode?.has_hi_dpi === true && selectedMode?.has_lo_dpi === false
+          ? true
+          : effectiveHiDpiEnabled
+          ? true
+          : null
         : null;
     if (onRequestDisplayResolution) {
       const orig = matchedModes?.original ?? activeTarget.resolution;
@@ -1143,27 +1294,20 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         // Fallback for older hosts: lock stream spatial ceiling to match requested resolution
         onDisplayResolutionApplied?.();
         const shortEdge = reqW > 0 && reqH > 0 ? Math.min(reqW, reqH) : null;
-        void (
-          remoteApi.setRemoteStreamQuality as (
-            hostId: string,
-            targetId: string,
-            preset: StreamQualityPreset,
-            maxFps?: number | null,
-            maxHeightPx?: number | null,
-            bitrateKbps?: number | null,
-            dynamicFps?: boolean | null,
-            yuv444?: boolean | null
-          ) => Promise<void>
-        )(
-          activeHost.host_id,
-          activeTarget.id,
-          shortEdge ? "ultra" : "auto",
-          targetFps,
-          shortEdge,
-          customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
-          fpsAuto,
-          preferYuv444
-        ).catch(() => {});
+        void remoteApi
+          .setRemoteStreamQuality(
+            activeHost.host_id,
+            activeTarget.id,
+            shortEdge ? "ultra" : "auto",
+            targetFps,
+            shortEdge,
+            customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
+            fpsAuto,
+            preferYuv444,
+            dataSaver,
+            preferredCodec
+          )
+          .catch(() => {});
       })
       .finally(() => setSwitchingDisplayRes(false));
   };
@@ -1220,6 +1364,46 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       setOpenMenu("none");
     }
   }, [stagePrefs.stageTopBarMode]);
+
+  const [macNotchGeo, setMacNotchGeo] = useState<{
+    topInsetPx: number;
+    notchLeftPx: number;
+    notchRightPx: number;
+  }>({ topInsetPx: 0, notchLeftPx: 0, notchRightPx: 0 });
+
+  useEffect(() => {
+    const empty = { topInsetPx: 0, notchLeftPx: 0, notchRightPx: 0 };
+    if (!isFullscreen || !isLocalMacClient() || isWebControllerRuntime()) {
+      setMacNotchGeo(empty);
+      return;
+    }
+    let cancelled = false;
+    const syncNotch = () => {
+      void remoteApi
+        .getWindowNotchGeometry()
+        .then((geo) => {
+          if (cancelled) return;
+          setMacNotchGeo({
+            topInsetPx: geo.top_inset_px,
+            notchLeftPx: geo.notch_left_px,
+            notchRightPx: geo.notch_right_px,
+          });
+        })
+        .catch(() => {
+          if (!cancelled) setMacNotchGeo(empty);
+        });
+    };
+    syncNotch();
+    const settleTimer = window.setTimeout(syncNotch, 120);
+    window.addEventListener("resize", syncNotch);
+    window.addEventListener("focus", syncNotch);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(settleTimer);
+      window.removeEventListener("resize", syncNotch);
+      window.removeEventListener("focus", syncNotch);
+    };
+  }, [isFullscreen]);
 
   useEffect(() => {
     if (relativeMouseLocked) {
@@ -1372,6 +1556,17 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     openMenu !== "none" ||
     Boolean(toolbarForceRevealed);
 
+  const notchAvoidBand =
+    isFullscreen &&
+    macNotchGeo.topInsetPx > 0 &&
+    macNotchGeo.notchRightPx > macNotchGeo.notchLeftPx
+      ? {
+          leftPx: macNotchGeo.notchLeftPx,
+          rightPx: macNotchGeo.notchRightPx,
+          marginPx: 12,
+        }
+      : null;
+
   const effectivePullTabRatio = dragPullRatio ?? stagePrefs.stageTopBarPullTabRatio;
   const pullTabLeftPx = clampDesktopPullTabLeftPx({
     ratio: effectivePullTabRatio,
@@ -1379,6 +1574,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     pillWidth: 64,
     macTrafficLightInset,
     hasRightAndroidDockRail: !isDesktopTarget,
+    notchAvoidBand,
   });
 
   const clampedFb = clampFloatingBallPosition({
@@ -1440,10 +1636,15 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
   const handleToggleFloatingBall = () => {
     const next = !floatingBallEnabled;
+    if (!next && isLockedHidden) {
+      notifyStageHud(t("proHome.fbLockedHint"), 2400);
+      return;
+    }
     const saved = saveStageShortcutPreferences({ stageFloatingBallEnabled: next });
     setStagePrefs(saved);
     if (!next) {
       setFloatingBallExpanded(false);
+      notifyStageHud(t("proHome.fbHiddenToast"), 2200);
     }
   };
 
@@ -1456,18 +1657,24 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   };
 
   const yuv444StatusBadge = preferYuv444
-    ? liveYuv444
+    ? dataSaver
+      ? t("stage.yuv444PausedByDataSaverBadge")
+      : liveYuv444
       ? t("stage.yuv444ActiveBadge")
       : t("stage.yuv444FallbackBadge")
     : null;
 
-  const qualityBadgeLabel =
+  const baseQualityBadgeLabel =
     qualityPreset === "original"
       ? t("stage.proQualityOriginalShort")
       : qualityPreset === "p4k" || qualityPreset === "ultra"
       ? "4K"
+      : qualityPreset === "p3k"
+      ? "3K"
       : qualityPreset === "p2k"
       ? "2K"
+      : qualityPreset === "p15k"
+      ? "1.5K"
       : qualityPreset === "p1080" || qualityPreset === "balanced"
       ? "1080P"
       : qualityPreset === "p720" ||
@@ -1476,6 +1683,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         qualityPreset === "ultra_low"
       ? "720P"
       : t("stage.proQualityAutoShort");
+
+  const qualityBadgeLabel = dataSaver
+    ? `${baseQualityBadgeLabel} · ${t("stage.dataSaverShortBadge")}`
+    : baseQualityBadgeLabel;
 
   const isWebRuntime = isWebControllerRuntime();
   const hostMonitors = activeHost?.targets ?? [];
@@ -1604,6 +1815,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   }, [activeHost, cycleMonitors, activeCycleIndex, onSelectTarget]);
 
   const transportBadge = activeHost ? resolveTransportBadge(t, activeHost, udpFastActive) : null;
+  const activeTabCount = useHostTabMode ? stageHostTabs.length : tabs.length;
+  const barLayout = resolveDesktopStageBarLayout(
+    viewportSize.w,
+    activeTabCount,
+    macTrafficLightInset > 20
+  );
+  const isCompactBar = barLayout.isCompact;
   const targetResW = activeTarget?.resolution?.[0] || 0;
   const targetResH = activeTarget?.resolution?.[1] || 0;
   const streamResW = streamStats.w || 0;
@@ -1629,6 +1847,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
   return (
     <>
+      {!isFullscreen && isOverlayMode && !overlayBarVisible && !relativeMouseLocked && (
+        <div
+          className="kr-pro-window-drag-strip"
+          data-tauri-drag-region
+        />
+      )}
       {isOverlayMode && !isLockedHidden && !relativeMouseLocked && !overlayBarVisible && (
         <Button variant="ghost" size="xs"
           ref={pullTabRef}
@@ -1690,6 +1914,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               pillWidth: 64,
               macTrafficLightInset,
               hasRightAndroidDockRail: !isDesktopTarget,
+              notchAvoidBand,
             });
             setDragPullRatio(clampNormalizedRatio((nextLeft + 32) / vw, 0.06, 0.94, 0.5));
           }}
@@ -1744,10 +1969,17 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         ref={rootRef}
         className={`kr-pro-stage-bar-wrap${isFullscreen ? " is-fullscreen" : ""}${
           isEffectivelyPinned ? " is-pinned" : " is-floating-overlay"
-        }${overlayBarVisible ? " is-visible" : ""}`}
+        }${overlayBarVisible ? " is-visible" : ""}${
+          isFullscreen && macNotchGeo.topInsetPx > 0 ? " has-mac-notch" : ""
+        }`}
         style={
-          relativeMouseLocked
-            ? { pointerEvents: "none", cursor: "none" }
+          relativeMouseLocked || (isFullscreen && macNotchGeo.topInsetPx > 0)
+            ? {
+                ...(relativeMouseLocked ? { pointerEvents: "none", cursor: "none" } : {}),
+                ...(isFullscreen && macNotchGeo.topInsetPx > 0
+                  ? { paddingTop: Math.ceil(macNotchGeo.topInsetPx) }
+                  : {}),
+              }
             : undefined
         }
         onClickCapture={blurToolbarButtonOnMouseClick}
@@ -1773,13 +2005,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         }}
       >
         <header
-          className="kr-pro-topbar ku-stage-toolbar"
+          className={`kr-pro-topbar ku-stage-toolbar is-tier-${barLayout.tier}${isCompactBar ? " is-compact" : ""}`}
           onKeyDown={containPanelNavigation} onKeyUp={containPanelNavigation}
           style={{ paddingLeft: macTrafficLightInset }}
           data-tauri-drag-region={relativeMouseLocked ? undefined : true}
         >
           {/* Left: Controller / Back badge + Browser-style Display Tabs + `+` + Signal & Timer */}
-          <div className="kr-pro-topbar-left">
+          <div
+            className="kr-pro-topbar-left"
+            data-tauri-drag-region={relativeMouseLocked ? undefined : true}
+          >
             <Button variant="ghost" size="xs"
               type="button"
               className={`kr-pro-user-chip${
@@ -1863,8 +2098,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       matchedHost?.host_name?.trim() ||
                       entry.title.split(" · ")[0]?.trim() ||
                       entry.hostId;
+                    const hasSiblingSameHostTab =
+                      stageHostTabs.filter((tb) => tb.hostId === entry.hostId).length > 1;
                     const showDisplayBadge = Boolean(
-                      matchedHost && matchedHost.targets.length > 1 && matchedTarget
+                      matchedHost &&
+                        (matchedHost.targets.length > 1 || hasSiblingSameHostTab) &&
+                        matchedTarget
                     );
                     const displayBadge =
                       showDisplayBadge && matchedTarget
@@ -1896,7 +2135,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     );
                     return (
                       <div
-                        key={`${entry.hostId}:${idx}`}
+                        key={`${entry.hostId}::${entry.targetId || idx}`}
                         data-stage-tab-idx={idx}
                         role="tab"
                         aria-selected={isSelected}
@@ -2109,7 +2348,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             </svg>
                           )}
                           <span className="kr-pro-tab-title">{hostName}</span>
-                          {displayBadge && (
+                          {displayBadge && barLayout.showTabDisplayBadge && (
                             <span className="kr-pro-tab-disp-badge">{displayBadge}</span>
                           )}
                         </Button>
@@ -2397,6 +2636,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       const active =
                         activeHost?.host_id === host.host_id && activeTarget?.id === target.id;
                       const isVirt = Boolean(target.capabilities.desktop?.is_virtual);
+                      const canAddTabRow =
+                        Boolean(onOpenDisplayInTab) &&
+                        singleWindowMode &&
+                        !isDedicatedSlotWindow &&
+                        activeHost?.host_id === host.host_id &&
+                        !isAllDisplaysTarget(target) &&
+                        !active;
                       const canPopoutRow =
                         canOpenMultiDisplayWindows &&
                         activeHost?.host_id === host.host_id &&
@@ -2431,6 +2677,23 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 : `${target.resolution[0]}×${target.resolution[1]}`}
                             </span>
                           </Button>
+                          {canAddTabRow && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              type="button"
+                              className="kr-btn"
+                              title={t("stage.openDisplayInNewTabTitle")}
+                              aria-label={t("stage.openDisplayInNewTabTitle")}
+                              style={{ height: 26, minHeight: 26, padding: "0 7px", fontSize: 11.5, flexShrink: 0 }}
+                              onClick={() => {
+                                onOpenDisplayInTab?.(host, target);
+                                setOpenMenu("none");
+                              }}
+                            >
+                              +
+                            </Button>
+                          )}
                           {canPopoutRow && (
                             <Button variant="outline" size="sm"
                               type="button"
@@ -2461,6 +2724,25 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       );
                     })}
+                    {singleWindowMode &&
+                      !isDedicatedSlotWindow &&
+                      Boolean(onOpenAllDisplaysInTabs) &&
+                      activeHost &&
+                      individualHostMonitors.length > 1 && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          type="button"
+                          className="kr-btn"
+                          style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginTop: 3 }}
+                          onClick={() => {
+                            setOpenMenu("none");
+                            onOpenAllDisplaysInTabs?.(activeHost, individualHostMonitors);
+                          }}
+                        >
+                          <span>{t("stage.openAllDisplaysInTabsBtn")}</span>
+                        </Button>
+                      )}
                     {canOpenMultiDisplayWindows && (
                       <Button variant="default" size="sm"
                         type="button"
@@ -2550,6 +2832,37 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             + 4K
                           </Button>
                         </div>
+                        {activeTarget?.capabilities.desktop?.is_virtual && (
+                          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 5, marginTop: 4 }}>
+                            {([
+                              { w: 1920, h: 1080, label: "1080p" },
+                              { w: 2560, h: 1440, label: "2K" },
+                              { w: 3840, h: 2160, label: "4K" },
+                            ] as const).map((preset) => {
+                              const curRes = matchedModes?.current ?? activeTarget.resolution;
+                              const isCur = curRes[0] === preset.w && curRes[1] === preset.h;
+                              return (
+                                <Button
+                                  key={preset.label}
+                                  variant={isCur ? "default" : "outline"}
+                                  size="sm"
+                                  type="button"
+                                  className={`kr-btn${isCur ? " primary" : ""}`}
+                                  disabled={virtualDispBusy || switchingDisplayRes}
+                                  style={{ height: 26, minHeight: 26, padding: "0 6px", fontSize: 11 }}
+                                  onClick={() =>
+                                    handleSelectHostDisplayRes(
+                                      `${preset.w}x${preset.h}`,
+                                      virtualDispHiDpi && preset.w < 3840 ? undefined : false
+                                    )
+                                  }
+                                >
+                                  {preset.label}
+                                </Button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </>
                     )}
                     <div className="kr-pro-divider" />
@@ -2571,7 +2884,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
             {/* Live Transport Badge + FPS + RTT + Resolution + Elapsed Timer */}
             {activeHost && activeTarget && transportBadge && (
-              <div style={{ position: "relative", display: "flex", alignItems: "center", flexShrink: 0 }}>
+              <div style={{ position: "relative", display: "flex", alignItems: "center", minWidth: 0, flex: "0 1 auto" }}>
                 <Button variant="ghost" size="xs"
                   type="button"
                   aria-expanded={openMenu === "signal"}
@@ -2611,9 +2924,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     className={`kr-pro-transport-chip ${transportBadge.tone}`}
                     title={transportBadge.tooltip}
                   >
-                    {transportBadge.label}
+                    {barLayout.useShortTransportLabel
+                      ? compactTransportBadgeLabel(transportBadge.label)
+                      : transportBadge.label}
                   </span>
-                  {activeHost.connected && (
+                  {activeHost.connected && barLayout.showHudInline && (
                     <span className="kr-pro-hud-inline">
                       <span
                         className="kr-pro-hud-metric"
@@ -2634,7 +2949,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       >
                         {effRtt > 0 ? `${effRtt}ms` : "1ms"}
                       </span>
-                      {liveResW > 0 && liveResH > 0 && (
+                      {liveResW > 0 && liveResH > 0 && barLayout.showHudRes && (
                         <>
                           <span className="kr-pro-hud-sep">·</span>
                           <span
@@ -2651,14 +2966,35 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </span>
                         </>
                       )}
-                      {showHudStats && liveSpeedKbps > 1 && (
+                      {showHudStats && liveSpeedKbps > 1 && barLayout.showHudSpeed && (
                         <span className="kr-pro-hud-speed">· {liveSpeedText}</span>
+                      )}
+                      {dataSaver && (
+                        <>
+                          <span className="kr-pro-hud-sep">·</span>
+                          <span
+                            className="kr-pro-hud-metric"
+                            style={{
+                              padding: "0 5px",
+                              borderRadius: 999,
+                              background: "var(--accent-soft, rgba(14, 165, 233, 0.16))",
+                              color: "var(--accent-text, #38bdf8)",
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                            }}
+                            title={t("stage.dataSaverHintOn")}
+                          >
+                            {t("stage.dataSaverShortBadge")}
+                          </span>
+                        </>
                       )}
                     </span>
                   )}
-                  <span className="kr-pro-timer-wrap">
-                    <SessionElapsedClock activeSessionKey={activeSessionKey} />
-                  </span>
+                  {barLayout.showElapsedTimer && (
+                    <span className="kr-pro-timer-wrap">
+                      <SessionElapsedClock activeSessionKey={activeSessionKey} />
+                    </span>
+                  )}
                 </Button>
 
                 {openMenu === "signal" && (
@@ -2752,11 +3088,36 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         <strong>
                           {activeCodecLabel}
                           {yuv444StatusBadge ? ` · ${yuv444StatusBadge}` : ""}
+                          {liveHybridGfxActive
+                            ? ` + Tile (${Math.round(hybridSharpCoveragePct)}%)`
+                            : ""}
                         </strong>
                       </div>
+                      {(liveHybridGfxActive || hybridGfxEnabled) && (
+                        <>
+                          <div className="kr-pro-state-row">
+                            <span>{t("stage.telemGfxMode")}</span>
+                            <strong>
+                              {hybridPipelineMode === "pure_tile_lite"
+                                ? "Pure Tile (Lite)"
+                                : liveHybridGfxActive
+                                ? `${activeCodecLabel} + Tile (Labs)`
+                                : "Classic (Off)"}
+                            </strong>
+                          </div>
+                          <div className="kr-pro-state-row">
+                            <span>{t("stage.telemSharpCoverage")}</span>
+                            <strong>{`${Math.round(hybridSharpCoveragePct)}%`}</strong>
+                          </div>
+                          <div className="kr-pro-state-row">
+                            <span>{t("stage.telemTilePerf")}</span>
+                            <strong>{`${hybridTileKbps} kbps · ${hybridTileDecodeMs.toFixed(2)} ms`}</strong>
+                          </div>
+                        </>
+                      )}
                       <div className="kr-pro-state-row">
                         <span>{t("proHome.telemEncryption")}</span>
-                        <strong>{t("proHome.telemEncryptionVal")}</strong>
+                        <strong>{formatHostEncryptionDetail(t, activeHost)}</strong>
                       </div>
                       <div className="kr-pro-state-row">
                         <span>{t("proHome.telemConnType")}</span>
@@ -2817,6 +3178,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 onClick={() => {
                                   setDeviceRouteModeOverride(activeHost.host_id, opt.mode);
                                   setDeviceRouteMode(opt.mode);
+                                  if (opt.mode === "force_relay") {
+                                    setPreferredEndpoint(null);
+                                  }
                                   if (onReconnectWithRouteMode) {
                                     onReconnectWithRouteMode(activeHost.host_id, opt.mode);
                                   } else {
@@ -2829,6 +3193,57 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             );
                           })}
                         </div>
+                        {(endpointCandidates.length > 0 || preferredEndpoint) && (
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              marginTop: 8,
+                            }}
+                          >
+                            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                              {t("endpointSwitch.label")}
+                            </span>
+                            <EndpointSwitchPopover
+                              t={t}
+                              candidates={endpointCandidates}
+                              defaultPort={endpointDefaultPort}
+                              selectedAddr={preferredEndpoint}
+                              isForceRelay={deviceRouteMode === "force_relay"}
+                              align="end"
+                              showAddCustom={Boolean(onAddCustomEndpoint)}
+                              onShowToast={onShowToast}
+                              onAddCustomEndpoint={
+                                onAddCustomEndpoint
+                                  ? (addr) => onAddCustomEndpoint(activeHost.host_id, addr)
+                                  : undefined
+                              }
+                              onSelect={(payload) => {
+                                if (payload.forceRelay) {
+                                  setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
+                                  setDeviceRouteMode("force_relay");
+                                  setPreferredEndpoint(null);
+                                } else {
+                                  setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
+                                  setPreferredEndpoint(payload.addr);
+                                  if (deviceRouteMode === "force_relay") {
+                                    setDeviceRouteMode("inherit");
+                                  }
+                                }
+                                if (onReconnectWithEndpoint) {
+                                  onReconnectWithEndpoint(activeHost.host_id, {
+                                    ...payload,
+                                    persist: true,
+                                  });
+                                } else {
+                                  onShowToast?.(t("bento.routeModeSavedReconnectToast"));
+                                }
+                              }}
+                            />
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -2859,8 +3274,25 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           } (${qualityBadgeLabel})`,
                           `${t("proHome.telemCodec")}: ${activeCodecLabel}${
                             yuv444StatusBadge ? ` (${yuv444StatusBadge})` : ""
+                          }${
+                            liveHybridGfxActive
+                              ? ` + Tile (${Math.round(hybridSharpCoveragePct)}%)`
+                              : ""
                           }`,
-                          `${t("proHome.telemEncryption")}: ${t("proHome.telemEncryptionVal")}`,
+                          ...(liveHybridGfxActive || hybridGfxEnabled
+                            ? [
+                                `${t("stage.telemGfxMode")}: ${
+                                  hybridPipelineMode === "pure_tile_lite"
+                                    ? "Pure Tile (Lite)"
+                                    : liveHybridGfxActive
+                                    ? `${activeCodecLabel} + Tile (Labs)`
+                                    : "Classic (Off)"
+                                }`,
+                                `${t("stage.telemSharpCoverage")}: ${Math.round(hybridSharpCoveragePct)}%`,
+                                `${t("stage.telemTilePerf")}: ${hybridTileKbps} kbps · ${hybridTileDecodeMs.toFixed(2)} ms`,
+                              ]
+                            : []),
+                          `${t("proHome.telemEncryption")}: ${formatHostEncryptionDetail(t, activeHost)}`,
                           `${t("proHome.telemConnType")}: ${connModeText}`,
                           ...(lanAddrText ? [`${t("proHome.telemLanAddr")}: ${lanAddrText}`] : []),
                           ...(p2pAddrText ? [`${t("proHome.telemP2pAddr")}: ${p2pAddrText}`] : []),
@@ -2888,23 +3320,139 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
           {/* Right: Contextual Status Pills + Scale + Pan + Mouse Lock + Fullscreen + Control Center */}
           {activeHost && activeTarget && (
             <div className="kr-pro-topbar-right">
-              {isDesktopTarget && onToggleRelativeMouse && (
-                <Button variant="ghost" size="xs"
-                  type="button"
-                  className={`kr-pro-badge-pill${relativeMouseLocked ? " accent" : ""}`}
-                  title={
-                    relativeMouseLocked
-                      ? t("stage.mouseModeLockedHint")
-                      : t("stage.mouseModeControllerHint")
-                  }
-                  onClick={onToggleRelativeMouse}
-                >
-                  <span>
-                    {relativeMouseLocked
-                      ? t("stage.mouseModeLockedShort")
-                      : t("stage.mouseModeControllerShort")}
-                  </span>
-                </Button>
+              {isDesktopTarget && (onChangeDesktopCursorMode || onToggleRelativeMouse) && (
+                onChangeDesktopCursorMode ? (
+                  <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      type="button"
+                      className={`kr-pro-badge-pill${
+                        desktopCursorMode === "locked" ||
+                        (desktopCursorMode === "smart" && relativeMouseLocked)
+                          ? " accent"
+                          : ""
+                      }`}
+                      aria-expanded={openMenu === "cursorMode"}
+                      title={
+                        desktopCursorMode === "smart"
+                          ? t("stage.mouseModeSmartDesc")
+                          : desktopCursorMode === "locked"
+                          ? t("stage.mouseModeLockedHint")
+                          : t("stage.mouseModeControllerDesc")
+                      }
+                      onClick={() =>
+                        setOpenMenu((prev) => (prev === "cursorMode" ? "none" : "cursorMode"))
+                      }
+                    >
+                      <span>
+                        {desktopCursorMode === "smart"
+                          ? relativeMouseLocked
+                            ? t("stage.mouseModeSmartLockedShort")
+                            : t("stage.mouseModeSmartShort")
+                          : desktopCursorMode === "locked"
+                          ? t("stage.mouseModeLockedShort")
+                          : t("stage.mouseModeControllerShort")}
+                      </span>
+                    </Button>
+
+                    {openMenu === "cursorMode" && (
+                      <div
+                        className="kr-pro-popover"
+                        style={{
+                          right: 0,
+                          top: 34,
+                          width: 300,
+                          maxWidth: "calc(100vw - 24px)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                        }}
+                      >
+                        {(
+                          [
+                            {
+                              mode: "smart" as const,
+                              title: t("stage.mouseModeSmartTitle"),
+                              desc: t("stage.mouseModeSmartDesc"),
+                            },
+                            {
+                              mode: "controller" as const,
+                              title: t("stage.mouseModeControllerTitle"),
+                              desc: t("stage.mouseModeControllerDesc"),
+                            },
+                            {
+                              mode: "locked" as const,
+                              title: t("stage.mouseModeLockedTitle"),
+                              desc: t("stage.mouseModeLockedDesc"),
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const active = desktopCursorMode === opt.mode;
+                          return (
+                            <Button
+                              key={opt.mode}
+                              variant="ghost"
+                              size="xs"
+                              type="button"
+                              className={`kr-pro-menu-item${active ? " active" : ""}`}
+                              style={{
+                                flexDirection: "column",
+                                alignItems: "stretch",
+                                gap: 2,
+                                padding: "7px 9px",
+                              }}
+                              onClick={() => {
+                                onChangeDesktopCursorMode(opt.mode);
+                                setOpenMenu("none");
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  fontWeight: 600,
+                                }}
+                              >
+                                <span>{opt.title}</span>
+                                {active && <span aria-hidden="true">✓</span>}
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 10.5,
+                                  lineHeight: 1.35,
+                                  opacity: active ? 0.92 : 0.72,
+                                  fontWeight: 400,
+                                }}
+                              >
+                                {opt.desc}
+                              </div>
+                            </Button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <Button variant="ghost" size="xs"
+                    type="button"
+                    className={`kr-pro-badge-pill${relativeMouseLocked ? " accent" : ""}`}
+                    title={
+                      relativeMouseLocked
+                        ? t("stage.mouseModeLockedHint")
+                        : t("stage.mouseModeControllerHint")
+                    }
+                    onClick={onToggleRelativeMouse}
+                  >
+                    <span>
+                      {relativeMouseLocked
+                        ? t("stage.mouseModeLockedShort")
+                        : t("stage.mouseModeControllerShort")}
+                    </span>
+                  </Button>
+                )
               )}
 
               {isDesktopTarget && onToggleHandTool && (
@@ -3370,7 +3918,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               {onToggleOneToOneFullscreen && (
                 <Button variant="ghost" size="xs"
                   type="button"
-                  className={`kr-pro-badge-pill${isOneToOneFullscreen ? " accent" : ""}`}
+                  className={`kr-pro-badge-pill kr-pro-compact-hide${isOneToOneFullscreen ? " accent" : ""}`}
                   title={
                     isOneToOneFullscreen
                       ? t("stage.exitOneToOneFullscreenTitle")
@@ -3403,7 +3951,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               {onOpenPortMapping && (
                 <Button variant="ghost" size="xs"
                   type="button"
-                  className={`kr-pro-badge-pill${portMappingActiveCount > 0 ? " accent" : ""}`}
+                  className={`kr-pro-badge-pill kr-pro-compact-hide${portMappingActiveCount > 0 ? " accent" : ""}`}
                   title={t("portMapping.entryBtn")}
                   onClick={onOpenPortMapping}
                 >
@@ -3573,7 +4121,23 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   {/* 1. Stream Quality & FPS */}
                   <TabsContent forceMount value="picture" className="kr-pro-cc-section">
                     <div className="kr-pro-cc-head">
-                      <span>{t("stage.proSectionStream")}</span>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span>{t("stage.proSectionStream")}</span>
+                        {dataSaver && (
+                          <span
+                            style={{
+                              fontSize: 10,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "var(--accent-soft, rgba(14, 165, 233, 0.16))",
+                              color: "var(--accent-text, #38bdf8)",
+                              fontWeight: 600,
+                            }}
+                          >
+                            {t("stage.dataSaverShortBadge")}
+                          </span>
+                        )}
+                      </span>
                       <Button variant="ghost" size="xs"
                         type="button"
                         className={`kr-pro-mini-toggle${showHudStats ? " active" : ""}`}
@@ -3583,7 +4147,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </Button>
                     </div>
 
-                    <div className="kr-pro-seg-row">
+                    <div className="kr-pro-seg-row kr-pro-seg-row--quality">
                       {(
                         [
                           {
@@ -3606,9 +4170,19 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             active: qualityPreset === "p1080" || qualityPreset === "balanced",
                           },
                           {
+                            id: "p15k" as StreamQualityPreset,
+                            label: "1.5K",
+                            active: qualityPreset === "p15k",
+                          },
+                          {
                             id: "p2k" as StreamQualityPreset,
                             label: "2K",
                             active: qualityPreset === "p2k",
+                          },
+                          {
+                            id: "p3k" as StreamQualityPreset,
+                            label: "3K",
+                            active: qualityPreset === "p3k",
                           },
                           {
                             id: "p4k" as StreamQualityPreset,
@@ -3662,6 +4236,91 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         );
                       })}
                     </div>
+
+                    {onChangePreferredCodec && (() => {
+                      const codecSupport = supportedCodecs ?? {
+                        h264: true,
+                        hevc: true,
+                        av1: false,
+                        vp9: false,
+                      };
+                      const options: Array<{
+                        value: PreferredVideoCodec;
+                        label: string;
+                        supported: boolean;
+                      }> = [
+                        { value: "auto", label: t("stage.videoCodecAuto"), supported: true },
+                        { value: "h264", label: "H.264", supported: true },
+                        { value: "hevc", label: "H.265", supported: codecSupport.hevc },
+                        { value: "av1", label: "AV1", supported: codecSupport.av1 },
+                        { value: "vp9", label: "VP9", supported: codecSupport.vp9 },
+                      ];
+                      const selectedUnsupported =
+                        preferredCodec !== "auto" &&
+                        preferredCodec !== "h264" &&
+                        !codecSupport[preferredCodec];
+                      return (
+                        <div className="kr-pro-inline-col" style={{ gap: 4 }}>
+                          <div className="kr-pro-seg-row" style={{ flexWrap: "wrap" }}>
+                            {options.map((opt) => (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                key={opt.value}
+                                type="button"
+                                disabled={!isTargetRunning || !opt.supported}
+                                aria-pressed={preferredCodec === opt.value}
+                                title={
+                                  !opt.supported
+                                    ? t("stage.videoCodecUnsupportedHint")
+                                    : opt.value === "auto"
+                                      ? t("stage.videoCodecAutoHint")
+                                      : opt.label
+                                }
+                                className={`kr-pro-seg-btn${preferredCodec === opt.value ? " active" : ""}`}
+                                style={!opt.supported ? { opacity: 0.45 } : undefined}
+                                onClick={() => onChangePreferredCodec(opt.value)}
+                              >
+                                {opt.label}
+                              </Button>
+                            ))}
+                          </div>
+                          {(selectedUnsupported ||
+                            (preferredCodec === "auto" && activeCodecLabel)) && (
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                color: selectedUnsupported
+                                  ? "#f59e0b"
+                                  : "var(--text-muted)",
+                                lineHeight: 1.35,
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: 6,
+                              }}
+                            >
+                              <span>
+                                {selectedUnsupported
+                                  ? t("stage.videoCodecUnsupportedHint")
+                                  : t("stage.videoCodecLabel")}
+                              </span>
+                              {!selectedUnsupported && activeCodecLabel && (
+                                <span
+                                  style={{
+                                    fontVariantNumeric: "tabular-nums",
+                                    fontWeight: 600,
+                                    color: "var(--text-secondary)",
+                                  }}
+                                >
+                                  {activeCodecLabel}
+                                </span>
+                              )}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {isDesktopTarget &&
                       activeTarget &&
@@ -3953,6 +4612,69 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </div>
                     )}
 
+                    {onToggleDataSaver && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                        <div className="kr-pro-inline-row">
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              color: "var(--text-secondary)",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                            }}
+                          >
+                            <span>{t("stage.dataSaverToggle")}</span>
+                            {dataSaver && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  padding: "1px 6px",
+                                  borderRadius: 999,
+                                  background: "var(--accent-soft, rgba(14, 165, 233, 0.16))",
+                                  color: "var(--accent-text, #38bdf8)",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {t("stage.dataSaverIdleZeroBadge")}
+                              </span>
+                            )}
+                          </span>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            type="button"
+                            aria-label="toggle-data-saver"
+                            disabled={!isTargetRunning}
+                            className={`kr-pro-mini-toggle${dataSaver ? " active" : ""}`}
+                            onClick={onToggleDataSaver}
+                          >
+                            {dataSaver ? "ON" : "OFF"}
+                          </Button>
+                        </div>
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            color: "var(--text-muted)",
+                            lineHeight: 1.35,
+                          }}
+                        >
+                          {dataSaver ? t("stage.dataSaverHintOn") : t("stage.dataSaverHintOff")}
+                        </span>
+                        {dataSaver && preferYuv444 && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              color: "var(--accent-text, #38bdf8)",
+                              lineHeight: 1.35,
+                            }}
+                          >
+                            {t("stage.yuv444PausedByDataSaverHint")}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
                     {onTogglePreferYuv444 && (() => {
                       const supportsYuv444 = Boolean(activeTarget?.capabilities.media?.supports_yuv444);
                       return (
@@ -3974,10 +4696,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                     fontSize: 10,
                                     padding: "1px 6px",
                                     borderRadius: 999,
-                                    background: liveYuv444
+                                    background: dataSaver
+                                      ? "var(--accent-soft, rgba(14, 165, 233, 0.16))"
+                                      : liveYuv444
                                       ? "rgba(34, 197, 94, 0.16)"
                                       : "rgba(245, 158, 11, 0.16)",
-                                    color: liveYuv444 ? "#22c55e" : "#f59e0b",
+                                    color: dataSaver
+                                      ? "var(--accent-text, #38bdf8)"
+                                      : liveYuv444
+                                      ? "#22c55e"
+                                      : "#f59e0b",
                                     fontWeight: 600,
                                   }}
                                 >
@@ -4014,18 +4742,101 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       );
                     })()}
+                    {onToggleHybridGfx && (() => {
+                      const supportsHybridGfx = Boolean(
+                        activeTarget?.capabilities.media?.supports_hybrid_gfx_v1 ||
+                          activeTarget?.capabilities.media?.supports_pure_tile_lite
+                      );
+                      return (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                          <div className="kr-pro-inline-row">
+                            <span
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--text-secondary)",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <span>{t("stage.hybridGfxToggle")}</span>
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  padding: "1px 6px",
+                                  borderRadius: 999,
+                                  background: liveHybridGfxActive
+                                    ? "rgba(34, 197, 94, 0.16)"
+                                    : "var(--accent-soft, rgba(14, 165, 233, 0.14))",
+                                  color: liveHybridGfxActive
+                                    ? "#22c55e"
+                                    : "var(--accent-text, #38bdf8)",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {liveHybridGfxActive
+                                  ? `${t("stage.hybridGfxBadgeActive")} ${Math.round(hybridSharpCoveragePct)}%${
+                                      hybridTileKbps > 0 ? ` · ${hybridTileKbps} kbps` : ""
+                                    }`
+                                  : t("stage.hybridGfxBadgeLabs")}
+                              </span>
+                            </span>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              type="button"
+                              aria-label="toggle-hybrid-gfx"
+                              disabled={!isTargetRunning || !supportsHybridGfx}
+                              className={`kr-pro-mini-toggle${
+                                hybridGfxEnabled && supportsHybridGfx ? " active" : ""
+                              }`}
+                              style={!supportsHybridGfx ? { opacity: 0.58 } : undefined}
+                              onClick={onToggleHybridGfx}
+                            >
+                              {hybridGfxEnabled && supportsHybridGfx ? "ON" : "OFF"}
+                            </Button>
+                          </div>
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              color: "var(--text-muted)",
+                              lineHeight: 1.35,
+                            }}
+                          >
+                            {supportsHybridGfx
+                              ? t("stage.hybridGfxHint")
+                              : t("stage.hybridGfxUnsupportedHint")}
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </TabsContent>
 
                   {/* 2. Pointer & Input Mode */}
                   <TabsContent forceMount value="pointer" className="kr-pro-cc-section">
                     <div className="kr-pro-cc-head">
                       <span>{t("stage.proSectionInput")}</span>
-                      <Button variant="ghost" size="xs"
+                    </div>
+                    <div className="kr-pro-inline-row">
+                      <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                        {t("proHome.floatingBallToggle")}
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="xs"
                         type="button"
+                        aria-label="toggle-floating-ball"
+                        disabled={isLockedHidden && floatingBallEnabled}
+                        title={
+                          isLockedHidden && floatingBallEnabled
+                            ? t("proHome.fbLockedHint")
+                            : undefined
+                        }
                         className={`kr-pro-mini-toggle${floatingBallEnabled ? " active" : ""}`}
                         onClick={handleToggleFloatingBall}
                       >
-                        {t("proHome.floatingBallToggle")}
+                        {floatingBallEnabled ? "ON" : "OFF"}
                       </Button>
                     </div>
                     <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
@@ -4055,32 +4866,60 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         ))}
                       </div>
                     </div>
-                    {isDesktopTarget && onToggleRelativeMouse && (
-                      <div className="kr-pro-seg-row">
-                        <Button variant="ghost" size="xs"
-                          type="button"
-                          className={`kr-pro-seg-btn${!relativeMouseLocked ? " active" : ""}`}
-                          onClick={() => {
-                            if (relativeMouseLocked) {
-                              onToggleRelativeMouse();
-                            }
-                          }}
-                        >
-                          {t("stage.mouseModeControllerShort")}
-                        </Button>
-                        <Button variant="ghost" size="xs"
-                          type="button"
-                          className={`kr-pro-seg-btn${relativeMouseLocked ? " active" : ""}`}
-                          onClick={() => {
-                            if (!relativeMouseLocked) {
-                              onToggleRelativeMouse();
-                              setOpenMenu("none");
-                            }
-                          }}
-                        >
-                          {t("stage.mouseModeLockedShort")}
-                        </Button>
-                      </div>
+                    {isDesktopTarget && (onChangeDesktopCursorMode || onToggleRelativeMouse) && (
+                      onChangeDesktopCursorMode ? (
+                        <div className="kr-pro-seg-row">
+                          {(
+                            [
+                              { mode: "smart" as const, label: t("stage.mouseModeSmartShort") },
+                              { mode: "controller" as const, label: t("stage.mouseModeControllerShort") },
+                              { mode: "locked" as const, label: t("stage.mouseModeLockedShort") },
+                            ] as const
+                          ).map((opt) => (
+                            <Button
+                              key={opt.mode}
+                              variant="ghost"
+                              size="xs"
+                              type="button"
+                              className={`kr-pro-seg-btn${desktopCursorMode === opt.mode ? " active" : ""}`}
+                              onClick={() => {
+                                onChangeDesktopCursorMode(opt.mode);
+                                if (opt.mode === "locked") {
+                                  setOpenMenu("none");
+                                }
+                              }}
+                            >
+                              {opt.label}
+                            </Button>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="kr-pro-seg-row">
+                          <Button variant="ghost" size="xs"
+                            type="button"
+                            className={`kr-pro-seg-btn${!relativeMouseLocked ? " active" : ""}`}
+                            onClick={() => {
+                              if (relativeMouseLocked) {
+                                onToggleRelativeMouse?.();
+                              }
+                            }}
+                          >
+                            {t("stage.mouseModeControllerShort")}
+                          </Button>
+                          <Button variant="ghost" size="xs"
+                            type="button"
+                            className={`kr-pro-seg-btn${relativeMouseLocked ? " active" : ""}`}
+                            onClick={() => {
+                              if (!relativeMouseLocked) {
+                                onToggleRelativeMouse?.();
+                                setOpenMenu("none");
+                              }
+                            }}
+                          >
+                            {t("stage.mouseModeLockedShort")}
+                          </Button>
+                        </div>
+                      )
                     )}
                     {isDesktopTarget && onChangeStageScaleMode && (
                       <>
@@ -4170,20 +5009,73 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         )}
                       </>
                     )}
-                    {isDesktopTarget && onChangePointerSpeed && (
-                      <div className="kr-pro-inline-row">
-                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                          {t("stage.pointerSpeedLabel", { speed: pointerSpeed.toFixed(1) })}
+                    {isDesktopTarget && onDesktopSpeed && (
+                      <div className="kr-pro-inline-row" style={{ gap: 6 }}>
+                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                          {t("stage.pointerSpeedLabel", { speed: effDesktopSpeed.toFixed(1) })}
                         </span>
-                        <Slider
-                          aria-label={t("stage.pointerSpeedLabel", { speed: pointerSpeed.toFixed(1) })}
-                          min={0.4}
-                          max={3.0}
-                          step={0.1}
-                          value={[pointerSpeed]}
-                          onValueChange={([next]) => onChangePointerSpeed(next)}
-                          style={{ width: 128 }}
-                        />
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: "auto" }}>
+                          <Slider
+                            aria-label={t("stage.pointerSpeedLabel", { speed: effDesktopSpeed.toFixed(1) })}
+                            min={0.2}
+                            max={10.0}
+                            step={0.1}
+                            value={[Math.min(10.0, Math.max(0.2, effDesktopSpeed))]}
+                            onValueChange={([next]) =>
+                              onDesktopSpeed(Math.round(next * 10) / 10)
+                            }
+                            style={{ width: 96 }}
+                          />
+                          <input
+                            type="number"
+                            min={0.2}
+                            max={20.0}
+                            step={0.1}
+                            value={speedDraft}
+                            title={t("stage.desktopRelativeSpeedInputTitle")}
+                            aria-label={t("stage.desktopRelativeSpeedInputTitle")}
+                            onFocus={(e) => {
+                              speedInputFocusedRef.current = true;
+                              e.currentTarget.select();
+                            }}
+                            onChange={(e) => {
+                              const nextRaw = e.target.value;
+                              setSpeedDraft(nextRaw);
+                              const parsed = Number(nextRaw);
+                              if (
+                                nextRaw.trim() !== "" &&
+                                Number.isFinite(parsed) &&
+                                parsed >= 0.2 &&
+                                parsed <= 20.0
+                              ) {
+                                onDesktopSpeed(Math.round(parsed * 10) / 10);
+                              }
+                            }}
+                            onBlur={() => {
+                              speedInputFocusedRef.current = false;
+                              commitSpeedDraft(speedDraft, true);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                commitSpeedDraft(speedDraft, true);
+                                e.currentTarget.blur();
+                              }
+                            }}
+                            style={{
+                              width: 54,
+                              height: 24,
+                              padding: "0 5px",
+                              fontSize: 11.5,
+                              fontVariantNumeric: "tabular-nums",
+                              borderRadius: "var(--radius-sm, 6px)",
+                              border: "1px solid var(--border)",
+                              background: "var(--background)",
+                              color: "var(--foreground)",
+                              textAlign: "right",
+                            }}
+                          />
+                        </div>
                       </div>
                     )}
                     <div className="kr-pro-tile-grid-2">
@@ -4235,32 +5127,69 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </Button>
                       )}
 
-                      {isDesktopTarget && onToggleSmartMacWinMap ? (() => {
-                        const effKeymapMode: MacWinKeymapMode =
-                          macWinKeymapMode ?? (smartMacWinMap ? "smart_hybrid" : "direct");
-                        const keymapLabelKey =
-                          effKeymapMode === "smart_hybrid"
-                            ? "stage.proSmartKeymapHybrid"
-                            : effKeymapMode === "swap_cmd_ctrl"
-                            ? "stage.proSmartKeymapSwap"
-                            : "stage.proSmartKeymapDirect";
-                        const keymapDescKey =
-                          effKeymapMode === "smart_hybrid"
-                            ? "stage.proSmartKeymapHybridDesc"
-                            : effKeymapMode === "swap_cmd_ctrl"
-                            ? "stage.proSmartKeymapSwapDesc"
-                            : "stage.proSmartKeymapDirectDesc";
-                        return (
-                          <Button variant="ghost" size="xs"
-                            type="button"
-                            className={`kr-pro-tile-btn${effKeymapMode !== "direct" ? " active" : ""}`}
-                            title={t(keymapDescKey)}
-                            onClick={onToggleSmartMacWinMap}
-                          >
-                            {t(keymapLabelKey)}
-                          </Button>
-                        );
-                      })() : (
+                      {isDesktopTarget ? (
+                        isMacTarget && !isLocalMacClient() && onToggleWinToMacModifierMap ? (() => {
+                          const effMap = winToMacModifierMap ?? DEFAULT_WIN_TO_MAC_MODIFIER_MAP;
+                          const preset = detectWinToMacModifierPreset(effMap);
+                          const symbolForTarget = (target: MacModifierTarget): string =>
+                            target === "control" ? "⌃" : target === "option" ? "⌥" : "⌘";
+                          const labelKey =
+                            preset === "default"
+                              ? "stage.proWinToMacDefault"
+                              : preset === "physical_mac"
+                              ? "stage.proWinToMacPhysical"
+                              : preset === "direct"
+                              ? "stage.proWinToMacDirect"
+                              : "stage.proWinToMacCustom";
+                          const titleText =
+                            preset === "default"
+                              ? t("stage.proWinToMacDefaultDesc")
+                              : preset === "physical_mac"
+                              ? t("stage.proWinToMacPhysicalDesc")
+                              : preset === "direct"
+                              ? t("stage.proWinToMacDirectDesc")
+                              : t("stage.proWinToMacCustomDesc", {
+                                  ctrl: symbolForTarget(effMap.ctrl),
+                                  meta: symbolForTarget(effMap.meta),
+                                  alt: symbolForTarget(effMap.alt),
+                                });
+                          return (
+                            <Button variant="ghost" size="xs"
+                              type="button"
+                              className={`kr-pro-tile-btn${preset !== "direct" ? " active" : ""}`}
+                              title={titleText}
+                              onClick={onToggleWinToMacModifierMap}
+                            >
+                              {t(labelKey)}
+                            </Button>
+                          );
+                        })() : !isMacTarget && isLocalMacClient() && onToggleSmartMacWinMap ? (() => {
+                          const effKeymapMode: MacWinKeymapMode =
+                            macWinKeymapMode ?? (smartMacWinMap ? "smart_hybrid" : "direct");
+                          const keymapLabelKey =
+                            effKeymapMode === "smart_hybrid"
+                              ? "stage.proSmartKeymapHybrid"
+                              : effKeymapMode === "swap_cmd_ctrl"
+                              ? "stage.proSmartKeymapSwap"
+                              : "stage.proSmartKeymapDirect";
+                          const keymapDescKey =
+                            effKeymapMode === "smart_hybrid"
+                              ? "stage.proSmartKeymapHybridDesc"
+                              : effKeymapMode === "swap_cmd_ctrl"
+                              ? "stage.proSmartKeymapSwapDesc"
+                              : "stage.proSmartKeymapDirectDesc";
+                          return (
+                            <Button variant="ghost" size="xs"
+                              type="button"
+                              className={`kr-pro-tile-btn${effKeymapMode !== "direct" ? " active" : ""}`}
+                              title={t(keymapDescKey)}
+                              onClick={onToggleSmartMacWinMap}
+                            >
+                              {t(keymapLabelKey)}
+                            </Button>
+                          );
+                        })() : null
+                      ) : (
                         onToggleKeymapMaster && (
                           <Button variant="ghost" size="xs"
                             type="button"
@@ -4309,19 +5238,27 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </Button>
                         )}
 
-                      <Button variant="ghost" size="xs"
-                        type="button"
-                        className={`kr-pro-tile-btn${cssRotated90 ? " active" : ""}`}
-                        onClick={() => {
-                          if (isDesktopTarget && onToggleRotateScreen) {
-                            onToggleRotateScreen();
-                          } else {
-                            onSendNav("rotate");
-                          }
-                        }}
-                      >
-                        {t("stage.proRotate90")}
-                      </Button>
+                      {(() => {
+                        const rotDeg = normalizeStageRotationDeg(cssRotated90);
+                        const displayDeg = rotDeg === -90 ? 270 : rotDeg;
+                        return (
+                          <Button variant="ghost" size="xs"
+                            type="button"
+                            className={`kr-pro-tile-btn${rotDeg !== 0 ? " active" : ""}`}
+                            onClick={() => {
+                              if (isDesktopTarget && onToggleRotateScreen) {
+                                onToggleRotateScreen();
+                              } else {
+                                onSendNav("rotate");
+                              }
+                            }}
+                          >
+                            {isDesktopTarget && onToggleRotateScreen
+                              ? t("stage.proRotateScreenAngle", { deg: displayDeg })
+                              : t("stage.proRotate90")}
+                          </Button>
+                        );
+                      })()}
                     </div>
                   </TabsContent>
 
@@ -4668,6 +5605,97 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             {remoteAudioEnabled ? t("kuku.remoteAudioOn") : t("kuku.remoteAudioOff")}
                           </Button>
                         )}
+                        {(() => {
+                          const capSupported =
+                            micUplinkSupported ??
+                            Boolean(
+                              (
+                                activeTarget?.capabilities?.media as
+                                  | { supports_mic_uplink?: boolean }
+                                  | undefined
+                              )?.supports_mic_uplink
+                            );
+                          if (!onToggleMicUplink && !onMicUplinkPttChange) return null;
+                          const isPtt = micUplinkMode === "push_to_talk";
+                          const tip = !capSupported
+                            ? t("micUplink.unsupportedTooltip")
+                            : isPtt
+                              ? t("micUplink.pttTooltip")
+                              : micUplinkActive
+                                ? t("micUplink.muteTooltip")
+                                : t("micUplink.enableTooltip");
+                          return (
+                            <>
+                              <Button
+                                variant={micUplinkActive ? "destructive" : "outline"}
+                                size="xs"
+                                type="button"
+                                disabled={!capSupported}
+                                title={tip}
+                                className={`kr-pro-chip-btn${micUplinkActive ? " active" : ""}`}
+                                onClick={() => {
+                                  if (!isPtt) onToggleMicUplink?.();
+                                }}
+                                onPointerDown={(e) => {
+                                  if (capSupported && isPtt) {
+                                    capturePointerSafe(e.currentTarget, e.pointerId);
+                                    micPttHeldRef.current = true;
+                                    onMicUplinkPttChange?.(true);
+                                  }
+                                }}
+                                onPointerUp={() => {
+                                  if (capSupported && isPtt && micPttHeldRef.current) {
+                                    micPttHeldRef.current = false;
+                                    onMicUplinkPttChange?.(false);
+                                  }
+                                }}
+                                onPointerCancel={() => {
+                                  if (capSupported && isPtt && micPttHeldRef.current) {
+                                    micPttHeldRef.current = false;
+                                    onMicUplinkPttChange?.(false);
+                                  }
+                                }}
+                                onPointerLeave={(e) => {
+                                  if (
+                                    capSupported &&
+                                    isPtt &&
+                                    micPttHeldRef.current &&
+                                    !e.currentTarget.hasPointerCapture?.(e.pointerId)
+                                  ) {
+                                    micPttHeldRef.current = false;
+                                    onMicUplinkPttChange?.(false);
+                                  }
+                                }}
+                              >
+                                {!capSupported
+                                  ? t("micUplink.unsupportedLabel")
+                                  : isPtt
+                                    ? micUplinkActive
+                                      ? t("micUplink.releaseToMute")
+                                      : t("micUplink.holdToTalk")
+                                    : micUplinkActive
+                                      ? t("micUplink.micOn")
+                                      : t("micUplink.micOff")}
+                              </Button>
+                              {capSupported && onChangeMicUplinkMode && (
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  type="button"
+                                  title={t("micUplink.modeSwitchTooltip")}
+                                  className="kr-pro-chip-btn"
+                                  onClick={() =>
+                                    onChangeMicUplinkMode(
+                                      isPtt ? "continuous" : "push_to_talk"
+                                    )
+                                  }
+                                >
+                                  {isPtt ? "PTT" : t("micUplink.modeContinuous")}
+                                </Button>
+                              )}
+                            </>
+                          );
+                        })()}
                         {onToggleHostMuted && (
                           <Button variant="outline" size="xs"
                             type="button"
@@ -4709,6 +5737,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       const pct = hostSt
                         ? Math.min(100, Math.max(0, Math.round(hostSt.percent || 0)))
                         : 0;
+                      const isIndeterminate = isRemoteHostOtaIndeterminate(
+                        hostSt,
+                        triggeringHostOta
+                      );
                       const tierBg =
                         hostSt?.update_mode === "ui_hot"
                           ? "rgba(34, 197, 94, 0.16)"
@@ -4808,10 +5840,15 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                   {getRemoteHostOtaStageLabel(hostSt, t)}
                                 </span>
                                 <span style={{ fontVariantNumeric: "tabular-nums", flexShrink: 0 }}>
-                                  {pct}%
+                                  {isIndeterminate ? "…" : `${pct}%`}
                                 </span>
                               </div>
                               <div
+                                role="progressbar"
+                                aria-label={t("stage.hostOtaMenuBtn")}
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={isIndeterminate ? undefined : pct}
                                 style={{
                                   width: "100%",
                                   height: 4,
@@ -4821,8 +5858,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 }}
                               >
                                 <div
+                                  className={
+                                    isIndeterminate ? "kr-host-ota-bar-indeterminate" : undefined
+                                  }
                                   style={{
-                                    width: `${Math.max(otaActive ? 6 : 0, pct)}%`,
+                                    width: isIndeterminate
+                                      ? "42%"
+                                      : `${Math.max(otaActive ? 6 : 0, pct)}%`,
                                     height: "100%",
                                     borderRadius: 999,
                                     background: otaError
@@ -4830,7 +5872,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                       : otaDone
                                       ? "#22c55e"
                                       : "var(--accent-btn-grad)",
-                                    transition: "width 0.16s ease",
+                                    transition: isIndeterminate ? undefined : "width 0.16s ease",
                                   }}
                                 />
                               </div>
@@ -4885,6 +5927,17 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 disabled={otaActive}
                                 onClick={() => {
                                   setTriggeringHostOta(true);
+                                  onUpdateRemoteHostUpdateStatus?.({
+                                    host_id: activeHost.host_id,
+                                    current_version: hostCurVer,
+                                    latest_version: hostSt?.latest_version ?? null,
+                                    update_mode: hostSt?.update_mode ?? "full_installer",
+                                    stage: "downloading",
+                                    percent: 0,
+                                    file_size_bytes: hostSt?.file_size_bytes ?? 0,
+                                    changelog: hostSt?.changelog ?? null,
+                                    detail: t("proHome.updStageDownloading"),
+                                  });
                                   void remoteApi
                                     .triggerRemoteHostUpdate(
                                       activeHost.host_id,
@@ -4894,7 +5947,21 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                     .then((st) => {
                                       onUpdateRemoteHostUpdateStatus?.(st);
                                     })
-                                    .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+                                    .catch((err) => {
+                                      const msg = localizeRemoteError(err, t);
+                                      onUpdateRemoteHostUpdateStatus?.({
+                                        host_id: activeHost.host_id,
+                                        current_version: hostCurVer,
+                                        latest_version: hostSt?.latest_version ?? null,
+                                        update_mode: hostSt?.update_mode ?? "full_installer",
+                                        stage: "error",
+                                        percent: 0,
+                                        file_size_bytes: hostSt?.file_size_bytes ?? 0,
+                                        changelog: hostSt?.changelog ?? null,
+                                        detail: msg,
+                                      });
+                                      onShowToast?.(msg);
+                                    })
                                     .finally(() => setTriggeringHostOta(false));
                                 }}
                               >
@@ -5149,6 +6216,15 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               >
                 <span>⋯ {t("proHome.fbMore")}</span>
               </Button>
+              {!isLockedHidden && (
+                <Button variant="ghost" size="xs"
+                  type="button"
+                  className="kr-pro-fb-item"
+                  onClick={handleToggleFloatingBall}
+                >
+                  <span>{t("proHome.fbHideBall")}</span>
+                </Button>
+              )}
             </div>
           )}
 

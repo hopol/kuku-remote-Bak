@@ -5,30 +5,38 @@ import react from "@vitejs/plugin-react";
 import { kukuLegacyCssCompatPlugin } from "./scripts/legacyCssCompat";
 
 const host = process.env.TAURI_DEV_HOST;
+const rawCloudFlag = process.env.KUKU_ENABLE_CLOUD ?? process.env.VITE_KUKU_CLOUD ?? "1";
+const cloudEnabled = rawCloudFlag !== "0" && rawCloudFlag.toLowerCase() !== "false";
 
 function kukuUiEntryManifestPlugin(): Plugin {
   return {
     name: "kuku-ui-entry-manifest",
     generateBundle(_options, bundle) {
       let entryJs = "";
+      const entryChunks = new Set<string>();
       const cssSet = new Set<string>();
       for (const [fileName, item] of Object.entries(bundle)) {
         if (item.type === "chunk") {
+          if (item.isEntry) {
+            entryChunks.add(fileName);
+            continue;
+          }
           const facade = (item.facadeModuleId || "").replace(/\\/g, "/");
-          if (facade.endsWith("/src/main.tsx")) {
+          const modules = (item.moduleIds || []).map((m) => m.replace(/\\/g, "/"));
+          if (
+            !modules.some((m) => m.endsWith("/src/boot.ts")) &&
+            (facade.endsWith("/src/main.tsx") || modules.some((m) => m.endsWith("/src/main.tsx")))
+          ) {
             entryJs = fileName;
           }
         } else if (item.type === "asset" && fileName.endsWith(".css")) {
           cssSet.add(fileName);
         }
       }
-      if (!entryJs) {
-        for (const [fileName, item] of Object.entries(bundle)) {
-          if (item.type === "chunk" && item.isEntry) {
-            entryJs = fileName;
-            break;
-          }
-        }
+      if (!entryJs || entryChunks.has(entryJs)) {
+        this.error(
+          `kuku-ui-entry-manifest: failed to locate non-entry /src/main.tsx chunk (resolved=${entryJs || "<empty>"})`
+        );
       }
       this.emitFile({
         type: "asset",
@@ -48,6 +56,9 @@ function kukuUiEntryManifestPlugin(): Plugin {
 
 export default defineConfig(async () => ({
   base: "./",
+  define: {
+    __KUKU_CLOUD_ENABLED__: JSON.stringify(cloudEnabled),
+  },
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   plugins: [react(), tailwindcss(), kukuLegacyCssCompatPlugin(), kukuUiEntryManifestPlugin()],
   clearScreen: false,
@@ -68,6 +79,7 @@ export default defineConfig(async () => ({
           if (
             id.includes("/src/components/ui/") ||
             id.includes("/src/lib/utils") ||
+            id.includes("/src/components/ErrorBoundary") ||
             id.includes("/src/components/stagePanelKeys") ||
             id.includes("/src/components/DecisionDialog") ||
             id.includes("/src/components/KrSelect") ||

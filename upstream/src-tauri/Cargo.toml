@@ -11,8 +11,9 @@ name = "kuku_remote_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-default = ["flavor-full"]
-role-controller = ["kuku-remote-backend/role-controller"]
+default = ["flavor-full", "cloud"]
+cloud = ["kuku-remote-backend/cloud", "kuku-remote/cloud"]
+role-controller = ["kuku-remote-backend/role-controller", "kuku-remote-backend/ssh-fallback"]
 role-agent = ["kuku-remote-backend/role-agent"]
 # 1. App-Store Controller flavor (`com.kukuvm.remote`, 0 sensitive permissions)
 flavor-controller = ["role-controller"]
@@ -23,6 +24,12 @@ flavor-full = ["role-controller", "role-agent"]
 # 4. Community / third-party self-compiled build: disables official Split OTA auto-pull so custom
 #    source modifications are never overwritten by official UIBundle/CorePatch artifacts.
 community-build = ["kuku-remote-backend/community-build"]
+# 5. Open-source self-compiled mobile build with custom non-com.kukuvm application ID allowing
+#    unauthenticated LAN / self-hosted mobile hosting (forbidden on official builds/bundle IDs).
+community-unrestricted-mobile-host = [
+  "community-build",
+  "kuku-remote-backend/community-unrestricted-mobile-host",
+]
 # Production embedded frontendDist protocol (`tauri://localhost/` instead of `devUrl`)
 custom-protocol = ["tauri/custom-protocol"]
 
@@ -34,7 +41,7 @@ kuku-remote-backend = { path = "../backend", default-features = false }
 kuku-core.workspace = true
 kuku-apk.workspace = true
 kuku-proto.workspace = true
-kuku-remote.workspace = true
+kuku-remote = { path = "../crate", default-features = false, features = ["piv"] }
 serde.workspace = true
 serde_json.workspace = true
 ed25519-dalek.workspace = true

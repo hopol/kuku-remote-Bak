@@ -4,6 +4,7 @@
  *
  * Everything here is invented sample data (names, IDs, addresses, emails).
  */
+import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -82,6 +83,7 @@ export function demoBuildFlavor(): BuildFlavorInfo {
     application_id: "com.kukuvm.remote",
     supports_controller_ui: true,
     supports_agent_target: true,
+    supports_cloud: CLOUD_COMPILED_IN,
     supports_trackpad_gestures: true,
     os_platform: "macos",
     cpu_arch: "aarch64",
@@ -571,6 +573,7 @@ export function demoAgentStatus(): AgentHostStatusView {
     krp_port: 17589,
     lan_only_mode: false,
     guard_banner_mode: "lan_silent",
+    mobile_guard_overlay_mode: "expanded",
     local_lan_ips: ["192.168.1.12"],
     hosting_remembered: true,
     remember_hosting_state: true,
@@ -600,6 +603,8 @@ export function demoAgentStatus(): AgentHostStatusView {
     launched_packages: [],
     allow_remote_terminal: true,
     allow_guest_power_control: false,
+    filesystem_scope: "full_filesystem",
+    all_files_access_granted: true,
     mcp_allowed: true,
     mcp_allow_terminal_exec: true,
     mcp_allow_file_read: true,
@@ -617,6 +622,8 @@ export function demoAgentStatus(): AgentHostStatusView {
     external_wan_port: 0,
     enable_local_upnp: true,
     upnp_mapped_addr: null,
+    mobile_antifraud_required: false,
+    observed_client_country: null,
   };
 }
 

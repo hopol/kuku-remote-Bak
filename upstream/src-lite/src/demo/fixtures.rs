@@ -8,7 +8,9 @@ use kuku_proto::{
     OfficialRelayNodeCert, RemoteNodeKind, RemoteTargetSummary, SelfHostedRelayNode,
     TargetCapabilities, TrustedControllerEntry, app_display_version,
 };
-use kuku_remote::{AppUpdateCheckView, DiscoveredPeer, SavedHostBookmark};
+#[cfg(feature = "cloud")]
+use kuku_remote::AppUpdateCheckView;
+use kuku_remote::{DiscoveredPeer, SavedHostBookmark};
 use kuku_remote_backend::autostart::MacosPreloginStatus;
 use kuku_remote_backend::desktop_host::DesktopPermissionStatus;
 use kuku_remote_backend::ops::{self, NetworkProxySettingsView, PrivateCloudStatusView};
@@ -70,6 +72,7 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         silent_autostart: false,
         headless_virtual_display: false,
         linux_prefer_drm_capture: false,
+        linux_close_portal_on_idle: true,
         active_controllers: Vec::new(),
         requires_pin: true,
         has_static_pin: true,
@@ -94,6 +97,8 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         launched_packages: Vec::new(),
         allow_remote_terminal: true,
         allow_guest_power_control: false,
+        filesystem_scope: "full_filesystem".to_owned(),
+        all_files_access_granted: true,
         mcp_allowed: true,
         mcp_allow_terminal_exec: true,
         mcp_allow_file_read: true,
@@ -106,7 +111,14 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         ),
         trusted_controller_count: 2,
         lan_only_mode: false,
+        lan_allow_overlay_mesh: true,
         guard_banner_mode: "lan_silent".to_owned(),
+        mobile_guard_overlay_mode: "expanded".to_owned(),
+        allow_mic_uplink: false,
+        mic_uplink_supported: true,
+        mic_uplink_active: false,
+        mic_uplink_muted_by_host: false,
+        mic_uplink_controller_name: None,
         local_lan_ips: vec!["192.168.1.24".to_owned()],
         allow_port_mapping: true,
         port_mapping_scope: "loopback_and_lan".to_owned(),
@@ -124,6 +136,17 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         wol_verified_macs: Vec::new(),
         wol_verified_os_ready: false,
         require_piv_hardware_controller: false,
+        agent_only_mode_enabled: false,
+        mobile_self_account_only: false,
+        mobile_antifraud_acked: false,
+        mobile_antifraud_required: false,
+        observed_client_country: None,
+        host_totp_enabled: false,
+        host_totp_mode: kuku_proto::HostTotpMode::Off,
+        host_totp_pending_setup: false,
+        host_totp_recovery_codes_remaining: 0,
+        require_totp_for_trusted: false,
+        require_totp_even_with_piv: false,
     }
 }
 
@@ -312,6 +335,7 @@ pub fn demo_lan_peers() -> Vec<DiscoveredPeer> {
             target_count: 1,
             running_count: 1,
             account_id_hint: None,
+            candidate_addrs: Vec::new(),
         },
     }]
 }
@@ -393,6 +417,7 @@ pub fn demo_permissions() -> DesktopPermissionStatus {
     }
 }
 
+#[cfg(feature = "cloud")]
 pub fn demo_update_check() -> AppUpdateCheckView {
     let ver = app_display_version();
     let slot = ops::current_update_platform_slot().to_owned();
@@ -454,7 +479,6 @@ pub fn apply_demo_fixtures(state: &mut LiteAppState, lang: Lang, krp_port: u16) 
     state.account = demo_account();
     state.email_input = "alex.chen@example.com".to_owned();
     state.display_name_input = "Alex Chen".to_owned();
-    state.cloud_url_input = DEMO_CLOUD_URL.to_owned();
 
     let host_status = demo_host_status(now_ms);
     state.device_name_input = host_status.host_name.clone();
@@ -473,10 +497,9 @@ pub fn apply_demo_fixtures(state: &mut LiteAppState, lang: Lang, krp_port: u16) 
         has_key: false,
         peer_code: "731 664 208".to_owned(),
         device_id: DEMO_SELF_DEVICE_ID.to_owned(),
+        connection_state: "disabled".to_owned(),
+        ..Default::default()
     };
-    state.private_cloud_peers.clear();
-    state.private_cloud_url_input.clear();
-    state.private_cloud_key_input.clear();
     state.proxy_settings = NetworkProxySettingsView {
         mode: kuku_remote::system_proxy::NetworkProxyMode::System,
         custom_url: String::new(),
@@ -499,7 +522,10 @@ pub fn apply_demo_fixtures(state: &mut LiteAppState, lang: Lang, krp_port: u16) 
             authrestart_supported: false,
         });
     }
-    state.update_check = Some(demo_update_check());
+    #[cfg(feature = "cloud")]
+    {
+        state.update_check = Some(demo_update_check());
+    }
     state.update_progress = None;
     state.diag_warn_only = false;
     state.diag_snapshot = Some(demo_diag_snapshot());

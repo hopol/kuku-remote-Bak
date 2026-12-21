@@ -1,6 +1,8 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { emit as tauriEmit, listen as tauriListen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { CLOUD_COMPILED_IN, CLOUD_DISABLED_ERROR } from "../config/cloudFeature";
+import type { PreferredVideoCodec } from "../utils/stageViewportPreferences";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -21,6 +23,11 @@ import type {
   DesktopPermissionStatus,
   DiscoveredPeer,
   EphemeralTunnelInfo,
+  HostTotpConfirmView,
+  HostTotpMode,
+  HostTotpRecoveryCodesView,
+  HostTotpSetupView,
+  HostTotpStatusView,
   InputDomainEvent,
   KeymapProfile,
   LocalClipboardBundle,
@@ -79,7 +86,10 @@ import {
   encodeRelayBundleCode,
   upsertImportedRelayNodes,
 } from "../utils/relayNodeCode";
-import { resolveDeviceRouteModeOverrideForConnect } from "../utils/deviceRouteOverride";
+import {
+  getDevicePreferredEndpoint,
+  resolveDeviceRouteModeOverrideForConnect,
+} from "../utils/deviceRouteOverride";
 
 export interface MobileCameraPermissionStatus {
   granted: boolean;
@@ -181,7 +191,7 @@ function loadReadmeDemoRuntime() {
   return cachedReadmeDemoPromise;
 }
 
-function hasNativeRuntime(): boolean {
+export function hasNativeRuntime(): boolean {
   return (
     typeof window !== "undefined" &&
     ("__TAURI_INTERNALS__" in window || Boolean(window.__KUKU_OHOS__))
@@ -263,24 +273,41 @@ function createCoalescedBooleanToggleInvoker(
   command: string,
   warnPrefix: string,
   includeReason = false
-): (enabled: boolean, reason?: string) => Promise<boolean> {
+): (
+  enabled: boolean,
+  reason?: string,
+  captureBareModifiers?: boolean,
+  suppressSysmenu?: boolean
+) => Promise<boolean> {
   let desiredState: boolean | null = null;
   let desiredReason: string | undefined = undefined;
+  let desiredCaptureBareModifiers = false;
+  let desiredSuppressSysmenu = false;
   let inFlightPromise: Promise<boolean> | null = null;
   let hasWarnedFailure = false;
 
-  return (enabled: boolean, reason?: string): Promise<boolean> => {
+  return (
+    enabled: boolean,
+    reason?: string,
+    captureBareModifiers?: boolean,
+    suppressSysmenu?: boolean
+  ): Promise<boolean> => {
     if (!hasNativeRuntime()) {
       return Promise.resolve(false);
     }
     if (!enabled) {
       desiredReason = undefined;
+      desiredCaptureBareModifiers = false;
     } else if (includeReason) {
       const cleanReason = reason?.trim() || undefined;
       desiredReason =
         desiredState === true
           ? pickHigherPriorityReason(desiredReason, cleanReason)
           : cleanReason;
+      desiredCaptureBareModifiers = Boolean(captureBareModifiers);
+    }
+    if (includeReason) {
+      desiredSuppressSysmenu = suppressSysmenu !== undefined ? Boolean(suppressSysmenu) : enabled;
     }
     desiredState = enabled;
     if (inFlightPromise) {
@@ -293,11 +320,18 @@ function createCoalescedBooleanToggleInvoker(
         while (desiredState !== null) {
           const target = desiredState;
           const targetReason = desiredReason;
+          const targetBareModifiers = desiredCaptureBareModifiers;
+          const targetSuppressSysmenu = desiredSuppressSysmenu;
           desiredState = null;
           desiredReason = undefined;
           try {
             const args = includeReason
-              ? { enabled: target, reason: targetReason ?? null }
+              ? {
+                  enabled: target,
+                  reason: targetReason ?? null,
+                  captureBareModifiers: targetBareModifiers,
+                  suppressSysmenu: targetSuppressSysmenu,
+                }
               : { enabled: target };
             const ok = await invoke<boolean>(command, args);
             lastApplied = Boolean(ok);
@@ -430,6 +464,9 @@ export const remoteApi = {
     mode?: "login" | "register" | "lan",
     cloudUrl?: string | null
   ): Promise<AccountSessionView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<AccountSessionView>("sign_in_pioneer_account", {
       email,
       password: password ?? null,
@@ -440,10 +477,16 @@ export const remoteApi = {
   },
 
   signOutAccount(): Promise<AccountSessionView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<AccountSessionView>("sign_out_account");
   },
 
   refreshCloudSession(): Promise<AccountSessionView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<AccountSessionView>("refresh_cloud_session");
   },
 
@@ -460,6 +503,9 @@ export const remoteApi = {
   },
 
   changeCloudPassword(currentPassword: string, newPassword: string): Promise<void> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<void>("change_cloud_password", { currentPassword, newPassword });
   },
 
@@ -468,6 +514,9 @@ export const remoteApi = {
     locale?: string | null,
     cloudUrl?: string | null
   ): Promise<number> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<number>("request_cloud_password_reset", {
       email,
       locale: locale ?? null,
@@ -481,6 +530,9 @@ export const remoteApi = {
     newPassword: string,
     cloudUrl?: string | null
   ): Promise<void> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<void>("confirm_cloud_password_reset", {
       email,
       code,
@@ -490,18 +542,27 @@ export const remoteApi = {
   },
 
   fetchAppChangelogs(): Promise<PublicChangelogEntry[]> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
     return invoke<PublicChangelogEntry[]>("fetch_app_changelogs");
   },
 
   submitAppFeedback(
     payload: CloudFeedbackSubmitRequest
   ): Promise<CloudFeedbackSubmitResponse> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<CloudFeedbackSubmitResponse>("submit_app_feedback", { payload });
   },
 
   lookupAppFeedbackTickets(
     tickets: CloudFeedbackLookupTicket[]
   ): Promise<CloudFeedbackStatusItem[]> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
     return invoke<CloudFeedbackStatusItem[]>("lookup_app_feedback_tickets", { tickets });
   },
 
@@ -509,6 +570,9 @@ export const remoteApi = {
     feedbackId: string,
     payload: CloudFeedbackFollowUpRequest
   ): Promise<CloudFeedbackFollowUpResponse> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<CloudFeedbackFollowUpResponse>("followup_app_feedback", {
       feedbackId,
       payload,
@@ -539,6 +603,9 @@ export const remoteApi = {
     userNote?: string | null,
     relaunchAfter = false
   ): Promise<AnonymousCrashReportResponse> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<AnonymousCrashReportResponse>("submit_anonymous_crash_report", {
       reportId,
       consentedFields,
@@ -617,12 +684,16 @@ export const remoteApi = {
           bossKeyShortcut?: string | null;
           bossKeyMuteAudio?: boolean | null;
           bossKeyHideTray?: boolean | null;
+          hideDockWhenInTray?: boolean | null;
           connectionRouteMode?: ConnectionRouteMode | string | null;
           relayTransportMode?: RelayTransportMode | string | null;
           relayDisableDscp?: boolean | null;
           directEncryptionMode?: string | null;
           allowWanP2pUnencrypted?: boolean | null;
           hostMinDirectEncryptionMode?: string | null;
+          clipboardFileSyncEnabled?: boolean | null;
+          experimentalHybridGfx?: boolean | null;
+          hybridGfxMaxPatchKbps?: number | null;
         },
     theme?: string | null,
     preferOfficialRelayOnly?: boolean | null,
@@ -652,12 +723,16 @@ export const remoteApi = {
             : null,
         bossKeyMuteAudio: languageOrPatch.bossKeyMuteAudio ?? null,
         bossKeyHideTray: languageOrPatch.bossKeyHideTray ?? null,
+        hideDockWhenInTray: languageOrPatch.hideDockWhenInTray ?? null,
         connectionRouteMode: languageOrPatch.connectionRouteMode ?? null,
         relayTransportMode: languageOrPatch.relayTransportMode ?? null,
         relayDisableDscp: languageOrPatch.relayDisableDscp ?? null,
         directEncryptionMode: languageOrPatch.directEncryptionMode ?? null,
         allowWanP2pUnencrypted: languageOrPatch.allowWanP2pUnencrypted ?? null,
         hostMinDirectEncryptionMode: languageOrPatch.hostMinDirectEncryptionMode ?? null,
+        clipboardFileSyncEnabled: languageOrPatch.clipboardFileSyncEnabled ?? null,
+        experimentalHybridGfx: languageOrPatch.experimentalHybridGfx ?? null,
+        hybridGfxMaxPatchKbps: languageOrPatch.hybridGfxMaxPatchKbps ?? null,
       });
     }
     return invoke<UiPreferencesView>("sync_ui_preferences", {
@@ -674,13 +749,21 @@ export const remoteApi = {
       bossKeyShortcut: null,
       bossKeyMuteAudio: null,
       bossKeyHideTray: null,
+      hideDockWhenInTray: null,
       connectionRouteMode: null,
       relayTransportMode: null,
       relayDisableDscp: null,
       directEncryptionMode: null,
       allowWanP2pUnencrypted: null,
       hostMinDirectEncryptionMode: null,
+      clipboardFileSyncEnabled: null,
+      experimentalHybridGfx: null,
+      hybridGfxMaxPatchKbps: null,
     });
+  },
+
+  setClipboardFileSyncEnabled(enabled: boolean): Promise<UiPreferencesView> {
+    return remoteApi.syncUiPreferences({ clipboardFileSyncEnabled: enabled });
   },
 
   getBossKeyStatus(): Promise<BossKeyStatusView> {
@@ -713,10 +796,16 @@ export const remoteApi = {
   },
 
   deleteCloudAccount(password: string): Promise<AccountSessionView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<AccountSessionView>("delete_cloud_account", { password });
   },
 
   listCloudMeshNodes(): Promise<MeshNodeSummary[]> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
     return invoke<MeshNodeSummary[]>("list_cloud_mesh_nodes");
   },
 
@@ -736,14 +825,48 @@ export const remoteApi = {
         peer_forwarded_count: 0,
         dispatched_peer_ids: [],
         cloud_error: null,
+        tun_active: false,
       };
     }
     if (hasNativeRuntime()) {
-      return invoke<WakeRemoteDeviceResult>("wake_remote_device", {
-        deviceId,
-        macs: opts?.macs?.length ? opts.macs : null,
-        broadcastAddrs: opts?.broadcastAddrs?.length ? opts.broadcastAddrs : null,
-      });
+      const macsArg = opts?.macs?.length ? opts.macs : null;
+      const bcastsArg = opts?.broadcastAddrs?.length ? opts.broadcastAddrs : null;
+      const runAndroidBypass = isAndroidClient();
+      const [rustResult, pluginResultEarly] = await Promise.all([
+        invoke<WakeRemoteDeviceResult>("wake_remote_device", {
+          deviceId,
+          macs: macsArg,
+          broadcastAddrs: bcastsArg,
+        }),
+        runAndroidBypass && macsArg && macsArg.length > 0
+          ? kukuController
+              .sendWolMagicPacket(macsArg, bcastsArg ?? undefined)
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      let pluginResult = pluginResultEarly;
+      if (
+        runAndroidBypass &&
+        !pluginResult &&
+        rustResult.local_packets_sent === 0 &&
+        rustResult.normalized_macs.length > 0
+      ) {
+        pluginResult = await kukuController
+          .sendWolMagicPacket(rustResult.normalized_macs, bcastsArg ?? undefined)
+          .catch(() => null);
+      }
+      const extraSent =
+        pluginResult && pluginResult.boundWifi && pluginResult.sent > 0
+          ? pluginResult.sent
+          : 0;
+      return {
+        ...rustResult,
+        local_packets_sent: rustResult.local_packets_sent + extraSent,
+        tun_active: Boolean(rustResult.tun_active),
+      };
+    }
+    if (!CLOUD_COMPILED_IN) {
+      throw new Error(CLOUD_DISABLED_ERROR);
     }
     const { loadWebAuthSession, DEFAULT_CONTROL_REMOTE_URL, getOrCreateWebDeviceIdentity } =
       await import("../web-runtime/webLocalStorage");
@@ -850,6 +973,9 @@ export const remoteApi = {
   },
 
   refreshCloudPolicy(): Promise<AccountSessionView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<AccountSessionView>("refresh_cloud_policy");
   },
 
@@ -858,6 +984,9 @@ export const remoteApi = {
     securityPin?: string | null,
     preferredOfficialNodeId?: string | null
   ): Promise<ConnectedHostView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<ConnectedHostView>("connect_cloud_relay_node", {
       targetDeviceId,
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
@@ -869,6 +998,9 @@ export const remoteApi = {
   },
 
   listOfficialRelayNodes(): Promise<OfficialRelayNodeCert[]> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
     return invoke<OfficialRelayNodeCert[]>("list_official_relay_nodes");
   },
 
@@ -1023,6 +1155,23 @@ export const remoteApi = {
     return invoke<SelfHostedRelayNode[]>("remove_self_hosted_relay", { id });
   },
 
+  probeSelfHostedRelay(params: {
+    id?: string | null;
+    wsUrl?: string | null;
+    accessToken?: string | null;
+    serverPubkeyHex?: string | null;
+  }): Promise<import("../types/remote").SelfHostedRelayProbeResult> {
+    return invoke<import("../types/remote").SelfHostedRelayProbeResult>(
+      "probe_self_hosted_relay",
+      {
+        id: params.id?.trim() ? params.id.trim() : null,
+        wsUrl: params.wsUrl?.trim() ? params.wsUrl.trim() : null,
+        accessToken: params.accessToken?.trim() ? params.accessToken.trim() : null,
+        serverPubkeyHex: params.serverPubkeyHex?.trim() ? params.serverPubkeyHex.trim() : null,
+      }
+    );
+  },
+
   connectSelfHostedRoom(
     wsUrl: string,
     roomId: string,
@@ -1072,12 +1221,19 @@ export const remoteApi = {
     autoReconnect = false,
     allowOfficialRelayFallback?: boolean,
     routeModeOverride?: string | null,
-    relayTransportOverride?: string | null
+    relayTransportOverride?: string | null,
+    preferredDirectAddr?: string | null
   ): Promise<ConnectedHostView> {
     const effectiveRouteOverride =
       routeModeOverride !== undefined
         ? routeModeOverride
         : resolveDeviceRouteModeOverrideForConnect(node.device_id);
+    const effectivePinnedAddr =
+      effectiveRouteOverride === "force_relay"
+        ? null
+        : preferredDirectAddr !== undefined
+        ? preferredDirectAddr
+        : getDevicePreferredEndpoint(node.device_id);
     return invoke<ConnectedHostView>("smart_connect_mesh_node", {
       node,
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
@@ -1098,7 +1254,26 @@ export const remoteApi = {
         relayTransportOverride && relayTransportOverride.trim()
           ? relayTransportOverride.trim()
           : null,
+      preferredDirectAddr:
+        effectivePinnedAddr && effectivePinnedAddr.trim()
+          ? effectivePinnedAddr.trim()
+          : null,
     });
+  },
+
+  probeDirectEndpoints(
+    addrs: string[],
+    defaultPort?: number,
+    timeoutMs?: number
+  ): Promise<import("../types/remote").DirectEndpointProbeResult[]> {
+    return invoke<import("../types/remote").DirectEndpointProbeResult[]>(
+      "probe_direct_endpoints",
+      {
+        addrs,
+        defaultPort: defaultPort && defaultPort > 0 ? defaultPort : null,
+        timeoutMs: timeoutMs && timeoutMs > 0 ? timeoutMs : null,
+      }
+    );
   },
 
   resetNetworkStack(evictHostId?: string | null, onlyIfNicChanged = false): Promise<boolean> {
@@ -1134,12 +1309,14 @@ export const remoteApi = {
     attemptId?: string | null;
     hostId?: string | null;
     securityPin: string;
+    totpCode?: string | null;
     trustDevice?: boolean;
   }): Promise<void> {
     return invoke<void>("submit_pending_connect_auth", {
       attemptId: params.attemptId ?? null,
       hostId: params.hostId ?? null,
       securityPin: params.securityPin,
+      totpCode: params.totpCode ?? null,
       trustDevice: params.trustDevice ?? true,
     });
   },
@@ -1154,7 +1331,13 @@ export const remoteApi = {
     }).catch(() => {});
   },
 
-  setNativePointerLock(locked: boolean, fixXPct = 0.5, fixYPct = 0.5): Promise<boolean> {
+  setNativePointerLock(
+    locked: boolean,
+    fixXPct = 0.5,
+    fixYPct = 0.5,
+    hostId?: string | null,
+    pointerSpeed?: number | null
+  ): Promise<boolean> {
     if (!hasNativeRuntime()) {
       return Promise.resolve(false);
     }
@@ -1162,13 +1345,50 @@ export const remoteApi = {
       locked,
       fixXPct,
       fixYPct,
+      hostId: hostId ?? null,
+      pointerSpeed: pointerSpeed ?? null,
     })
       .then((ok) => Boolean(ok))
       .catch(() => false);
   },
 
-  setNativeSystemKeyCapture(enabled: boolean, reason?: string): Promise<boolean> {
-    return invokeCoalescedSystemKeyCapture(enabled, reason);
+  setNativePointerSpeed(pointerSpeed: number): Promise<void> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("set_native_pointer_speed", {
+      pointerSpeed,
+    }).catch(() => {});
+  },
+
+  isNativeRelativeDeltaActive(): Promise<boolean> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve(false);
+    }
+    return invoke<boolean>("is_native_relative_delta_active")
+      .then((active) => Boolean(active))
+      .catch(() => false);
+  },
+
+  wakeCloudSignal(): Promise<void> {
+    if (!CLOUD_COMPILED_IN || !hasNativeRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("wake_cloud_signal").catch(() => {});
+  },
+
+  setNativeSystemKeyCapture(
+    enabled: boolean,
+    reason?: string,
+    captureBareModifiers?: boolean,
+    suppressSysmenu?: boolean
+  ): Promise<boolean> {
+    return invokeCoalescedSystemKeyCapture(
+      enabled,
+      reason,
+      captureBareModifiers,
+      suppressSysmenu
+    );
   },
 
   setNativeTrackpadCapture(enabled: boolean): Promise<boolean> {
@@ -1207,6 +1427,31 @@ export const remoteApi = {
       }
     }
     return typeof document !== "undefined" ? Boolean(document.fullscreenElement) : false;
+  },
+
+  async getWindowNotchGeometry(): Promise<{
+    top_inset_px: number;
+    notch_left_px: number;
+    notch_right_px: number;
+  }> {
+    const empty = { top_inset_px: 0, notch_left_px: 0, notch_right_px: 0 };
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      try {
+        const res = await invoke<{
+          top_inset_px?: number;
+          notch_left_px?: number;
+          notch_right_px?: number;
+        }>("get_window_notch_geometry");
+        return {
+          top_inset_px: Number.isFinite(res?.top_inset_px) ? Number(res.top_inset_px) : 0,
+          notch_left_px: Number.isFinite(res?.notch_left_px) ? Number(res.notch_left_px) : 0,
+          notch_right_px: Number.isFinite(res?.notch_right_px) ? Number(res.notch_right_px) : 0,
+        };
+      } catch {
+        return empty;
+      }
+    }
+    return empty;
   },
 
   async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
@@ -1276,6 +1521,20 @@ export const remoteApi = {
     });
   },
 
+  updateSavedHostEndpoints(
+    hostId: string,
+    addAddr?: string | null,
+    removeAddr?: string | null,
+    hostName?: string | null
+  ): Promise<SavedHostBookmark[]> {
+    return invoke<SavedHostBookmark[]>("update_saved_host_endpoints", {
+      hostId: hostId.trim(),
+      addAddr: addAddr && addAddr.trim() ? addAddr.trim() : null,
+      removeAddr: removeAddr && removeAddr.trim() ? removeAddr.trim() : null,
+      hostName: hostName && hostName.trim() ? hostName.trim() : null,
+    });
+  },
+
   listConnectedHosts(): Promise<ConnectedHostView[]> {
     return invoke<ConnectedHostView[]>("list_connected_hosts");
   },
@@ -1304,7 +1563,10 @@ export const remoteApi = {
     maxFps = 144,
     preferH264 = false,
     preferHevc = false,
-    dedicatedSlot?: boolean
+    dedicatedSlot?: boolean,
+    preferAv1?: boolean,
+    preferVp9?: boolean,
+    preferredCodec?: PreferredVideoCodec | null
   ): Promise<void> {
     return invoke<void>("subscribe_remote_stream", {
       hostId,
@@ -1313,6 +1575,9 @@ export const remoteApi = {
       preferH264,
       preferHevc,
       dedicatedSlot: dedicatedSlot ?? null,
+      preferAv1: preferAv1 ?? null,
+      preferVp9: preferVp9 ?? null,
+      preferredCodec: preferredCodec ?? null,
     });
   },
 
@@ -1687,6 +1952,276 @@ export const remoteApi = {
     });
   },
 
+  getE2eeSyncVaultStatus(): Promise<import("../types/remote").E2eeSyncVaultStatus> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve({
+        signed_in: false,
+        unlocked: false,
+        has_remote_keyring: false,
+        sync_policy: "piv_or_passphrase",
+        keyring_version: 0,
+        last_sync_at_ms: 0,
+        storage_mode: "local",
+        error: "SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH",
+      });
+    }
+    return invoke<import("../types/remote").E2eeSyncVaultStatus>(
+      "get_e2ee_sync_vault_status"
+    );
+  },
+
+  unlockOrInitE2eeSyncVault(
+    passphrase?: string | null
+  ): Promise<import("../types/remote").E2eeSyncVaultStatus> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<import("../types/remote").E2eeSyncVaultStatus>(
+      "unlock_or_init_e2ee_sync_vault",
+      { passphrase: passphrase ?? null }
+    );
+  },
+
+  listDeviceSshFallbacks(): Promise<import("../types/remote").DeviceSshFallbackListView> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve({
+        vault_status: {
+          signed_in: false,
+          unlocked: false,
+          has_remote_keyring: false,
+          sync_policy: "piv_or_passphrase",
+          keyring_version: 0,
+          last_sync_at_ms: 0,
+          storage_mode: "local",
+        },
+        items: [],
+      });
+    }
+    return invoke<import("../types/remote").DeviceSshFallbackListView>(
+      "list_device_ssh_fallbacks"
+    );
+  },
+
+  getDeviceSshFallback(
+    deviceId: string
+  ): Promise<import("../types/remote").DeviceSshFallbackSummary | null> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve(null);
+    }
+    return invoke<import("../types/remote").DeviceSshFallbackSummary | null>(
+      "get_device_ssh_fallback",
+      { deviceId }
+    );
+  },
+
+  saveDeviceSshFallback(
+    input: import("../types/remote").DeviceSshFallbackSaveInput
+  ): Promise<import("../types/remote").DeviceSshFallbackSummary> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<import("../types/remote").DeviceSshFallbackSummary>(
+      "save_device_ssh_fallback",
+      { input }
+    );
+  },
+
+  deleteDeviceSshFallback(
+    deviceId: string,
+    syncPassphrase?: string | null
+  ): Promise<void> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<void>("delete_device_ssh_fallback", {
+      deviceId,
+      syncPassphrase: syncPassphrase ?? null,
+    });
+  },
+
+  testDeviceSshFallback(
+    input: import("../types/remote").DeviceSshFallbackSaveInput,
+    acceptHostKeyFingerprint?: string | null
+  ): Promise<import("../types/remote").SshFallbackTestResult> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<import("../types/remote").SshFallbackTestResult>(
+      "test_device_ssh_fallback",
+      {
+        input,
+        acceptHostKeyFingerprint: acceptHostKeyFingerprint ?? null,
+      }
+    );
+  },
+
+  openSshFallbackTerminal(params: {
+    deviceId: string;
+    customTitle?: string | null;
+    cols: number;
+    rows: number;
+    acceptHostKeyFingerprint?: string | null;
+  }): Promise<import("../types/remote").RemoteTerminalAttachedView> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<import("../types/remote").RemoteTerminalAttachedView>(
+      "open_ssh_fallback_terminal",
+      {
+        deviceId: params.deviceId,
+        customTitle: params.customTitle ?? null,
+        cols: params.cols,
+        rows: params.rows,
+        acceptHostKeyFingerprint: params.acceptHostKeyFingerprint ?? null,
+      }
+    );
+  },
+
+  listSshFallbackTerminals(
+    deviceId: string
+  ): Promise<import("../types/remote").RemoteTerminalSummary[]> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve([]);
+    }
+    return invoke<import("../types/remote").RemoteTerminalSummary[]>(
+      "list_ssh_fallback_terminals",
+      { deviceId }
+    );
+  },
+
+  attachSshFallbackTerminal(params: {
+    deviceId: string;
+    termId: string;
+    cols: number;
+    rows: number;
+    knownOffset?: number | null;
+  }): Promise<import("../types/remote").RemoteTerminalAttachedView> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<import("../types/remote").RemoteTerminalAttachedView>(
+      "attach_ssh_fallback_terminal",
+      {
+        deviceId: params.deviceId,
+        termId: params.termId,
+        cols: params.cols,
+        rows: params.rows,
+        knownOffset: params.knownOffset ?? null,
+      }
+    );
+  },
+
+  renameSshFallbackTerminal(
+    deviceId: string,
+    termId: string,
+    customTitle: string | null
+  ): Promise<import("../types/remote").RemoteTerminalSummary[]> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve([]);
+    }
+    return invoke<import("../types/remote").RemoteTerminalSummary[]>(
+      "rename_ssh_fallback_terminal",
+      { deviceId, termId, customTitle }
+    );
+  },
+
+  closeSshFallbackTerminal(
+    deviceId: string,
+    termId: string
+  ): Promise<import("../types/remote").RemoteTerminalSummary[]> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve([]);
+    }
+    return invoke<import("../types/remote").RemoteTerminalSummary[]>(
+      "close_ssh_fallback_terminal",
+      { deviceId, termId }
+    );
+  },
+
+  writeSshFallbackTerminal(
+    deviceId: string,
+    termNum: number,
+    payload: { dataBase64?: string; text?: string }
+  ): Promise<void> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<void>("write_ssh_fallback_terminal", {
+      deviceId,
+      termNum,
+      dataBase64: payload.dataBase64 ?? null,
+      text: payload.text ?? null,
+    });
+  },
+
+  resizeSshFallbackTerminal(
+    deviceId: string,
+    termNum: number,
+    cols: number,
+    rows: number,
+    pixelWidth = 0,
+    pixelHeight = 0
+  ): Promise<void> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("resize_ssh_fallback_terminal", {
+      deviceId,
+      termNum,
+      cols,
+      rows,
+      pixelWidth,
+      pixelHeight,
+    });
+  },
+
+  signalSshFallbackTerminal(
+    deviceId: string,
+    termNum: number,
+    signal: string
+  ): Promise<void> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("signal_ssh_fallback_terminal", {
+      deviceId,
+      termNum,
+      signal,
+    });
+  },
+
+  pollSshFallbackTerminalOutput(
+    deviceId: string,
+    termNum: number
+  ): Promise<import("../types/remote").RemoteTerminalPollView> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve({
+        data_base64: "",
+        latest_offset: null,
+        exit_code: null,
+        exit_reason: null,
+      });
+    }
+    return invoke<import("../types/remote").RemoteTerminalPollView>(
+      "poll_ssh_fallback_terminal_output",
+      { deviceId, termNum }
+    );
+  },
+
   createRemoteVirtualDisplay(
     hostId: string,
     width: number,
@@ -1726,6 +2261,7 @@ export const remoteApi = {
     mcpAllowFileWrite?: boolean;
     mcpAllowScreenCapture?: boolean;
     mcpAllowGuiInput?: boolean;
+    filesystemScope?: string;
   }): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("set_agent_terminal_and_mcp_options", {
       allowRemoteTerminal: opts.allowRemoteTerminal ?? null,
@@ -1736,6 +2272,7 @@ export const remoteApi = {
       mcpAllowFileWrite: opts.mcpAllowFileWrite ?? null,
       mcpAllowScreenCapture: opts.mcpAllowScreenCapture ?? null,
       mcpAllowGuiInput: opts.mcpAllowGuiInput ?? null,
+      filesystemScope: opts.filesystemScope ?? null,
     });
   },
 
@@ -2066,7 +2603,9 @@ export const remoteApi = {
     maxHeightPx?: number | null,
     bitrateKbps?: number | null,
     dynamicFps?: boolean | null,
-    yuv444?: boolean | null
+    yuv444?: boolean | null,
+    dataSaver?: boolean | null,
+    preferredCodec?: PreferredVideoCodec | null
   ): Promise<void> {
     return invoke<void>("set_remote_stream_quality", {
       hostId,
@@ -2077,7 +2616,40 @@ export const remoteApi = {
       bitrateKbps: bitrateKbps ?? null,
       dynamicFps: dynamicFps ?? null,
       yuv444: yuv444 ?? null,
+      dataSaver: dataSaver ?? null,
+      preferredCodec: preferredCodec ?? null,
     });
+  },
+
+  setRemoteHybridGfxMode(
+    hostId: string,
+    targetId: string,
+    enableHybrid: boolean,
+    requestIdr = false,
+    maxPatchKbps: number | null = 12000,
+    allowPureTileLite = false,
+    streamSlot: number | null = null
+  ): Promise<{ active_pipeline: string; fallback_reason: string | null }> {
+    return invoke<{ active_pipeline: string; fallback_reason: string | null }>(
+      "set_remote_hybrid_gfx_mode",
+      {
+        hostId,
+        targetId,
+        streamSlot,
+        enableHybrid,
+        requestIdr,
+        maxPatchKbps,
+        allowPureTileLite,
+      }
+    );
+  },
+
+  getHostHybridGfxPolicy(): Promise<boolean> {
+    return invoke<boolean>("get_host_hybrid_gfx_policy");
+  },
+
+  setHostHybridGfxPolicy(allow: boolean): Promise<boolean> {
+    return invoke<boolean>("set_host_hybrid_gfx_policy", { allow });
   },
 
   listRemoteDisplayModes(
@@ -2137,6 +2709,13 @@ export const remoteApi = {
     });
   },
 
+  setRemoteLockOnDisconnect(hostId: string, enabled: boolean): Promise<void> {
+    return invoke<void>("set_remote_lock_on_disconnect", {
+      hostId,
+      enabled,
+    });
+  },
+
   pollRemoteLiveMeta(
     hostId: string,
     sinceClipboardSeq: number
@@ -2155,6 +2734,17 @@ export const remoteApi = {
     kind: "screen" | "accessibility" | "firewall" | "admin"
   ): Promise<DesktopPermissionStatus> {
     return invoke<DesktopPermissionStatus>("request_desktop_permission", { kind });
+  },
+
+  async openMacosFilesPrivacySettings(): Promise<boolean> {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+      return false;
+    }
+    try {
+      return Boolean(await invoke<boolean>("open_macos_files_privacy_settings"));
+    } catch {
+      return false;
+    }
   },
 
   sendRemoteText(hostId: string, text: string): Promise<void> {
@@ -2199,6 +2789,20 @@ export const remoteApi = {
     return invoke<string>("capture_target_thumbnail", { hostId, targetId, maxWidth });
   },
 
+  captureTargetThumbnailIfChanged(
+    hostId: string,
+    targetId: string,
+    maxWidth = 384,
+    knownDhashHex?: string | null
+  ): Promise<{ unchanged: boolean; data_url?: string | null; dhash_hex?: string | null }> {
+    return invoke("capture_target_thumbnail_if_changed", {
+      hostId,
+      targetId,
+      maxWidth,
+      knownDhashHex: knownDhashHex ?? null,
+    });
+  },
+
   listRemoteApps(hostId: string, targetId: string): Promise<RemoteAppEntry[]> {
     return invoke<RemoteAppEntry[]>("list_remote_apps", { hostId, targetId });
   },
@@ -2231,13 +2835,15 @@ export const remoteApi = {
     hostId: string,
     targetId: string,
     packagePath: string,
-    autoLaunch = true
+    autoLaunch = true,
+    transferId?: string | null
   ): Promise<RemoteInstallOutcome> {
     return invoke<RemoteInstallOutcome>("install_local_package_to_remote", {
       hostId,
       targetId,
       packagePath,
       autoLaunch,
+      transferId: transferId ?? null,
     });
   },
 
@@ -2245,13 +2851,15 @@ export const remoteApi = {
     hostId: string,
     targetId: string,
     filePath: string,
-    destDir?: string | null
+    destDir?: string | null,
+    transferId?: string | null
   ): Promise<RemoteInstallOutcome> {
     return invoke<RemoteInstallOutcome>("push_local_file_to_remote", {
       hostId,
       targetId,
       filePath,
       destDir: destDir ?? null,
+      transferId: transferId ?? null,
     });
   },
 
@@ -2291,13 +2899,15 @@ export const remoteApi = {
     hostId: string,
     targetId: string,
     remotePath: string,
-    localDir?: string | null
+    localDir?: string | null,
+    transferId?: string | null
   ): Promise<RemoteInstallOutcome> {
     return invoke<RemoteInstallOutcome>("pull_remote_file_to_local", {
       hostId,
       targetId,
       remotePath,
       localDir: localDir ?? null,
+      transferId: transferId ?? null,
     });
   },
 
@@ -2317,6 +2927,115 @@ export const remoteApi = {
 
   setHostGuardCollapsed(collapsed: boolean): Promise<void> {
     return invoke<void>("set_host_guard_collapsed", { collapsed });
+  },
+
+  setMicUplink(opts: {
+    hostId: string;
+    targetId: string;
+    enabled: boolean;
+    sampleRateHz?: number;
+    channels?: number;
+    mode?: "continuous" | "push_to_talk";
+  }): Promise<{ active: boolean; muted_by_host: boolean; reason?: string | null }> {
+    return invoke("set_mic_uplink", {
+      hostId: opts.hostId,
+      targetId: opts.targetId,
+      enabled: opts.enabled,
+      sampleRateHz: opts.sampleRateHz ?? 16000,
+      channels: opts.channels ?? 1,
+      mode: opts.mode ?? "continuous",
+    });
+  },
+
+  sendMicUplinkFrame(hostId: string, frame: Uint8Array): Promise<void> {
+    const ws = getOpenFrameSocket(hostId);
+    if (ws) {
+      ws.send(frame);
+      return Promise.resolve();
+    }
+    return invoke("send_mic_uplink_frame", {
+      hostId,
+      frame: Array.from(frame),
+    });
+  },
+
+  getHostMicUplinkStatus(): Promise<{
+    supported: boolean;
+    allow_mic_uplink: boolean;
+    active: boolean;
+    muted_by_host: boolean;
+    controller_name?: string | null;
+  }> {
+    return invoke("get_host_mic_uplink_status");
+  },
+
+  setHostAllowMicUplink(allow: boolean): Promise<void> {
+    return invoke("set_host_allow_mic_uplink", { allow });
+  },
+
+  hostMuteMicUplink(reason?: string): Promise<void> {
+    return invoke("host_mute_mic_uplink", { reason: reason ?? null });
+  },
+
+  totp2faStatus(): Promise<{
+    totp_enabled: boolean;
+    pending_setup: boolean;
+    recovery_codes_remaining: number;
+    piv_key_count: number;
+    require_totp_even_with_piv: boolean;
+  }> {
+    return invoke("totp_2fa_status");
+  },
+
+  totp2faSetup(password?: string): Promise<{
+    secret_base32: string;
+    otpauth_uri: string;
+    algorithm?: string;
+    digits?: number;
+    period?: number;
+  }> {
+    return invoke("totp_2fa_setup", { password: password ?? null });
+  },
+
+  totp2faConfirm(code: string): Promise<{ totp_enabled: boolean; recovery_codes: string[] }> {
+    return invoke("totp_2fa_confirm", { code });
+  },
+
+  totp2faVerifyLogin(opts: {
+    mfaChallengeToken: string;
+    code?: string;
+    recoveryCode?: string;
+    cloudUrl?: string | null;
+  }): Promise<AccountSessionView> {
+    return invoke("totp_2fa_verify_login", {
+      mfaChallengeToken: opts.mfaChallengeToken,
+      code: opts.code ?? null,
+      recoveryCode: opts.recoveryCode ?? null,
+      cloudUrl: opts.cloudUrl ?? null,
+    });
+  },
+
+  totp2faDisable(opts: {
+    password?: string;
+    code?: string;
+    recoveryCode?: string;
+  }): Promise<void> {
+    return invoke("totp_2fa_disable", {
+      password: opts.password ?? null,
+      code: opts.code ?? null,
+      recoveryCode: opts.recoveryCode ?? null,
+    });
+  },
+
+  totp2faRegenerateRecovery(code: string): Promise<{
+    recovery_codes: string[];
+    recovery_codes_remaining: number;
+  }> {
+    return invoke("totp_2fa_regenerate_recovery", { code });
+  },
+
+  totp2faSetPolicy(requireTotpEvenWithPiv: boolean): Promise<void> {
+    return invoke("totp_2fa_set_policy", { requireTotpEvenWithPiv });
   },
 
   moveHostGuardWindow(dx: number, dy: number): Promise<void> {
@@ -2372,6 +3091,20 @@ export const remoteApi = {
     });
   },
 
+  async addStageWindowTab(
+    hostId: string,
+    targetId: string,
+    title?: string
+  ): Promise<StageWindowTabsPayload> {
+    if (!hasNativeRuntime()) {
+      return emptyWebStageWindowTabsPayload();
+    }
+    return invoke<StageWindowTabsPayload>("add_stage_window_tab", {
+      hostId,
+      targetId,
+      title: title ?? null,
+    });
+  },
   async updateStageWindowTabTarget(
     hostId: string,
     targetId: string,
@@ -2555,8 +3288,63 @@ export const remoteApi = {
     });
   },
 
-  resumeAgentHosting(): Promise<AgentHostStatusView> {
-    return invoke<AgentHostStatusView>("resume_agent_hosting");
+  beginMobileHostAntiFraudChallenge(
+    locale?: string
+  ): Promise<import("../types/remote").MobileHostAntiFraudChallengeView> {
+    return invoke<import("../types/remote").MobileHostAntiFraudChallengeView>(
+      "begin_mobile_host_antifraud_challenge",
+      {
+        locale: locale ?? null,
+      }
+    );
+  },
+
+  advanceMobileHostAntiFraudStep(
+    challengeId: string,
+    step: number
+  ): Promise<import("../types/remote").MobileAntiFraudStepAdvanceView> {
+    return invoke<import("../types/remote").MobileAntiFraudStepAdvanceView>(
+      "advance_mobile_host_antifraud_step",
+      {
+        challengeId,
+        step,
+      }
+    );
+  },
+
+  submitMobileHostAntiFraudQuiz(
+    challengeId: string,
+    step: number,
+    optionId: string
+  ): Promise<import("../types/remote").MobileAntiFraudQuizSubmitView> {
+    return invoke<import("../types/remote").MobileAntiFraudQuizSubmitView>(
+      "submit_mobile_host_antifraud_quiz",
+      {
+        challengeId,
+        step,
+        optionId,
+      }
+    );
+  },
+
+  cancelMobileHostAntiFraudChallenge(): Promise<void> {
+    return invoke("cancel_mobile_host_antifraud_challenge");
+  },
+
+  resumeAgentHosting(opts?: {
+    antifraudChallengeId?: string;
+    antifraudDeclaration?: string;
+    autoRestore?: boolean;
+    rememberAntifraudAck?: boolean;
+    locale?: string;
+  }): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("resume_agent_hosting", {
+      antifraudChallengeId: opts?.antifraudChallengeId ?? null,
+      antifraudDeclaration: opts?.antifraudDeclaration ?? null,
+      autoRestore: opts?.autoRestore ?? false,
+      rememberAntifraudAck: opts?.rememberAntifraudAck ?? true,
+      locale: opts?.locale ?? null,
+    });
   },
 
   setAgentHostPreferences(opts: {
@@ -2565,7 +3353,9 @@ export const remoteApi = {
     closeToTray?: boolean;
     silentAutostart?: boolean;
     lanOnlyMode?: boolean;
+    lanAllowOverlayMesh?: boolean;
     guardBannerMode?: string;
+    mobileGuardOverlayMode?: string;
   }): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("set_agent_host_preferences", {
       rememberHostingState: opts.rememberHostingState ?? null,
@@ -2573,7 +3363,9 @@ export const remoteApi = {
       closeToTray: opts.closeToTray ?? null,
       silentAutostart: opts.silentAutostart ?? null,
       lanOnlyMode: opts.lanOnlyMode ?? null,
+      lanAllowOverlayMesh: opts.lanAllowOverlayMesh ?? null,
       guardBannerMode: opts.guardBannerMode ?? null,
+      mobileGuardOverlayMode: opts.mobileGuardOverlayMode ?? null,
     });
   },
 
@@ -2613,12 +3405,13 @@ export const remoteApi = {
           manualApprovalEnabled?: boolean;
           requireVerifyForSameAccount?: boolean;
           lanOnlyMode?: boolean;
+          lanAllowOverlayMesh?: boolean;
           guardBannerMode?: string;
         }
       | boolean,
     manualApprovalEnabled?: boolean,
     requireVerifyForSameAccount?: boolean,
-    extra?: { lanOnlyMode?: boolean; guardBannerMode?: string }
+    extra?: { lanOnlyMode?: boolean; lanAllowOverlayMesh?: boolean; guardBannerMode?: string }
   ): Promise<AgentHostStatusView> {
     const opts =
       typeof optsOrDynamic === "boolean"
@@ -2627,11 +3420,14 @@ export const remoteApi = {
             manualApprovalEnabled: manualApprovalEnabled ?? true,
             requireVerifyForSameAccount: requireVerifyForSameAccount ?? false,
             lanOnlyMode: extra?.lanOnlyMode,
+            lanAllowOverlayMesh: extra?.lanAllowOverlayMesh,
             guardBannerMode: extra?.guardBannerMode,
           }
         : {
             ...optsOrDynamic,
             lanOnlyMode: extra?.lanOnlyMode ?? optsOrDynamic.lanOnlyMode,
+            lanAllowOverlayMesh:
+              extra?.lanAllowOverlayMesh ?? optsOrDynamic.lanAllowOverlayMesh,
             guardBannerMode: extra?.guardBannerMode ?? optsOrDynamic.guardBannerMode,
           };
     return invoke<AgentHostStatusView>("set_agent_security_options", {
@@ -2639,12 +3435,76 @@ export const remoteApi = {
       manualApprovalEnabled: opts.manualApprovalEnabled ?? null,
       requireVerifyForSameAccount: opts.requireVerifyForSameAccount ?? null,
       lanOnlyMode: opts.lanOnlyMode ?? null,
+      lanAllowOverlayMesh: opts.lanAllowOverlayMesh ?? null,
       guardBannerMode: opts.guardBannerMode ?? null,
+    });
+  },
+
+  setAgentOnlyMode(
+    enabled: boolean,
+    unlockPin?: string | null
+  ): Promise<AgentHostStatusView> {
+    if (
+      typeof window === "undefined" ||
+      !("__TAURI_INTERNALS__" in window || Boolean(window.__KUKU_OHOS__))
+    ) {
+      return Promise.reject(
+        new Error("Agent-Only mode is only supported on native host runtimes")
+      );
+    }
+    return invoke<AgentHostStatusView>("set_agent_only_mode", {
+      enabled,
+      unlockPin: unlockPin ?? null,
     });
   },
 
   rotateAgentDynamicToken(): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("rotate_agent_dynamic_token");
+  },
+
+  getHostTotpStatus(): Promise<HostTotpStatusView> {
+    return invoke<HostTotpStatusView>("get_host_totp_status");
+  },
+
+  setupHostTotp(currentPassword?: string | null): Promise<HostTotpSetupView> {
+    return invoke<HostTotpSetupView>("setup_host_totp", {
+      currentPassword: currentPassword ?? null,
+    });
+  },
+
+  confirmHostTotp(code: string, mode?: HostTotpMode | null): Promise<HostTotpConfirmView> {
+    return invoke<HostTotpConfirmView>("confirm_host_totp", {
+      code,
+      mode: mode ?? null,
+    });
+  },
+
+  disableHostTotp(opts: {
+    currentPassword?: string | null;
+    code?: string | null;
+    recoveryCode?: string | null;
+  }): Promise<HostTotpStatusView> {
+    return invoke<HostTotpStatusView>("disable_host_totp", {
+      currentPassword: opts.currentPassword ?? null,
+      code: opts.code ?? null,
+      recoveryCode: opts.recoveryCode ?? null,
+    });
+  },
+
+  regenerateHostTotpRecovery(code: string): Promise<HostTotpRecoveryCodesView> {
+    return invoke<HostTotpRecoveryCodesView>("regenerate_host_totp_recovery", { code });
+  },
+
+  setHostTotpPolicy(opts: {
+    mode?: HostTotpMode | null;
+    requireTotpForTrusted?: boolean | null;
+    requireTotpEvenWithPiv?: boolean | null;
+  }): Promise<HostTotpStatusView> {
+    return invoke<HostTotpStatusView>("set_host_totp_policy", {
+      mode: opts.mode ?? null,
+      requireTotpForTrusted: opts.requireTotpForTrusted ?? null,
+      requireTotpEvenWithPiv: opts.requireTotpEvenWithPiv ?? null,
+    });
   },
 
   resolveIncomingControlApproval(
@@ -2708,6 +3568,9 @@ export const remoteApi = {
   },
 
   listControlOAuthProviders(cloudUrl?: string | null) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
     return invoke<import("../types/remote").PublicOAuthProviderBrief[]>(
       "list_control_oauth_providers",
       { cloudUrl: cloudUrl ?? null }
@@ -2719,6 +3582,9 @@ export const remoteApi = {
     cloudUrl?: string | null,
     authScope?: string | null
   ) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").AppSsoChallengeView>(
       "start_control_app_sso_login",
       {
@@ -2730,6 +3596,9 @@ export const remoteApi = {
   },
 
   pollControlAppSsoLogin(ticketId: string) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").AppSsoChallengeView>(
       "poll_control_app_sso_login",
       { ticketId }
@@ -2737,32 +3606,50 @@ export const remoteApi = {
   },
 
   cancelControlAppSsoLogin() {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve();
+    }
     return invoke<void>("cancel_control_app_sso_login");
   },
 
   listMyOAuthIdentities(): Promise<OAuthIdentitiesSnapshot> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<OAuthIdentitiesSnapshot>("list_my_oauth_identities");
   },
 
   startOAuthBindFlow(providerCode: string): Promise<OAuthBindStartResult> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<OAuthBindStartResult>("start_oauth_bind_flow", {
       providerCode,
     });
   },
 
   pollOAuthBindStatus(state: string): Promise<OAuthBindStatusResult> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<OAuthBindStatusResult>("poll_oauth_bind_status", {
       oauthState: state,
     });
   },
 
   unbindOAuthProvider(providerCode: string): Promise<void> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<void>("unbind_oauth_provider", {
       providerCode,
     });
   },
 
   startDesktopQrLogin(cloudUrl?: string | null) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").DesktopQrLoginChallengeView>(
       "start_desktop_qr_login",
       { cloudUrl: cloudUrl ?? null }
@@ -2770,6 +3657,9 @@ export const remoteApi = {
   },
 
   pollDesktopQrLogin(qrId: string) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").DesktopQrLoginChallengeView>(
       "poll_desktop_qr_login",
       { qrId }
@@ -2777,6 +3667,9 @@ export const remoteApi = {
   },
 
   scanQrLoginUri(qrUri: string) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").ScannedQrLoginInfo>("scan_qr_login_uri", {
       qrUri,
     });
@@ -2787,6 +3680,9 @@ export const remoteApi = {
     trustMode: "trusted" | "temporary",
     idleTimeoutMins?: number
   ): Promise<void> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<void>("confirm_qr_login_uri", {
       qrUri,
       trustMode,
@@ -2795,6 +3691,9 @@ export const remoteApi = {
   },
 
   createDeviceEnrollToken(presetName?: string | null, allowMcp?: boolean) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").DeviceEnrollTokenView>(
       "create_device_enroll_token",
       {
@@ -2805,6 +3704,9 @@ export const remoteApi = {
   },
 
   expireTemporarySession() {
+    if (!CLOUD_COMPILED_IN) {
+      return this.getAccountSession();
+    }
     return invoke<import("../types/remote").AccountSessionView>("expire_temporary_session");
   },
 
@@ -2820,7 +3722,13 @@ export const remoteApi = {
   },
 
   openAndroidPermissionWizard(
-    step: "restricted_settings" | "accessibility" | "battery" | "autostart" | "harmony_pure_mode"
+    step:
+      | "restricted_settings"
+      | "accessibility"
+      | "battery"
+      | "autostart"
+      | "harmony_pure_mode"
+      | "all_files"
   ): Promise<{ opened?: boolean }> {
     return invoke<{ opened?: boolean }>("open_mobile_permission_wizard", { step });
   },
@@ -2896,14 +3804,57 @@ export const remoteApi = {
   },
 
   syncDynamicNetworkProfile(): Promise<import("../types/remote").DynamicNetworkProfile> {
+    if (!CLOUD_COMPILED_IN) {
+      return this.getDynamicNetworkProfile();
+    }
     return invoke<import("../types/remote").DynamicNetworkProfile>("sync_dynamic_network_profile");
   },
 
+  getLocalNetworkProfileOverride(): Promise<import("../types/remote").LocalNetworkProfileOverride> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve({});
+    }
+    return invoke<import("../types/remote").LocalNetworkProfileOverride>(
+      "get_local_network_profile_override"
+    );
+  },
+
+  setLocalNetworkProfileOverride(
+    override: import("../types/remote").LocalNetworkProfileOverride
+  ): Promise<import("../types/remote").DynamicNetworkProfile> {
+    if (!hasNativeRuntime()) {
+      return Promise.reject(
+        new Error("Local network profile override requires native runtime")
+      );
+    }
+    return invoke<import("../types/remote").DynamicNetworkProfile>(
+      "set_local_network_profile_override",
+      {
+        lanAutoBitrateKbps: override.lan_auto_bitrate_kbps ?? null,
+        wanP2pAutoBitrateKbps: override.wan_p2p_auto_bitrate_kbps ?? null,
+        relayAutoBitrateKbps: override.relay_auto_bitrate_kbps ?? null,
+      }
+    );
+  },
+
   checkAppUpdate(): Promise<import("../types/remote").AppUpdateCheckView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").AppUpdateCheckView>("check_app_update");
   },
 
+  forceOfficialUpdateCheck(): Promise<import("../types/remote").AppUpdateCheckView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<import("../types/remote").AppUpdateCheckView>("force_official_update_check");
+  },
+
   async downloadAndInstallAppUpdate(): Promise<string> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     const res = await invoke<string>("download_and_install_app_update");
     if (res.startsWith("external:")) {
       const extUrl = res.slice("external:".length);
@@ -2929,6 +3880,9 @@ export const remoteApi = {
   },
 
   fetchOfficialAnnouncements(): Promise<import("../types/remote").ClientAnnouncementItem[]> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
     return invoke<import("../types/remote").ClientAnnouncementItem[]>("fetch_official_announcements");
   },
 
@@ -3011,6 +3965,11 @@ export const remoteApi = {
       { enabled }
     );
   },
+  setLinuxClosePortalOnIdle(enabled: boolean): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("set_linux_close_portal_on_idle", {
+      enabled,
+    });
+  },
   resetLinuxWaylandPortalToken(): Promise<import("../types/remote").DesktopPermissionStatus> {
     return invoke<import("../types/remote").DesktopPermissionStatus>(
       "reset_linux_wayland_portal_token"
@@ -3042,11 +4001,17 @@ export const remoteApi = {
   },
 
   setLocalVirtualDisplayActive(
-    active: boolean
+    active: boolean,
+    preset?: { width?: number; height?: number; hiDpi?: boolean }
   ): Promise<import("../types/remote").VirtualDisplayHostStatus> {
     return invoke<import("../types/remote").VirtualDisplayHostStatus>(
       "set_local_virtual_display_active",
-      { active }
+      {
+        active,
+        width: preset?.width,
+        height: preset?.height,
+        hiDpi: preset?.hiDpi,
+      }
     );
   },
 
@@ -3092,8 +4057,11 @@ export const remoteApi = {
     return invoke<string>("read_local_clipboard_text");
   },
 
-  writeLocalClipboardText(text: string): Promise<void> {
-    return invoke<void>("write_local_clipboard_text", { text });
+  writeLocalClipboardText(text: string, sourceHostId?: string | null): Promise<void> {
+    return invoke<void>("write_local_clipboard_text", {
+      text,
+      sourceHostId: sourceHostId ?? null,
+    });
   },
 
   setMobileKeepScreenAwake(enabled: boolean): Promise<void> {
@@ -3204,7 +4172,8 @@ export const remoteApi = {
 
   async readLocalClipboardBundle(
     suppressEcho = false,
-    suppressHostId?: string | null
+    suppressHostId?: string | null,
+    includeFiles = false
   ): Promise<LocalClipboardBundle> {
     const raw = await invoke<{
       kind?: string;
@@ -3230,6 +4199,7 @@ export const remoteApi = {
     }>("read_local_clipboard_bundle", {
       suppressEcho,
       suppressHostId: suppressHostId ?? null,
+      includeFiles,
     });
     const files = Array.isArray(raw?.files)
       ? raw.files
@@ -3314,7 +4284,8 @@ export const remoteApi = {
 
   async getRemoteClipboardBundle(
     targetId?: string,
-    hostId?: string | null
+    hostId?: string | null,
+    includeFiles = false
   ): Promise<RemoteClipboardBundle> {
     const raw = await invoke<{
       kind?: string;
@@ -3340,6 +4311,7 @@ export const remoteApi = {
     }>("get_remote_clipboard_bundle", {
       hostId: hostId ?? null,
       targetId: targetId ?? null,
+      includeFiles,
     });
     const files = Array.isArray(raw?.files)
       ? raw.files
@@ -3525,7 +4497,8 @@ export const remoteApi = {
     targetId: string | undefined,
     remotePaths: string[],
     localDir?: string,
-    hostId?: string | null
+    hostId?: string | null,
+    transferId?: string | null
   ): Promise<RemoteClipboardSyncedFiles> {
     if (!hasNativeRuntime() || remotePaths.length === 0) {
       return { stagedPaths: [], totalBytes: 0, seq: 0 };
@@ -3542,6 +4515,7 @@ export const remoteApi = {
         targetId: targetId ?? null,
         remotePaths,
         localDir: localDir ?? null,
+        transferId: transferId ?? null,
       });
       const stagedPaths = Array.isArray(raw?.stagedPaths)
         ? raw.stagedPaths
@@ -3691,6 +4665,48 @@ export const setRemoteClipboardImage = remoteApi.setRemoteClipboardImage;
 export const getRemoteClipboardBundle = remoteApi.getRemoteClipboardBundle;
 export const stageRemoteClipboardFiles = remoteApi.stageRemoteClipboardFiles;
 export const syncRemoteClipboardFilesToLocal = remoteApi.syncRemoteClipboardFilesToLocal;
+export const openMacosFilesPrivacySettings = remoteApi.openMacosFilesPrivacySettings;
+
+export interface AndroidWolMagicPacketResult {
+  sent: number;
+  boundWifi: boolean;
+  destinations: string[];
+}
+
+export const kukuController = {
+  async sendWolMagicPacket(
+    macs: string[],
+    broadcastAddrs?: string[]
+  ): Promise<AndroidWolMagicPacketResult> {
+    if (!hasNativeRuntime() || !isAndroidClient() || macs.length === 0) {
+      return { sent: 0, boundWifi: false, destinations: [] };
+    }
+    const raw = await invoke<{
+      sent?: number;
+      boundWifi?: boolean;
+      bound_wifi?: boolean;
+      destinations?: string[];
+    }>("plugin:kuku-controller|sendWolMagicPacket", {
+      macs,
+      broadcastAddrs: broadcastAddrs?.length ? broadcastAddrs : [],
+    });
+    return {
+      sent: Number(raw?.sent ?? 0) || 0,
+      boundWifi: Boolean(raw?.boundWifi ?? raw?.bound_wifi),
+      destinations: Array.isArray(raw?.destinations)
+        ? raw.destinations.map((d) => String(d))
+        : [],
+    };
+  },
+};
+
+export function isAndroidClient(): boolean {
+  if (typeof window !== "undefined" && Boolean(window.__KUKU_ANDROID_UI__)) {
+    return true;
+  }
+  if (typeof navigator === "undefined") return false;
+  return /\bAndroid\b/i.test(navigator.userAgent || "");
+}
 
 export function isIosClient(): boolean {
   if (typeof navigator === "undefined") return false;
@@ -3706,11 +4722,14 @@ export function isIpadClient(): boolean {
   );
 }
 
-export async function copyTextSafe(text: string): Promise<boolean> {
+export async function copyTextSafe(
+  text: string,
+  sourceHostId?: string | null
+): Promise<boolean> {
   if (!text) return false;
   if (hasNativeRuntime()) {
     try {
-      await remoteApi.writeLocalClipboardText(text);
+      await remoteApi.writeLocalClipboardText(text, sourceHostId);
       return true;
     } catch {
       // fall through to browser clipboard fallback
@@ -3725,7 +4744,7 @@ export async function copyTextSafe(text: string): Promise<boolean> {
     // fall back to native command
   }
   try {
-    await remoteApi.writeLocalClipboardText(text);
+    await remoteApi.writeLocalClipboardText(text, sourceHostId);
     return true;
   } catch {
     return false;
@@ -3773,12 +4792,29 @@ export function confirmAppBootHealthy(): Promise<void> {
 }
 
 export function getOtaRollbackStatus(): Promise<import("../types/remote").OtaRollbackStatusView> {
+  if (!CLOUD_COMPILED_IN) {
+    return Promise.resolve({ available: false } as unknown as import("../types/remote").OtaRollbackStatusView);
+  }
   return invoke<import("../types/remote").OtaRollbackStatusView>("get_ota_rollback_status");
+}
+
+export function getAppUpdateState(): Promise<
+  import("../types/remote").AppUpdateStateView | null
+> {
+  if (!hasNativeRuntime()) {
+    return Promise.resolve(null);
+  }
+  return invoke<import("../types/remote").AppUpdateStateView>(
+    "get_app_update_state"
+  ).catch(() => null);
 }
 
 export function rollbackLastHotUpdate(
   feedback?: import("../types/remote").RollbackFeedbackInput | null
 ): Promise<string> {
+  if (!CLOUD_COMPILED_IN) {
+    return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+  }
   return invoke<string>("rollback_last_hot_update", {
     feedback: feedback ?? null,
   });
@@ -3787,6 +4823,9 @@ export function rollbackLastHotUpdate(
 export function flushPendingRollbackFeedback(): Promise<
   import("../types/remote").CloudFeedbackSubmitResponse | null
 > {
+  if (!CLOUD_COMPILED_IN) {
+    return Promise.resolve(null);
+  }
   return invoke<import("../types/remote").CloudFeedbackSubmitResponse | null>(
     "flush_pending_rollback_feedback"
   );
@@ -3795,6 +4834,9 @@ export function flushPendingRollbackFeedback(): Promise<
 export function submitAutoRollbackFeedback(
   input: import("../types/remote").RollbackFeedbackInput
 ): Promise<import("../types/remote").CloudFeedbackSubmitResponse> {
+  if (!CLOUD_COMPILED_IN) {
+    return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+  }
   return invoke<import("../types/remote").CloudFeedbackSubmitResponse>(
     "submit_auto_rollback_feedback",
     { input }

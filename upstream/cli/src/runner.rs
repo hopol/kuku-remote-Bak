@@ -1981,6 +1981,7 @@ fn find_sibling_agent_binary() -> Option<PathBuf> {
     None
 }
 
+#[cfg(feature = "cloud")]
 fn detect_cli_hostname() -> String {
     for key in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(v) = std::env::var(key) {
@@ -2005,11 +2006,21 @@ fn detect_cli_hostname() -> String {
         .unwrap_or_else(|| "kuku-cli-host".to_owned())
 }
 
+#[cfg(feature = "cloud")]
 fn load_or_create_cli_device_id(data_dir: &Path) -> String {
-    let p = data_dir.join("device_id.txt");
+    let p = data_dir.join("device-id.txt");
     if let Ok(existing) = fs::read_to_string(&p) {
         let clean = existing.trim();
         if !clean.is_empty() {
+            return clean.to_owned();
+        }
+    }
+    let legacy = data_dir.join("device_id.txt");
+    if let Ok(existing) = fs::read_to_string(&legacy) {
+        let clean = existing.trim();
+        if !clean.is_empty() {
+            let _ = fs::create_dir_all(data_dir);
+            let _ = atomic_write_bytes(&p, clean.as_bytes());
             return clean.to_owned();
         }
     }
@@ -2019,6 +2030,7 @@ fn load_or_create_cli_device_id(data_dir: &Path) -> String {
     fresh
 }
 
+#[cfg(feature = "cloud")]
 fn cli_node_kind_and_platform() -> (kuku_proto::RemoteNodeKind, &'static str) {
     if cfg!(target_os = "macos") {
         (kuku_proto::RemoteNodeKind::MacOsDesktop, "macos")
@@ -2029,12 +2041,14 @@ fn cli_node_kind_and_platform() -> (kuku_proto::RemoteNodeKind, &'static str) {
     }
 }
 
+#[cfg(feature = "cloud")]
 fn compute_cli_sas_code_6(pubkey_hex: &str, qr_id: &str) -> String {
     let hex = kuku_proto::sha256_hex_str(&format!("kuku-sas-v1:{pubkey_hex}:{qr_id}"));
     let val = u32::from_str_radix(&hex[..8], 16).unwrap_or(0) % 1_000_000;
     format!("{val:06}")
 }
 
+#[cfg(feature = "cloud")]
 #[allow(clippy::type_complexity)]
 fn render_cli_qr_half_blocks(payload: &str) -> Option<String> {
     let data = payload.as_bytes();
@@ -2312,6 +2326,7 @@ fn render_cli_qr_half_blocks(payload: &str) -> Option<String> {
 }
 
 async fn run_auth_command(cmd: AuthCommand) -> i32 {
+    #[cfg(feature = "cloud")]
     use std::io::Write;
     let ctrl_dir = resolve_remote_data_dir();
     match cmd {
@@ -2323,7 +2338,10 @@ async fn run_auth_command(cmd: AuthCommand) -> i32 {
             controller_only,
             json,
         } => {
+            #[cfg(feature = "cloud")]
             kuku_remote::clear_cloud_session(&ctrl_dir);
+            #[cfg(not(feature = "cloud"))]
+            let _ = fs::remove_file(ctrl_dir.join("cloud_session.json"));
             let _ = fs::remove_file(ctrl_dir.join("account.json"));
             if !controller_only && cfg!(target_os = "linux") {
                 for agent_dir in [
@@ -2334,7 +2352,10 @@ async fn run_auth_command(cmd: AuthCommand) -> i32 {
                         .join(".config/kuku-remote-agent"),
                 ] {
                     if agent_dir.join("cloud_session.json").is_file() {
+                        #[cfg(feature = "cloud")]
                         kuku_remote::clear_cloud_session(&agent_dir);
+                        #[cfg(not(feature = "cloud"))]
+                        let _ = fs::remove_file(agent_dir.join("cloud_session.json"));
                     }
                 }
             }
@@ -2345,6 +2366,61 @@ async fn run_auth_command(cmd: AuthCommand) -> i32 {
             }
             0
         }
+        #[cfg(not(feature = "cloud"))]
+        AuthCommand::Login {
+            token,
+            name,
+            email,
+            password_stdin,
+            cloud_url,
+            allow_mcp,
+            controller_only,
+            agent_only,
+            status,
+            json,
+        } => {
+            let _ = (
+                token,
+                name,
+                email,
+                password_stdin,
+                cloud_url,
+                allow_mcp,
+                controller_only,
+                agent_only,
+            );
+            if status {
+                let agent_bin = find_sibling_agent_binary();
+                if json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "cloud_enabled": false,
+                            "controller_signed_in": false,
+                            "controller_data_dir": ctrl_dir.display().to_string(),
+                            "agent_installed": agent_bin.is_some(),
+                        })
+                    );
+                } else {
+                    println!("Controller CLI : Cloud features disabled in this build (self-hosted/direct-connect mode)");
+                    if let Some(bin) = agent_bin {
+                        let _ = std::process::Command::new(bin).arg("status").status();
+                    }
+                }
+                return 0;
+            }
+            if json {
+                println!(
+                    "{}",
+                    json!({ "ok": false, "error": kuku_remote::CLOUD_DISABLED_ERR })
+                );
+            } else {
+                eprintln!("error: {}", kuku_remote::CLOUD_DISABLED_ERR);
+            }
+            1
+        }
+        #[cfg(feature = "cloud")]
         AuthCommand::Login {
             token,
             name,
@@ -2428,6 +2504,32 @@ async fn run_auth_command(cmd: AuthCommand) -> i32 {
                             let user_agent_dir = home.join(".config/kuku-remote-agent");
                             if let Some(cs) = kuku_remote::load_cloud_session(&user_agent_dir) {
                                 let _ = kuku_remote::save_cloud_session(&ctrl_dir, &cs);
+                            }
+                            let agent_pop_key = user_agent_dir.join("session_pop.key");
+                            if let Ok(key_bytes) = fs::read(&agent_pop_key)
+                                && !key_bytes.is_empty()
+                            {
+                                let dst_pop_key = ctrl_dir.join("session_pop.key");
+                                if atomic_write_bytes(&dst_pop_key, &key_bytes).is_ok() {
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::fs::PermissionsExt;
+                                        let _ = fs::set_permissions(
+                                            &dst_pop_key,
+                                            fs::Permissions::from_mode(0o600),
+                                        );
+                                    }
+                                }
+                            }
+                            let agent_dev_id = user_agent_dir.join("device-id.txt");
+                            if let Ok(raw_did) = fs::read_to_string(&agent_dev_id) {
+                                let clean_did = raw_did.trim();
+                                if !clean_did.is_empty() {
+                                    let _ = atomic_write_bytes(
+                                        &ctrl_dir.join("device-id.txt"),
+                                        clean_did.as_bytes(),
+                                    );
+                                }
                             }
                         }
                         return code;

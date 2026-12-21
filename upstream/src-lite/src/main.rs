@@ -9,6 +9,7 @@
 mod demo;
 mod remote_session;
 mod state;
+#[cfg(feature = "cloud")]
 mod ui_account;
 mod ui_host;
 mod ui_piv;
@@ -31,7 +32,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use remote_session::REMOTE_SCREEN_TAG;
-use state::{short_id, Lang, LiteAppState, LiteMsg, LiteUiPort, Tab};
+use state::{Lang, LiteAppState, LiteMsg, LiteUiPort, Tab};
 
 const DEFAULT_WIDTH: u32 = 1080;
 const DEFAULT_HEIGHT: u32 = 720;
@@ -50,10 +51,13 @@ struct KuKuLiteApp {
     last_tray_listening: Option<bool>,
     pending_hide_main: bool,
     pending_reveal_main: bool,
+    pending_reveal_prefer_hub: bool,
     pending_reopen_main: bool,
     pending_focus_ticks: u8,
     wayland_compositor_session: bool,
     started_hidden: bool,
+    window_hidden: bool,
+    applied_fullscreen: bool,
     user_closed_main_to_quit: bool,
     pending_quit: bool,
     allow_quit: bool,
@@ -62,13 +66,14 @@ struct KuKuLiteApp {
     last_tab: Tab,
     last_main_scroll_offset: f32,
     last_tick_refresh_ms: u64,
+    last_mesh_poll_ms: u64,
     last_perm_poll_ms: u64,
     pending_copy_text: Option<String>,
     scaled_video_cache: video_decoder::ScaledVideoCache,
 }
 
 enum WindowAction {
-    RevealMain,
+    RevealMain { prefer_main_hub: bool },
     Quit,
 }
 
@@ -92,10 +97,13 @@ impl KuKuLiteApp {
             last_tray_listening: None,
             pending_hide_main: false,
             pending_reveal_main: false,
+            pending_reveal_prefer_hub: false,
             pending_reopen_main: false,
             pending_focus_ticks: 0,
             wayland_compositor_session: is_wayland_compositor_session(),
             started_hidden,
+            window_hidden: started_hidden,
+            applied_fullscreen: false,
             user_closed_main_to_quit: false,
             pending_quit: false,
             allow_quit: false,
@@ -104,6 +112,7 @@ impl KuKuLiteApp {
             last_tab: initial_tab,
             last_main_scroll_offset: 0.0,
             last_tick_refresh_ms: now_ms,
+            last_mesh_poll_ms: now_ms,
             last_perm_poll_ms: now_ms,
             pending_copy_text: None,
             scaled_video_cache: video_decoder::ScaledVideoCache::default(),
@@ -151,7 +160,6 @@ impl KuKuLiteApp {
         self.state.proxy_custom_url_input = self.state.proxy_settings.custom_url.clone();
         self.state.proxy_control_only_toggle = self.state.proxy_settings.control_plane_only;
         self.state.proxy_bypass_input = self.state.proxy_settings.bypass_hosts.clone();
-        self.state.private_cloud_url_input = self.state.private_cloud.ws_url.clone();
     }
 
     fn handle_piv_locked_transition(&mut self, prev_locked: bool) {
@@ -194,11 +202,15 @@ impl KuKuLiteApp {
         if let Some(prev) = self.state.active_remote.take() {
             prev.shutdown();
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = kuku_remote_backend::desktop_host::set_privacy_blackout(false);
+        kuku_remote_backend::desktop_host::shutdown_for_process_exit();
         self.scaled_video_cache = video_decoder::ScaledVideoCache::default();
         kuku_remote_backend::piv_auth::lock_and_zeroize(&self.state.backend, "process_exit");
         self.state.zeroize_sensitive_ram();
         self.allow_quit = true;
         self.state.ui_port.mark_quitting();
+        kuku_proto::mark_clean_process_exit(&self.state.backend.data_dir);
     }
 
     fn process_state_msg(&mut self, msg: LiteMsg) -> Option<WindowAction> {
@@ -228,17 +240,102 @@ impl KuKuLiteApp {
                 );
                 self.state.toast(err, true);
             }
+            LiteMsg::HostTotpSetup(Ok(setup)) => {
+                self.state.host_totp_setup = Some(setup);
+                self.state.host_totp_password_input.clear();
+                self.state.toast("已生成本机验证器密钥，请扫码或复制 Base32 后输入 6 位码激活", false);
+            }
+            LiteMsg::HostTotpSetup(Err(err)) => self.state.toast(err, true),
+            LiteMsg::HostTotpConfirmed(Ok(confirm)) => {
+                self.state.host_totp_setup = None;
+                self.state.host_totp_code_input.clear();
+                self.state.host_totp_last_recovery_codes = confirm.recovery_codes;
+                let st = ops::get_agent_host_status_inner(&self.state.backend);
+                self.state.apply_host_status(st);
+                self.state.toast("本机验证器已启用，请立即保存 6 组应急恢复码", false);
+            }
+            LiteMsg::HostTotpConfirmed(Err(err)) => self.state.toast(err, true),
+            LiteMsg::HostTotpRecovery(Ok(res)) => {
+                self.state.host_totp_code_input.clear();
+                self.state.host_totp_last_recovery_codes = res.recovery_codes;
+                let st = ops::get_agent_host_status_inner(&self.state.backend);
+                self.state.apply_host_status(st);
+                self.state.toast("已重新生成 6 组应急恢复码", false);
+            }
+            LiteMsg::HostTotpRecovery(Err(err)) => self.state.toast(err, true),
+            LiteMsg::HostTotpPolicy(Ok(_)) => {
+                self.state.host_totp_password_input.clear();
+                self.state.host_totp_code_input.clear();
+                self.state.host_totp_recovery_input.clear();
+                let st = ops::get_agent_host_status_inner(&self.state.backend);
+                self.state.apply_host_status(st);
+                self.state.toast("本机验证器策略已更新", false);
+            }
+            LiteMsg::HostTotpPolicy(Err(err)) => self.state.toast(err, true),
             LiteMsg::AccountUpdated(Ok(acc)) => {
                 self.state.account = acc;
                 self.state.piv_status = self.state.backend.piv.status();
                 self.state.stop_qr_poller();
-                self.state.qr_challenge = None;
-                self.state.app_sso_challenge = None;
-                self.state.password_input.clear();
+                #[cfg(feature = "cloud")]
+                {
+                    self.state.qr_challenge = None;
+                    self.state.app_sso_challenge = None;
+                    self.state.password_input.clear();
+                    self.state.mfa_challenge_token = None;
+                    self.state.mfa_email_hint.clear();
+                    self.state.mfa_cloud_url.clear();
+                    self.state.mfa_code_input.clear();
+                    self.state.mfa_use_recovery = false;
+                }
                 self.state.refresh_all_async();
             }
-            LiteMsg::AccountUpdated(Err(err)) => self.state.toast(err, true),
+            LiteMsg::AccountUpdated(Err(err)) => {
+                #[cfg(feature = "cloud")]
+                if let Some(json_str) = err.strip_prefix("MFA_REQUIRED:")
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str)
+                    && let Some(tok) = v.get("mfa_challenge_token").and_then(|x| x.as_str())
+                    && !tok.trim().is_empty()
+                {
+                    self.state.mfa_challenge_token = Some(tok.to_owned());
+                    self.state.mfa_email_hint = v
+                        .get("user_email_hint")
+                        .or_else(|| v.get("email"))
+                        .and_then(|x| x.as_str())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| self.state.email_input.clone());
+                    self.state.mfa_cloud_url = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
+                    self.state.mfa_code_input.clear();
+                    self.state.mfa_use_recovery = false;
+                    self.state.toast(
+                        self.state
+                            .lang
+                            .pick("请输入 6 位动态验证码或恢复码", "Enter your 6-digit 2FA or recovery code"),
+                        false,
+                    );
+                    return None;
+                }
+                self.state.toast(err, true);
+            }
+            #[cfg(feature = "cloud")]
+            LiteMsg::SessionSignedOutRemotely(signed_out) => {
+                self.state.account = signed_out;
+                self.state.mesh_nodes.clear();
+                if let Some(prev) = self.state.active_remote.take() {
+                    prev.shutdown();
+                }
+                self.state.toast(
+                    self.state.lang.pick(
+                        "当前设备已被移出账号，登录状态已失效",
+                        "This device was signed out remotely",
+                    ),
+                    true,
+                );
+            }
+            #[cfg(feature = "cloud")]
+            LiteMsg::SessionMaintenanceIdle => {}
+            #[cfg(feature = "cloud")]
             LiteMsg::MeshNodes(Ok(nodes)) => self.state.mesh_nodes = nodes,
+            #[cfg(feature = "cloud")]
             LiteMsg::MeshNodes(Err(err)) => {
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
@@ -246,6 +343,7 @@ impl KuKuLiteApp {
                     &format!("list_cloud_mesh_nodes failed: {err}"),
                 );
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::QrChallenge(Ok(qr)) => {
                 if let Some(sess) = qr.session.clone() {
                     self.state.stop_qr_poller();
@@ -264,7 +362,9 @@ impl KuKuLiteApp {
                     self.state.ensure_qr_poller(&qr_id, exp, &st);
                 }
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::QrChallenge(Err(err)) => self.state.toast(err, true),
+            #[cfg(feature = "cloud")]
             LiteMsg::QrPolled(Ok(qr)) => {
                 if self.state.qr_poll_active_id.as_deref() == Some(qr.qr_id.as_str()) {
                     if let Some(sess) = qr.session.clone() {
@@ -285,6 +385,7 @@ impl KuKuLiteApp {
                     }
                 }
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::QrPolled(Err(err)) => {
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
@@ -292,6 +393,7 @@ impl KuKuLiteApp {
                     &format!("qr poll failed: {err}"),
                 );
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::AppSsoChallenge(Ok(sso)) => {
                 if let Some(sess) = sso.session.clone() {
                     self.state.account = sess;
@@ -305,8 +407,11 @@ impl KuKuLiteApp {
                     self.state.app_sso_challenge = Some(sso);
                 }
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::AppSsoChallenge(Err(err)) => self.state.toast(err, true),
+            #[cfg(feature = "cloud")]
             LiteMsg::OfficialRelays(Ok(list)) => self.state.official_relays = list,
+            #[cfg(feature = "cloud")]
             LiteMsg::OfficialRelays(Err(_)) => {}
             LiteMsg::RelayRtts(results) => {
                 self.state.set_busy("relay_probe", false);
@@ -314,16 +419,24 @@ impl KuKuLiteApp {
                     self.state.relay_rtts.insert(id, rtt);
                 }
             }
-            LiteMsg::PrivateCloud(Ok(cfg)) => {
-                self.state.private_cloud = cfg;
+            LiteMsg::RelayProbed(id, Ok(res)) => {
+                self.state.set_busy("relay_probe_single", false);
+                self.state.relay_rtts.insert(id.clone(), res.rtt_ms);
+                self.state.relay_probe_results.insert(id, res.clone());
+                self.state.private_cloud = ops::get_private_cloud_config(&self.state.backend);
                 self.state.toast(
-                    self.state.lang.pick("私有云配置已更新", "Private cloud updated"),
+                    self.state.lang.pick(
+                        "自建中继探测成功",
+                        "Self-hosted relay probe succeeded",
+                    ),
                     false,
                 );
             }
-            LiteMsg::PrivateCloud(Err(err)) => self.state.toast(err, true),
-            LiteMsg::PrivateCloudPeers(Ok(peers)) => self.state.private_cloud_peers = peers,
-            LiteMsg::PrivateCloudPeers(Err(err)) => self.state.toast(err, true),
+            LiteMsg::RelayProbed(id, Err(err)) => {
+                self.state.set_busy("relay_probe_single", false);
+                self.state.relay_rtts.insert(id, None);
+                self.state.toast(err, true);
+            }
             LiteMsg::ProxyTest(Ok(res)) => self.state.proxy_test_result = Some(res),
             LiteMsg::ProxyTest(Err(err)) => self.state.toast(err, true),
             LiteMsg::DesktopPermissions(Ok(p)) => {
@@ -338,9 +451,87 @@ impl KuKuLiteApp {
                         p.is_elevated
                     ),
                 );
+                let perm_req = ui_service::take_pending_perm_feedback();
+                let lang = self.state.lang;
+                match perm_req {
+                    ui_service::PermRequestKind::None => {}
+                    ui_service::PermRequestKind::Screen => {
+                        if p.screen_capture_granted {
+                            self.state.toast(
+                                lang.pick("录屏权限已就绪", "Screen capture permission granted"),
+                                false,
+                            );
+                        } else {
+                            let msg = if p.platform == "linux" {
+                                lang.pick(
+                                    "录屏权限未就绪：Portal 不可用或未授权桌面共享；请点击授权桌面共享，或安装 Root DRM 预登录服务",
+                                    "Screen permission unavailable: Portal unavailable or desktop share declined; authorize desktop share or install the Root DRM pre-login service",
+                                )
+                            } else {
+                                lang.pick(
+                                    "录屏权限尚未授予，请在系统设置中允许 KuKu Remote Lite",
+                                    "Screen capture permission not granted; allow KuKu Remote Lite in System Settings",
+                                )
+                            };
+                            self.state.toast(msg, true);
+                        }
+                    }
+                    ui_service::PermRequestKind::Accessibility => {
+                        if p.input_control_granted {
+                            self.state.toast(
+                                lang.pick(
+                                    "辅助输入控制权限已就绪",
+                                    "Input control permission granted",
+                                ),
+                                false,
+                            );
+                        } else {
+                            let msg = if p.platform == "linux" {
+                                lang.pick(
+                                    "辅助输入权限未就绪：Wayland 请点击授权 RemoteDesktop Portal，或安装隔离的 Root DRM/KMS 系统级守护服务（无需加入 input 组）",
+                                    "Input control unavailable: authorize Wayland RemoteDesktop Portal or install the isolated Root DRM/KMS systemd service (no input group needed)",
+                                )
+                            } else {
+                                lang.pick(
+                                    "辅助输入权限尚未授予，请在系统辅助功能设置中允许 KuKu Remote Lite",
+                                    "Accessibility / input permission not granted; allow KuKu Remote Lite in System Settings",
+                                )
+                            };
+                            self.state.toast(msg, true);
+                        }
+                    }
+                    ui_service::PermRequestKind::All => {
+                        if p.screen_capture_granted && p.input_control_granted {
+                            self.state.toast(
+                                lang.pick(
+                                    "Wayland Portal 录屏与输入权限已授权",
+                                    "Wayland Portal screen & input permissions granted",
+                                ),
+                                false,
+                            );
+                        } else if p.screen_capture_granted {
+                            self.state.toast(
+                                lang.pick(
+                                    "录屏已就绪，但辅助输入权限未就绪：请授权 Wayland RemoteDesktop Portal，或安装隔离的 Root DRM/KMS 系统级守护服务（无需加入 input 组）",
+                                    "Screen ready, but input control unavailable: authorize Wayland RemoteDesktop Portal or install the isolated Root DRM/KMS systemd service (no input group needed)",
+                                ),
+                                true,
+                            );
+                        } else {
+                            self.state.toast(
+                                lang.pick(
+                                    "Portal 不可用或未授权桌面共享；可配置 Root DRM 预登录服务",
+                                    "Portal unavailable or desktop share declined; configure the Root DRM pre-login service",
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                }
                 self.state.permissions = Some(p);
             }
             LiteMsg::DesktopPermissions(Err(err)) => {
+                let _ = ui_service::take_pending_perm_feedback();
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
                     "lite.perm",
@@ -359,10 +550,27 @@ impl KuKuLiteApp {
                 });
             }
             LiteMsg::LinuxPrelogin(Err(err)) => self.state.toast(err, true),
-            LiteMsg::UpdateCheck(Ok(chk)) => self.state.update_check = Some(chk),
+            #[cfg(feature = "cloud")]
+            LiteMsg::UpdateCheck(Ok(chk)) => {
+                if !chk.has_update
+                    && state::is_update_version_skipped(
+                        &chk.current_version,
+                        self.state.skipped_update_version.as_deref(),
+                    )
+                {
+                    state::clear_skipped_update_version(&self.state.backend.data_dir);
+                    self.state.skipped_update_version = None;
+                }
+                self.state.update_check = Some(chk);
+            }
+            #[cfg(feature = "cloud")]
             LiteMsg::UpdateCheck(Err(err)) => self.state.toast(err, true),
             LiteMsg::UpdateProgress(ev) => self.state.update_progress = Some(ev),
             LiteMsg::LanPeers(peers) => self.state.lan_peers = peers,
+            LiteMsg::EndpointProbeDone { device_id, results } => {
+                self.state.endpoint_probing.remove(&device_id);
+                self.state.endpoint_probes.insert(device_id, results);
+            }
             LiteMsg::RemoteConnected(res) => {
                 self.state.busy_flags.insert("remote_connect", false);
                 match res {
@@ -382,6 +590,8 @@ impl KuKuLiteApp {
                             prev.shutdown();
                         }
                         kuku_remote::zeroize_string(&mut self.state.direct_pin_input);
+                        self.state.failed_connect_ctx = None;
+                        self.state.last_mesh_connect_attempt = None;
                         self.state.active_remote = Some(session);
                         self.state.remote_needs_focus = true;
                         self.state.remote_hud_hidden = false;
@@ -401,7 +611,46 @@ impl KuKuLiteApp {
                             "lite.remote",
                             &format!("connect failed: {err}"),
                         );
-                        self.state.toast(err, true);
+                        let last_attempt = self.state.last_mesh_connect_attempt.take();
+                        let display_err = match crate::state::parse_lite_pinned_failed_error(&err) {
+                            Some((addr, reason)) if reason.to_ascii_lowercase().contains("timeout") => {
+                                if self.state.lang == Lang::Zh {
+                                    format!("指定连接地址 {addr} 响应超时")
+                                } else {
+                                    format!("Pinned endpoint {addr} timed out")
+                                }
+                            }
+                            Some((addr, reason)) => {
+                                if self.state.lang == Lang::Zh {
+                                    format!("指定连接地址 {addr} 连接失败（{reason}）")
+                                } else {
+                                    format!("Pinned endpoint {addr} failed ({reason})")
+                                }
+                            }
+                            None => err.clone(),
+                        };
+                        if let Some((node, used_pinned)) = last_attempt
+                            && crate::state::is_switchable_lite_connect_error(&err)
+                        {
+                            let failed_pinned = crate::state::parse_lite_pinned_failed_error(&err)
+                                .map(|(a, _)| a)
+                                .or(used_pinned);
+                            let cands = self.state.collect_device_endpoints(&node, None);
+                            let addrs: Vec<String> = cands.into_iter().map(|c| c.addr).collect();
+                            let default_port = if node.krp_port > 0 {
+                                node.krp_port
+                            } else {
+                                kuku_proto::DEFAULT_KRP_PORT
+                            };
+                            let dev_id = node.device_id.clone();
+                            self.state.failed_connect_ctx = Some(crate::state::FailedConnectContext {
+                                node,
+                                error: display_err.clone(),
+                                failed_pinned_addr: failed_pinned,
+                            });
+                            self.state.probe_device_endpoints(dev_id, addrs, default_port);
+                        }
+                        self.state.toast(display_err, true);
                     }
                 }
             }
@@ -429,6 +678,31 @@ impl KuKuLiteApp {
                 self.state.remote_hud_bottom_px = None;
                 self.state.remote_needs_focus = false;
                 self.state.toast(reason, true);
+            }
+            LiteMsg::RemoteHybridGfxAck {
+                host_id,
+                target_id,
+                active_pipeline,
+                fallback_reason,
+            } => {
+                if let Some(ref mut sess) = self.state.active_remote
+                    && sess.host_id == host_id
+                    && (target_id.is_empty() || sess.selected_target_id == target_id)
+                {
+                    sess.live_hybrid_mode = active_pipeline;
+                    sess.video_buf.set_hybrid_active(
+                        active_pipeline != kuku_proto::HybridGfxPipelineMode::ClassicVideo,
+                    );
+                    if active_pipeline == kuku_proto::HybridGfxPipelineMode::ClassicVideo
+                        && let Some(reason) = fallback_reason
+                        && reason != kuku_proto::HybridGfxFallbackReason::UserOff
+                    {
+                        self.state.toast(
+                            format!("KuKu-GFX fallback -> ClassicVideo ({reason:?})"),
+                            false,
+                        );
+                    }
+                }
             }
             LiteMsg::RemoteClipboardPulled(res) => {
                 if let Some(txt) = ui_remote::sync_clipboard_msg(&mut self.state, res) {
@@ -501,6 +775,99 @@ impl KuKuLiteApp {
                     self.state.refresh_active_display_modes();
                 }
             }
+            LiteMsg::RemoteVirtualDisplayUpdated {
+                host_id,
+                created,
+                result,
+            } => {
+                let mut pending_toast: Option<(String, bool)> = None;
+                let mut resubscribe_info: Option<(
+                    Arc<kuku_remote::client::KrpRemoteClient>,
+                    String,
+                    u32,
+                    Vec<kuku_proto::VideoFrameCodec>,
+                )> = None;
+                if let Some(ref mut session) = self.state.active_remote
+                    && session.host_id == host_id
+                {
+                    session.virtual_display_busy = false;
+                    match result {
+                        Ok(updated_targets) => {
+                            let before_ids: std::collections::HashSet<String> = session
+                                .targets
+                                .iter()
+                                .map(|tg| tg.id.clone())
+                                .collect();
+                            let next_target_id = if created {
+                                updated_targets
+                                    .iter()
+                                    .find(|tg| {
+                                        !before_ids.contains(&tg.id)
+                                            && tg
+                                                .capabilities
+                                                .desktop
+                                                .as_ref()
+                                                .is_some_and(|d| d.is_virtual)
+                                    })
+                                    .or_else(|| {
+                                        updated_targets.iter().rev().find(|tg| {
+                                            tg.capabilities
+                                                .desktop
+                                                .as_ref()
+                                                .is_some_and(|d| d.is_virtual)
+                                        })
+                                    })
+                                    .or_else(|| updated_targets.last())
+                                    .map(|tg| tg.id.clone())
+                            } else {
+                                updated_targets
+                                    .iter()
+                                    .find(|tg| tg.id == session.selected_target_id)
+                                    .or_else(|| updated_targets.first())
+                                    .map(|tg| tg.id.clone())
+                            };
+                            session.targets = updated_targets;
+                            if let Some(tid) = next_target_id {
+                                session.selected_target_id = tid.clone();
+                                session.client.ensure_input_target_bound(Some(&tid));
+                                session.display_modes = None;
+                                session.display_modes_target_id.clear();
+                                resubscribe_info = Some((
+                                    Arc::clone(&session.client),
+                                    tid,
+                                    session.max_fps,
+                                    session.codec_pref.codecs(),
+                                ));
+                            }
+                            let msg = if created {
+                                self.state
+                                    .lang
+                                    .pick("已创建虚拟显示器", "Virtual display created")
+                                    .to_owned()
+                            } else {
+                                self.state
+                                    .lang
+                                    .pick("已移除虚拟显示器", "Virtual display removed")
+                                    .to_owned()
+                            };
+                            pending_toast = Some((msg, false));
+                        }
+                        Err(err) => {
+                            pending_toast = Some((err, true));
+                        }
+                    }
+                }
+                if let Some((msg, is_err)) = pending_toast {
+                    self.state.toast(msg, is_err);
+                }
+                if let Some((cli, tid, fps, codecs)) = resubscribe_info {
+                    self.state.rt.spawn(async move {
+                        let _ = cli.subscribe_stream_with_codecs(&tid, fps, codecs).await;
+                        let _ = cli.request_keyframe();
+                    });
+                    self.state.refresh_active_display_modes();
+                }
+            }
             LiteMsg::PivCard(card) => {
                 self.state.set_busy("piv_detect", false);
                 self.state.piv_card = Some(card);
@@ -535,6 +902,7 @@ impl KuKuLiteApp {
                     Err(err) => self.state.toast(err, true),
                 }
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::PivSyncDone(res) => {
                 self.state.set_busy("piv_sync", false);
                 self.state.piv_status = self.state.backend.piv.status();
@@ -557,6 +925,7 @@ impl KuKuLiteApp {
                     Err(err) => self.state.toast(err, true),
                 }
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::PivProvisioned(res) => {
                 self.state.set_busy("piv_provision", false);
                 match res {
@@ -568,7 +937,9 @@ impl KuKuLiteApp {
                 let has_pending = pending.is_some();
                 self.state.host_status.pending_approval = pending;
                 if has_pending {
-                    return Some(WindowAction::RevealMain);
+                    return Some(WindowAction::RevealMain {
+                        prefer_main_hub: true,
+                    });
                 }
             }
             LiteMsg::WolReadiness(Ok(rep)) => {
@@ -620,6 +991,7 @@ impl KuKuLiteApp {
                 self.state.wol_verify_result = Some(res);
             }
             LiteMsg::WolVerify(Err(err)) => self.state.toast(err, true),
+            #[cfg(feature = "cloud")]
             LiteMsg::WakeDeviceResult(Ok(res)) => {
                 self.state.set_busy("wake_device", false);
                 let lang = self.state.lang;
@@ -655,11 +1027,16 @@ impl KuKuLiteApp {
                     );
                 }
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::WakeDeviceResult(Err(err)) => {
                 self.state.set_busy("wake_device", false);
                 self.state.toast(err, true);
             }
-            LiteMsg::ShowMainWindow => return Some(WindowAction::RevealMain),
+            LiteMsg::ShowMainWindow => {
+                return Some(WindowAction::RevealMain {
+                    prefer_main_hub: false,
+                });
+            }
             LiteMsg::RequestExit(_code) => return Some(WindowAction::Quit),
         }
         None
@@ -668,11 +1045,12 @@ impl KuKuLiteApp {
     fn drain_messages(&mut self, mut app: Option<&mut AppControl<'_>>) {
         while let Ok(msg) = self.rx.try_recv() {
             match self.process_state_msg(msg) {
-                Some(WindowAction::RevealMain) => {
+                Some(WindowAction::RevealMain { prefer_main_hub }) => {
                     if let Some(ref mut a) = app {
-                        self.reveal_main_window(a);
+                        self.reveal_main_window(a, prefer_main_hub);
                     } else {
                         self.pending_reveal_main = true;
+                        self.pending_reveal_prefer_hub |= prefer_main_hub;
                     }
                 }
                 Some(WindowAction::Quit) => {
@@ -764,9 +1142,9 @@ impl KuKuLiteApp {
         let events: Vec<TrayEvent> = tray.events().collect();
         for ev in events {
             match ev {
-                TrayEvent::Clicked => self.reveal_main_window(app),
+                TrayEvent::Clicked => self.reveal_main_window(app, false),
                 TrayEvent::Menu(id) => match id.as_str() {
-                    "show" => self.reveal_main_window(app),
+                    "show" => self.reveal_main_window(app, true),
                     "toggle_host" => {
                         let b = Arc::clone(&self.state.backend);
                         if listening {
@@ -811,26 +1189,34 @@ impl KuKuLiteApp {
         let lang = self.state.lang;
         let t = ui.theme();
         let listening = self.state.host_status.listening && !self.state.host_status.shield_paused;
-        let online_cloud_ids: Vec<&str> = self
-            .state
-            .mesh_nodes
-            .iter()
-            .filter(|n| {
-                let is_self = n.device_id == self.state.backend.device_id;
-                let (st, _) =
-                    ui_remote::classify_mesh_device(n, is_self, &self.state.lan_peers);
-                st == ui_remote::DeviceStatus::OnlineReady
-            })
-            .map(|n| n.device_id.as_str())
-            .collect();
-        let extra_lan = self
-            .state
-            .lan_peers
-            .iter()
-            .filter(|p| !online_cloud_ids.contains(&p.beacon.host_id.as_str()))
-            .count();
-        let connectable_count = online_cloud_ids.len() + extra_lan;
+        #[cfg(feature = "cloud")]
+        let connectable_count = {
+            let online_cloud_ids: Vec<&str> = self
+                .state
+                .mesh_nodes
+                .iter()
+                .filter(|n| {
+                    let is_self = n.device_id == self.state.backend.device_id;
+                    let (st, _) =
+                        ui_remote::classify_mesh_device(n, is_self, &self.state.lan_peers);
+                    st == ui_remote::DeviceStatus::OnlineReady
+                })
+                .map(|n| n.device_id.as_str())
+                .collect();
+            let extra_lan = self
+                .state
+                .lan_peers
+                .iter()
+                .filter(|p| !online_cloud_ids.contains(&p.beacon.host_id.as_str()))
+                .count();
+            online_cloud_ids.len() + extra_lan
+        };
+        #[cfg(not(feature = "cloud"))]
+        let connectable_count = self.state.lan_peers.len();
+        #[cfg(feature = "cloud")]
         let relay_count = self.state.self_hosted_relays.len() + self.state.official_relays.len();
+        #[cfg(not(feature = "cloud"))]
+        let relay_count = self.state.self_hosted_relays.len();
         let host_badge = if !self.state.host_status.active_controllers.is_empty() {
             format!("{}", self.state.host_status.active_controllers.len())
         } else if listening {
@@ -905,6 +1291,8 @@ impl KuKuLiteApp {
                 }
 
                 // Live local host pill card
+                let peer_code = kuku_proto::derive_peer_code(&self.state.host_status.host_id);
+                let formatted_peer = kuku_proto::format_peer_code(&peer_code);
                 ui.column()
                     .w_fill()
                     .bg_muted()
@@ -915,7 +1303,13 @@ impl KuKuLiteApp {
                     .children(|ui| {
                         ui.row().w_fill().gap(6).items_center().children(|ui| {
                             if listening {
-                                ui.badge(lang.pick("被控在线", "Hosting On")).success();
+                                if self.state.account.signed_in && self.state.account.cloud_online {
+                                    ui.badge(lang.pick("云端在线", "Cloud Ready")).success();
+                                } else if self.state.account.signed_in {
+                                    ui.badge(lang.pick("仅局域网", "LAN Only")).warning();
+                                } else {
+                                    ui.badge(lang.pick("仅局域网", "LAN Only"));
+                                }
                             } else {
                                 ui.badge(lang.pick("被控暂停", "Host Paused")).warning();
                             }
@@ -927,14 +1321,11 @@ impl KuKuLiteApp {
                                     .mono();
                             }
                         });
-                        ui.text(format!(
-                            "ID: {}",
-                            short_id(&self.state.host_status.host_id)
-                        ))
-                        .text_sm()
-                        .muted()
-                        .mono()
-                        .truncate();
+                        ui.text(format!("ID: {formatted_peer}"))
+                            .text_sm()
+                            .font_semibold()
+                            .mono()
+                            .truncate();
                     });
 
                 // Primary workspace navigation
@@ -965,6 +1356,7 @@ impl KuKuLiteApp {
                 .badge(host_badge);
 
                 ui.sidebar_label(lang.pick("配置与网络", "CONFIGURATION"));
+                #[cfg(feature = "cloud")]
                 ui.sidebar_item(
                     &mut self.state.tab,
                     Tab::Account,
@@ -1003,9 +1395,20 @@ impl KuKuLiteApp {
                 let acc_label = if self.state.account.signed_in {
                     self.state
                         .account
-                        .email
-                        .clone()
-                        .or_else(|| self.state.account.display_name.clone())
+                        .display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            self.state
+                                .account
+                                .email
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
                         .unwrap_or_else(|| lang.pick("已登录账号", "Signed in").to_owned())
                 } else {
                     lang.pick("未登录账号", "Not signed in").to_owned()
@@ -1101,6 +1504,7 @@ impl KuKuLiteApp {
                     "Manage Host ID, dynamic verification code, and access permissions",
                 ),
             ),
+            #[cfg(feature = "cloud")]
             Tab::Account => (
                 lang.pick("账号与多端同步", "Account & Sync"),
                 lang.pick(
@@ -1161,6 +1565,23 @@ impl KuKuLiteApp {
                     self.lock_workspace_now();
                 }
 
+                if let Some(ref remote) = self.state.active_remote
+                    && self.state.tab != Tab::Remote
+                    && ui
+                        .button(format!(
+                            "{} ({})",
+                            lang.pick("返回远程画面", "Back to Remote"),
+                            remote.host_name
+                        ))
+                        .icon(IconName::Monitor)
+                        .primary()
+                        .small()
+                        .clicked()
+                {
+                    self.state.tab = Tab::Remote;
+                    self.state.remote_needs_focus = true;
+                }
+
                 match self.state.tab {
                     Tab::Remote => {
                         if ui
@@ -1217,7 +1638,19 @@ impl KuKuLiteApp {
                             });
                         }
                     }
-                    Tab::Account | Tab::Relay | Tab::Service => {
+                    #[cfg(feature = "cloud")]
+                    Tab::Account => {
+                        if ui
+                            .button(lang.pick("刷新", "Refresh"))
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            self.state.refresh_all_async();
+                        }
+                    }
+                    Tab::Relay | Tab::Service => {
                         if ui
                             .button(lang.pick("刷新", "Refresh"))
                             .icon(IconName::Refresh)
@@ -1267,6 +1700,14 @@ impl App for KuKuLiteApp {
             ui.set_appearance(appearance);
         }
 
+        let want_fullscreen = self.state.tab == Tab::Remote
+            && self.state.active_remote.is_some()
+            && self.state.remote_fullscreen;
+        if self.applied_fullscreen != want_fullscreen {
+            self.applied_fullscreen = want_fullscreen;
+            ui.set_fullscreen(want_fullscreen);
+        }
+
         // Emit any queued clipboard / toast actions on the active UI pass
         if let Some(clip) = self.pending_copy_text.take() {
             ui.copy_text(&clip);
@@ -1299,6 +1740,9 @@ impl App for KuKuLiteApp {
 
         if self.state.tab != self.last_tab {
             self.last_main_scroll_offset = 0.0;
+            if self.state.tab == Tab::Remote && self.state.active_remote.is_some() {
+                self.state.remote_needs_focus = true;
+            }
         }
         if self.state.tab == Tab::Service && self.last_tab != Tab::Service {
             #[cfg(feature = "readme-demo")]
@@ -1330,6 +1774,9 @@ impl App for KuKuLiteApp {
                     ui_remote::render_remote_tab(&mut self.state, ui);
                 });
             }
+            self.applied_fullscreen = self.state.tab == Tab::Remote
+                && self.state.active_remote.is_some()
+                && self.state.remote_fullscreen;
         } else {
             let border = ui.theme().border;
             ui.row().fill().children(|ui| {
@@ -1349,6 +1796,7 @@ impl App for KuKuLiteApp {
                                 .children(|ui| match self.state.tab {
                                     Tab::Remote => ui_remote::render_remote_tab(&mut self.state, ui),
                                     Tab::Host => ui_host::render_host_tab(&mut self.state, ui),
+                                    #[cfg(feature = "cloud")]
                                     Tab::Account => {
                                         ui_account::render_account_tab(&mut self.state, ui)
                                     }
@@ -1383,6 +1831,11 @@ impl App for KuKuLiteApp {
             || self.state.host_status.pending_approval.is_some()
         {
             ui.request_repaint_after(std::time::Duration::from_millis(900));
+        } else if self.state.account.signed_in
+            && !self.state.account.cloud_online
+            && !self.state.host_status.lan_only_mode
+        {
+            ui.request_repaint_after(std::time::Duration::from_millis(1500));
         }
     }
 
@@ -1444,6 +1897,7 @@ impl App for KuKuLiteApp {
         if self.pending_hide_main {
             self.pending_hide_main = false;
             self.pending_focus_ticks = 0;
+            self.window_hidden = true;
             if self.wayland_compositor_session {
                 self.state.ui_port.set_window_visibility(false, false);
                 app.close_window(Window::MAIN);
@@ -1467,8 +1921,10 @@ impl App for KuKuLiteApp {
             .as_ref()
             .is_some_and(|inst| inst.activations().count() > 0);
         if app.reopened() || instance_activated || self.pending_reveal_main {
+            let prefer_hub = self.pending_reveal_prefer_hub;
             self.pending_reveal_main = false;
-            self.reveal_main_window(app);
+            self.pending_reveal_prefer_hub = false;
+            self.reveal_main_window(app, prefer_hub);
         }
         self.drain_messages(Some(app));
         if self.pending_quit {
@@ -1480,6 +1936,8 @@ impl App for KuKuLiteApp {
 
         if self.pending_reopen_main && !app.windows().contains(&Window::MAIN) {
             self.pending_reopen_main = false;
+            self.window_hidden = false;
+            self.applied_fullscreen = false;
             self.state.ui_port.set_window_visibility(true, true);
             app.open_window(
                 Window::MAIN,
@@ -1498,6 +1956,8 @@ impl App for KuKuLiteApp {
         {
             self.started_hidden = false;
             self.pending_reopen_main = false;
+            self.window_hidden = false;
+            self.applied_fullscreen = false;
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Warn,
                 "lite.tray",
@@ -1532,29 +1992,60 @@ impl App for KuKuLiteApp {
         let now = kuku_remote::now_epoch_ms();
         if !skip_poll && now.saturating_sub(self.last_tick_refresh_ms) >= 3_500 {
             self.last_tick_refresh_ms = now;
-            let auth_expired = self
-                .state
-                .backend
-                .cloud_handle
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|h| h.is_auth_expired()))
-                .unwrap_or(false);
-            if auth_expired {
-                let signed_out =
-                    ops::force_sign_out_state(&self.state.backend, "cloud_remote_signout");
-                self.state.account = signed_out;
-                self.state.mesh_nodes.clear();
-                if let Some(prev) = self.state.active_remote.take() {
-                    prev.shutdown();
+            #[cfg(feature = "cloud")]
+            {
+                if ops::cloud_session_needs_maintenance(&self.state.backend)
+                    && let Some(maint_guard) =
+                        self.state.backend.cloud.try_begin_session_maintenance()
+                {
+                    let b = std::sync::Arc::clone(&self.state.backend);
+                    self.state.spawn_backend(async move {
+                        let _guard = maint_guard;
+                        match ops::maintain_cloud_session_health(&b).await {
+                            ops::CloudSessionHealthAction::Refreshed(acc) => {
+                                LiteMsg::AccountUpdated(Ok(acc))
+                            }
+                            ops::CloudSessionHealthAction::SignedOut(acc) => {
+                                LiteMsg::SessionSignedOutRemotely(acc)
+                            }
+                            ops::CloudSessionHealthAction::Unchanged
+                            | ops::CloudSessionHealthAction::TransientFailure(_) => {
+                                LiteMsg::SessionMaintenanceIdle
+                            }
+                        }
+                    });
                 }
-                self.state.toast(
-                    self.state.lang.pick(
-                        "当前设备已被移出账号，登录状态已失效",
-                        "This device was signed out remotely",
-                    ),
-                    true,
-                );
+                let prev_cloud_online = self.state.account.cloud_online;
+                self.state.account = ops::get_account_session(&self.state.backend);
+                let cloud_changed = self.state.account.cloud_online != prev_cloud_online;
+                let periodic_mesh_due = now.saturating_sub(self.last_mesh_poll_ms) >= 14_000;
+                if cloud_changed || periodic_mesh_due {
+                    self.last_mesh_poll_ms = now;
+                    if self.state.account.signed_in {
+                        let st2 = Arc::clone(&self.state.backend);
+                        self.state.spawn_backend(async move {
+                            LiteMsg::MeshNodes(ops::list_cloud_mesh_nodes(&st2).await)
+                        });
+                        if cloud_changed
+                            && self.state.account.cloud_online
+                            && self.state.official_relays.is_empty()
+                        {
+                            let st3 = Arc::clone(&self.state.backend);
+                            self.state.spawn_backend(async move {
+                                LiteMsg::OfficialRelays(ops::list_official_relay_nodes(&st3).await)
+                            });
+                        }
+                    }
+                    self.state.private_cloud = ops::get_private_cloud_config(&self.state.backend);
+                }
+            }
+            #[cfg(not(feature = "cloud"))]
+            {
+                let periodic_mesh_due = now.saturating_sub(self.last_mesh_poll_ms) >= 14_000;
+                if periodic_mesh_due {
+                    self.last_mesh_poll_ms = now;
+                    self.state.private_cloud = ops::get_private_cloud_config(&self.state.backend);
+                }
             }
             let st = ops::get_agent_host_status_inner(&self.state.backend);
             self.state.apply_host_status(st);
@@ -1585,11 +2076,24 @@ impl App for KuKuLiteApp {
 }
 
 impl KuKuLiteApp {
-    fn reveal_main_window(&mut self, app: &mut AppControl<'_>) {
+    fn reveal_main_window(&mut self, app: &mut AppControl<'_>, prefer_main_hub: bool) {
         self.started_hidden = false;
         self.state.ui_port.set_window_visibility(true, true);
-        if app.windows().contains(&Window::MAIN) {
-            if self.wayland_compositor_session {
+        if prefer_main_hub && self.state.active_remote.is_some() {
+            self.state.tab = Tab::Host;
+            if self.state.remote_fullscreen {
+                self.state.remote_fullscreen = false;
+                self.state.remote_hud_hidden = false;
+                self.state.remote_hud_hover_revealed = false;
+                self.state.remote_hud_popover_open = false;
+                self.state.remote_hud_bottom_px = None;
+            }
+        }
+        let has_main = app.windows().contains(&Window::MAIN);
+        let was_hidden = self.window_hidden;
+        self.window_hidden = false;
+        if has_main {
+            if self.wayland_compositor_session && was_hidden {
                 self.pending_reopen_main = true;
                 app.close_window(Window::MAIN);
             } else {
@@ -1599,6 +2103,7 @@ impl KuKuLiteApp {
             }
         } else {
             self.pending_reopen_main = false;
+            self.applied_fullscreen = false;
             app.open_window(
                 Window::MAIN,
                 main_window_options(self.state.dark_mode, self.state.lang),
@@ -1894,7 +2399,8 @@ fn build_window_icon() -> Bitmap {
             }
         }
     }
-    Bitmap::from_rgba(w as u32, h as u32, rgba).unwrap_or_else(build_tray_icon)
+    Bitmap::from_rgba(w as u32, h as u32, rgba)
+        .unwrap_or_else(|| Bitmap::from_rgba(1, 1, vec![37, 99, 235, 255]).expect("1x1 bitmap"))
 }
 
 fn main_window_options(dark_mode: bool, lang: Lang) -> Options {
@@ -1913,6 +2419,14 @@ fn main_window_options(dark_mode: bool, lang: Lang) -> Options {
         })
 }
 
+#[cfg(target_os = "macos")]
+fn build_tray_icon() -> Bitmap {
+    const TEMPLATE_PNG: &[u8] = include_bytes!("../../src-tauri/icons/tray-icon-macos-template.png");
+    Bitmap::from_png(TEMPLATE_PNG)
+        .unwrap_or_else(|_| Bitmap::from_rgba(1, 1, vec![0, 0, 0, 255]).expect("1x1 template"))
+}
+
+#[cfg(not(target_os = "macos"))]
 fn build_tray_icon() -> Bitmap {
     let w = 24usize;
     let h = 24usize;
@@ -1974,6 +2488,29 @@ fn acquire_single_instance_with_relaunch_retry(is_relaunch: bool) -> SingleInsta
     }
 }
 
+fn parse_crash_dialog_arg<I>(args: I) -> Option<Option<std::path::PathBuf>>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--crash-dialog" {
+            let path = it.next().and_then(|next| {
+                let s = next.to_string_lossy();
+                (!next.is_empty() && !s.starts_with('-')).then(|| std::path::PathBuf::from(next))
+            });
+            return Some(path);
+        }
+        if let Some(s) = arg.to_str()
+            && let Some(val) = s.strip_prefix("--crash-dialog=")
+        {
+            let path = (!val.is_empty()).then(|| std::path::PathBuf::from(val));
+            return Some(path);
+        }
+    }
+    None
+}
+
 fn parse_portable_cli_args() -> (bool, Option<std::path::PathBuf>) {
     let mut portable = false;
     let mut data_dir = None;
@@ -1999,9 +2536,39 @@ fn parse_portable_cli_args() -> (bool, Option<std::path::PathBuf>) {
 
 fn main() -> Result<(), cpui::Error> {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
+    kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
     kuku_remote_backend::ops::mark_lite_edition();
     if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
         std::process::exit(code);
+    }
+    if let Some(crash_report_path) = parse_crash_dialog_arg(std::env::args_os().skip(1)) {
+        let (cli_portable, cli_data_dir) = parse_portable_cli_args();
+        let _ = kuku_remote::portable::init_portable_runtime(
+            cli_data_dir.as_deref(),
+            cli_portable,
+            cfg!(feature = "portable-default"),
+        );
+        let data_dir = kuku_remote_backend::resolve_remote_data_dir();
+        let disp_ver = kuku_proto::app_display_version();
+        kuku_proto::init_diagnostic_logger("kuku-remote-lite", &disp_ver, &data_dir);
+        let summary = match kuku_proto::load_pending_crash_report(
+            crash_report_path.as_deref(),
+            &data_dir,
+        ) {
+            Some(rep) => format!(
+                "suppressed --crash-dialog relaunch in lite shell: id={} kind={} code={:?} summary={}",
+                rep.report_id, rep.crash_kind, rep.signal_or_code, rep.error_summary
+            ),
+            None => format!(
+                "suppressed --crash-dialog relaunch in lite shell: path={}",
+                crash_report_path
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<none>".to_owned())
+            ),
+        };
+        kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "app.crash_dialog", &summary);
+        return Ok(());
     }
     configure_linux_desktop_env();
     #[cfg(feature = "readme-demo")]
@@ -2083,6 +2650,8 @@ fn main() -> Result<(), cpui::Error> {
                 .appearance(Appearance::Dark);
             let _ = cpui::run(opts, PortableFatalApp { err });
         }
+        let data_dir = kuku_remote_backend::resolve_remote_data_dir();
+        kuku_proto::mark_clean_process_exit(&data_dir);
         drop(instance);
         std::process::exit(1);
     }
@@ -2091,11 +2660,16 @@ fn main() -> Result<(), cpui::Error> {
         kuku_remote_backend::ota_rollback::run_stage0_ota_boot_gate(&data_dir),
         kuku_remote_backend::ota_rollback::Stage0BootAction::ExitAfterRollback
     ) {
+        kuku_proto::mark_clean_process_exit(&data_dir);
         drop(instance);
         return Ok(());
     }
     let disp_ver = kuku_proto::app_display_version();
     kuku_proto::init_diagnostic_logger("kuku-remote-lite", &disp_ver, &data_dir);
+    #[cfg(target_os = "windows")]
+    kuku_remote_backend::desktop_host::platform::init_user_data_dir_and_recover_display_overrides(
+        &data_dir,
+    );
     if let Some(ref err) = single_instance_warn {
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Warn,
@@ -2108,10 +2682,8 @@ fn main() -> Result<(), cpui::Error> {
 
     kuku_remote_backend::desktop_host::init_process_dpi_awareness();
     kuku_remote_backend::desktop_host::startup_recover_host_cursor_cloak();
-    #[cfg(target_os = "windows")]
-    if !kuku_remote::portable::is_portable_mode() {
-        kuku_remote_backend::win_service::notify_prelogin_agent_yield_on_windows();
-    }
+    #[cfg(target_os = "linux")]
+    kuku_remote_backend::linux_service::install_linux_gui_privacy_signal_handlers();
     #[cfg(target_os = "linux")]
     if !kuku_remote::portable::is_portable_mode() {
         kuku_remote_backend::linux_service::notify_prelogin_service_user_gui_ready(&data_dir);
@@ -2159,7 +2731,20 @@ fn main() -> Result<(), cpui::Error> {
     let (tx, rx) = mpsc::unbounded_channel::<LiteMsg>();
     let ui_port = Arc::new(LiteUiPort::new(tx.clone(), !explicit_hidden_boot));
 
+    #[cfg(target_os = "windows")]
+    let took_over_prelogin = if !kuku_remote::portable::is_portable_mode() {
+        kuku_remote_backend::win_service::notify_prelogin_agent_yield_on_windows()
+    } else {
+        false
+    };
+    let clean_exit_data_dir = data_dir.clone();
     let backend = Arc::new(RemoteAppState::with_data_dir(data_dir));
+    #[cfg(target_os = "windows")]
+    if took_over_prelogin {
+        backend
+            .startup_handoff_armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     ui_port.bind_state(Arc::clone(&backend));
     let dyn_ui: Arc<dyn kuku_remote_backend::ui_port::UiPort> = ui_port.clone();
     backend.set_ui_port(Arc::clone(&dyn_ui));
@@ -2171,7 +2756,52 @@ fn main() -> Result<(), cpui::Error> {
     ops::apply_effective_cloud_base_url(&backend);
     ops::sync_cloud_mesh_registration_inner(&backend);
 
+    #[cfg(feature = "cloud")]
+    let lan_only_boot = backend.is_lan_only_mode();
+    let has_cloud_token = backend.account.read().ok().is_some_and(|a| {
+        a.access_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+    });
+    let self_hosted_active = ops::resolve_preferred_self_hosted_relay(&backend, None).is_some();
+    let skip_official_network_profile_boot = !has_cloud_token && self_hosted_active;
+    #[cfg(feature = "cloud")]
+    if !lan_only_boot && !skip_official_network_profile_boot {
+        let boot_cloud_url = backend
+            .account
+            .read()
+            .ok()
+            .and_then(|a| a.cloud_url.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+        rt.spawn(async move {
+            let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+        });
+    }
+    #[cfg(not(feature = "cloud"))]
+    let _ = skip_official_network_profile_boot;
+
     let lite_state = LiteAppState::new(Arc::clone(&rt), Arc::clone(&backend), ui_port, tx);
+    #[cfg(feature = "cloud")]
+    if !backend.is_lan_only_mode()
+        && !lite_state.account.signed_in
+        && lite_state.account.refresh_token.is_some()
+    {
+        let b = Arc::clone(&backend);
+        lite_state.spawn_backend(async move {
+            match ops::refresh_cloud_session(&b).await {
+                Ok(acc) => LiteMsg::AccountUpdated(Ok(acc)),
+                Err(err) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "lite.auth",
+                        &format!("startup refresh_cloud_session failed: {err}"),
+                    );
+                    LiteMsg::RefreshAll
+                }
+            }
+        });
+    }
     let hidden_boot =
         explicit_hidden_boot || (autostart_boot && lite_state.silent_autostart_toggle);
     lite_state
@@ -2184,7 +2814,11 @@ fn main() -> Result<(), cpui::Error> {
     } else {
         cpui::run(options, app)
     };
-    if let Err(ref err) = run_res {
+    kuku_remote_backend::desktop_host::shutdown_for_process_exit();
+    kuku_remote_backend::desktop_host::restore_all_display_resolutions();
+    if run_res.is_ok() {
+        kuku_proto::mark_clean_process_exit(&clean_exit_data_dir);
+    } else if let Err(ref err) = run_res {
         let msg = format!("cpui event loop failed (hidden_boot={hidden_boot}): {err}");
         kuku_proto::record_diag(kuku_proto::DiagLevel::Error, "app.boot", &msg);
         eprintln!("ERROR: {msg}");
@@ -2196,7 +2830,7 @@ fn main() -> Result<(), cpui::Error> {
 mod tests {
     use super::{
         compute_main_scroll_boost, infer_xmodifiers_value, is_wayland_compositor_session_from_env,
-        parse_x11_display_number, should_quit_when_windowless,
+        parse_crash_dialog_arg, parse_x11_display_number, should_quit_when_windowless,
     };
     use kuku_remote_backend::ops;
 
@@ -2375,5 +3009,57 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parse_crash_dialog_arg_handles_path_equals_and_bare_flag() {
+        let as_os = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert_eq!(parse_crash_dialog_arg(as_os(&["--hidden"])), None);
+        assert_eq!(parse_crash_dialog_arg(as_os(&["--crash-dialog"])), Some(None));
+        assert_eq!(
+            parse_crash_dialog_arg(as_os(&["--crash-dialog", "--hidden"])),
+            Some(None)
+        );
+        assert_eq!(
+            parse_crash_dialog_arg(as_os(&["--crash-dialog", "/tmp/pending_123.json"])),
+            Some(Some(std::path::PathBuf::from("/tmp/pending_123.json")))
+        );
+        assert_eq!(
+            parse_crash_dialog_arg(as_os(&["--crash-dialog=/tmp/pending_456.json"])),
+            Some(Some(std::path::PathBuf::from("/tmp/pending_456.json")))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_lite_tray_icon_is_valid_monochrome_template_bitmap() {
+        let bmp = super::build_tray_icon();
+        assert_eq!(bmp.size(), (64, 64));
+        let rgba = bmp.rgba();
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        let mut visible = 0usize;
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let idx = (y * 64 + x) * 4;
+                let (r, g, b, a) = (rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]);
+                if a > 0 {
+                    visible += 1;
+                    assert_eq!(
+                        (r, g, b),
+                        (0, 0, 0),
+                        "cpui macOS template image requires RGB==[0,0,0] at ({x}, {y}): ({r}, {g}, {b}, {a})"
+                    );
+                    assert!(
+                        x > 0 && x < 63 && y > 0 && y < 63,
+                        "expected transparent 1px outer border at ({x}, {y}), got alpha={a}"
+                    );
+                }
+            }
+        }
+        assert!(
+            visible > 500 && visible < 3000,
+            "unexpected visible template pixel count: {visible}"
+        );
     }
 }

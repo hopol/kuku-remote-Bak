@@ -2,15 +2,33 @@ import { DecisionDialog } from "./DecisionDialog";
 import { ManualRollbackDialog } from "./OtaRollbackFeedbackDialog";
 import { Bell, Download, ExternalLink, RotateCcw } from "lucide-react";
 import { getAnnouncementContent } from "../utils/announcement";
+import { FORCE_OFFICIAL_UPDATE_EVENT, isForceOfficialUpdateError } from "../utils/errorLocalizer";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { useCallback, useEffect, useState } from "react";
-import { getOtaRollbackStatus, listenHostEvent, remoteApi } from "../api/remote";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getOtaRollbackStatus, isIosClient, remoteApi } from "../api/remote";
+import {
+  beginAppUpdateRun,
+  failAppUpdateRun,
+  finishAppUpdateRun,
+  hydrateAppUpdateProgressStore,
+  useAppUpdateProgressStore,
+} from "../utils/appUpdateProgressStore";
+import {
+  clearSkippedUpdateVersion,
+  isUpdateVersionSkipped,
+  loadSkippedUpdateVersion,
+  normalizeUpdateVersionTag,
+  saveSkippedUpdateVersion,
+  shouldSuppressStartupUpdatePrompt,
+  SKIPPED_UPDATE_VERSION_EVENT,
+} from "../utils/skippedUpdateVersion";
 import type {
   AppUpdateCheckView,
   AppUpdateProgressEvent,
   ClientAnnouncementItem,
   OtaRollbackStatusView,
+  PersistedOtaFailure,
   PublicChangelogEntry,
 } from "../types/remote";
 
@@ -44,7 +62,29 @@ export function markAnnouncementIdsRead(ids: string[]) {
 }
 
 function normalizeVersionTag(v: string | undefined | null): string {
-  return (v ?? "").trim().replace(/^v/i, "");
+  return normalizeUpdateVersionTag(v);
+}
+
+function isIosExternalUpdateInfo(info: AppUpdateCheckView | null | undefined): boolean {
+  return Boolean(
+    info &&
+      info.update_mode !== "ui_hot" &&
+      info.update_mode !== "core_silent" &&
+      (info.platform_slot === "ios" || isIosClient())
+  );
+}
+
+function isNativeCoreCatchupUpdate(
+  info: AppUpdateCheckView | null | undefined,
+  displayVersion?: string
+): boolean {
+  if (!info?.has_update || info.update_mode === "ui_hot") return false;
+  const nat = normalizeVersionTag(info.native_version || "");
+  const lat = normalizeVersionTag(info.latest_version || "");
+  const ui = normalizeVersionTag(
+    info.active_ui_version || displayVersion || info.current_version || ""
+  );
+  return Boolean(nat && lat && nat !== lat && ui === lat);
 }
 
 function formatBytesSize(bytes: number): string {
@@ -64,27 +104,8 @@ function formatSpeedPerSec(bps: number): string {
 }
 
 export function useAppUpdateProgress(targetVersion?: string | null) {
-  const [progress, setProgress] = useState<AppUpdateProgressEvent | null>(null);
-
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    void listenHostEvent<AppUpdateProgressEvent>("app-update-progress", (ev) => {
-      if (cancelled || !ev.payload) return;
-      const targetNorm = normalizeVersionTag(targetVersion);
-      const evNorm = normalizeVersionTag(ev.payload.version);
-      if (targetNorm && evNorm && targetNorm !== evNorm) return;
-      setProgress(ev.payload);
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, [targetVersion]);
-
-  return [progress, setProgress] as const;
+  const { progress } = useAppUpdateProgressStore(targetVersion);
+  return [progress] as const;
 }
 
 export function useResolvedTargetChangelog(updateInfo: AppUpdateCheckView | null) {
@@ -118,10 +139,70 @@ export function useResolvedTargetChangelog(updateInfo: AppUpdateCheckView | null
   return updateInfo?.target_changelog ?? fallbackEntry;
 }
 
+function PersistedOtaFailureBox({
+  failure,
+  detailFallback,
+  t,
+}: {
+  failure: PersistedOtaFailure | null;
+  detailFallback?: string | null;
+  t: (key: string, params?: Record<string, string | number>) => string;
+}) {
+  const primaryError =
+    failure?.error?.trim() || detailFallback?.trim() || t("proHome.updStageError");
+  const mirrorErrors = failure?.mirror_errors ?? [];
+  return (
+    <div
+      style={{
+        padding: "10px 12px",
+        borderRadius: 9,
+        background: "var(--bg-elevated)",
+        border: "1px solid var(--danger-border)",
+        display: "flex",
+        flexDirection: "column",
+        gap: 6,
+      }}
+    >
+      {failure?.version && (
+        <div style={{ fontSize: 12, fontWeight: 700, color: "var(--danger-text)" }}>
+          {t("proHome.updPersistedFailureTitle", { version: failure.version })}
+        </div>
+      )}
+      <div style={{ fontSize: 12, color: "var(--danger-text)", wordBreak: "break-word" }}>
+        {primaryError}
+      </div>
+      {mirrorErrors.length > 0 && (
+        <div
+          style={{
+            fontSize: 11,
+            color: "var(--text-secondary)",
+            lineHeight: 1.45,
+            display: "flex",
+            flexDirection: "column",
+            gap: 2,
+          }}
+        >
+          <span style={{ fontWeight: 600 }}>
+            {t("proHome.updMirrorFailuresLabel", { count: mirrorErrors.length })}
+          </span>
+          <ul style={{ margin: 0, paddingLeft: 16 }}>
+            {mirrorErrors.slice(0, 4).map((mErr, idx) => (
+              <li key={idx} style={{ wordBreak: "break-word" }}>
+                {mErr}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function UpdateReleaseNotesAndProgress({
   updateInfo,
   changelog,
   progress,
+  lastFailure = null,
   installing,
   isZh,
   t,
@@ -129,6 +210,7 @@ function UpdateReleaseNotesAndProgress({
   updateInfo: AppUpdateCheckView;
   changelog: PublicChangelogEntry | null;
   progress: AppUpdateProgressEvent | null;
+  lastFailure?: PersistedOtaFailure | null;
   installing: boolean;
   isZh: boolean;
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -146,8 +228,13 @@ function UpdateReleaseNotesAndProgress({
       : changelog.items_zh
     : [];
 
+  const hasError =
+    progress?.stage === "error" ||
+    (!installing && lastFailure != null && progress?.stage !== "done");
+
   const showProgress =
     installing ||
+    hasError ||
     (progress != null &&
       (progress.stage === "downloading" ||
         progress.stage === "verifying" ||
@@ -174,7 +261,9 @@ function UpdateReleaseNotesAndProgress({
       )
     : 0;
 
-  const stageLabel = !progress
+  const stageLabel = hasError
+    ? lastFailure?.error?.trim() || progress?.detail?.trim() || t("proHome.updStageError")
+    : !progress
     ? t("proHome.updStageDownloading")
     : progress.stage === "verifying"
     ? t("proHome.updStageVerifying")
@@ -182,13 +271,12 @@ function UpdateReleaseNotesAndProgress({
     ? t("proHome.updStageApplying")
     : progress.stage === "done"
     ? t("proHome.updStageDone")
-    : progress.stage === "error"
-    ? progress.detail || t("proHome.updStageError")
     : t("proHome.updStageDownloading");
 
   const totalBytes = progress?.total_bytes || updateInfo.file_size_bytes || 0;
   const dlBytes = progress?.downloaded_bytes || 0;
   const speedStr = progress ? formatSpeedPerSec(progress.speed_bps) : "";
+  const mirrorErrors = hasError ? lastFailure?.mirror_errors ?? [] : [];
 
   return (
     <>
@@ -236,112 +324,133 @@ function UpdateReleaseNotesAndProgress({
       )}
 
       {showProgress && (
-        <div
-          style={{
-            padding: "10px 12px",
-            borderRadius: 9,
-            background: "var(--bg-elevated)",
-            border: `1px solid ${
-              progress?.stage === "error" ? "var(--danger-border)" : "var(--accent-border)"
-            }`,
-            display: "flex",
-            flexDirection: "column",
-            gap: 6,
-          }}
-        >
           <div
             style={{
+              padding: "10px 12px",
+              borderRadius: 9,
+              background: "var(--bg-elevated)",
+              border: `1px solid ${
+                hasError ? "var(--danger-border)" : "var(--accent-border)"
+              }`,
               display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              fontSize: 12,
-            }}
-          >
-            <span
-              style={{
-                fontWeight: 600,
-                color:
-                  progress?.stage === "error" ? "var(--danger-text)" : "var(--text-strong)",
-              }}
-            >
-              {stageLabel}
-            </span>
-            <span
-              style={{
-                fontWeight: 700,
-                color: "var(--accent-text)",
-                fontVariantNumeric: "tabular-nums",
-                flexShrink: 0,
-              }}
-            >
-              {pct}%
-            </span>
-          </div>
-
-          <div
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={pct}
-            style={{
-              width: "100%",
-              height: 7,
-              borderRadius: 999,
-              background: "rgba(148, 163, 184, 0.2)",
-              overflow: "hidden",
+              flexDirection: "column",
+              gap: 6,
             }}
           >
             <div
               style={{
-                width: `${Math.max(progress ? pct : 8, pct)}%`,
-                height: "100%",
-                borderRadius: 999,
-                background:
-                  progress?.stage === "error"
-                    ? "#ef4444"
-                    : "var(--accent-btn-grad)",
-                transition: "width 0.16s ease",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                fontSize: 12,
               }}
-            />
-          </div>
+            >
+              <span
+                style={{
+                  fontWeight: 600,
+                  color: hasError ? "var(--danger-text)" : "var(--text-strong)",
+                  wordBreak: "break-word",
+                }}
+              >
+                {stageLabel}
+              </span>
+              <span
+                style={{
+                  fontWeight: 700,
+                  color: "var(--accent-text)",
+                  fontVariantNumeric: "tabular-nums",
+                  flexShrink: 0,
+                }}
+              >
+                {pct}%
+              </span>
+            </div>
 
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              fontSize: 11,
-              color: "var(--text-muted)",
-              fontVariantNumeric: "tabular-nums",
-            }}
-          >
-            <span>
-              {totalBytes > 0
-                ? `${formatBytesSize(dlBytes)} / ${formatBytesSize(totalBytes)}`
-                : dlBytes > 0
-                ? formatBytesSize(dlBytes)
-                : ""}
-            </span>
-            <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              {speedStr && <span>{speedStr}</span>}
-              {updateInfo.download_url &&
-                updateInfo.update_mode !== "ui_hot" &&
-                updateInfo.update_mode !== "core_silent" &&
-                (progress?.stage === "error" || (installing && dlBytes === 0)) && (
-                  <Button variant="outline" size="sm"
-                    type="button"
-                    className="kr-btn"
-                    style={{ height: 22, minHeight: 22, padding: "0 8px", fontSize: 11 }}
-                    onClick={() => void remoteApi.openExternalUrl(updateInfo.download_url)}
-                  >
-                    {t("proHome.updBrowserDownloadBtn")}
-                  </Button>
-                )}
-            </span>
+            <div
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={pct}
+              style={{
+                width: "100%",
+                height: 7,
+                borderRadius: 999,
+                background: "rgba(148, 163, 184, 0.2)",
+                overflow: "hidden",
+              }}
+            >
+              <div
+                style={{
+                  width: `${Math.max(progress ? pct : 8, pct)}%`,
+                  height: "100%",
+                  borderRadius: 999,
+                  background: hasError ? "#ef4444" : "var(--accent-btn-grad)",
+                  transition: "width 0.16s ease",
+                }}
+              />
+            </div>
+
+            {mirrorErrors.length > 0 && (
+              <div
+                style={{
+                  fontSize: 11,
+                  color: "var(--text-secondary)",
+                  lineHeight: 1.45,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 2,
+                }}
+              >
+                <span style={{ fontWeight: 600 }}>
+                  {t("proHome.updMirrorFailuresLabel", { count: mirrorErrors.length })}
+                </span>
+                <ul style={{ margin: 0, paddingLeft: 16 }}>
+                  {mirrorErrors.slice(0, 4).map((mErr, idx) => (
+                    <li key={idx} style={{ wordBreak: "break-word" }}>
+                      {mErr}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                fontSize: 11,
+                color: "var(--text-muted)",
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              <span>
+                {totalBytes > 0
+                  ? `${formatBytesSize(dlBytes)} / ${formatBytesSize(totalBytes)}`
+                  : dlBytes > 0
+                  ? formatBytesSize(dlBytes)
+                  : ""}
+              </span>
+              <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {speedStr && <span>{speedStr}</span>}
+                {updateInfo.download_url &&
+                  updateInfo.update_mode !== "ui_hot" &&
+                  updateInfo.update_mode !== "core_silent" &&
+                  (hasError || (installing && dlBytes === 0)) && (
+                    <Button variant="outline" size="sm"
+                      type="button"
+                      className="kr-btn"
+                      style={{ height: 22, minHeight: 22, padding: "0 8px", fontSize: 11 }}
+                      onClick={() => void remoteApi.openExternalUrl(updateInfo.download_url)}
+                    >
+                      {t("proHome.updBrowserDownloadBtn")}
+                    </Button>
+                  )}
+              </span>
+            </div>
           </div>
-        </div>
       )}
     </>
   );
@@ -427,6 +536,17 @@ export function useOfficialAnnouncementsState(enabled = true) {
   };
 }
 
+const PENDING_UI_HOT_TOAST_VER_KEY = "kuku_pending_ui_hot_toast_ver";
+
+function triggerUiHotReload(version: string) {
+  try {
+    window.localStorage.setItem(PENDING_UI_HOT_TOAST_VER_KEY, version);
+  } catch {
+    // ignore storage errors
+  }
+  window.location.reload();
+}
+
 async function checkSessionActiveForUiHot(hasActiveRemoteSession?: boolean): Promise<boolean> {
   if (hasActiveRemoteSession) return true;
   try {
@@ -499,6 +619,7 @@ export function StartupUpdateAndAnnouncementPopups({
   t,
   onShowToast,
   hasActiveRemoteSession = false,
+  cloudError = null,
 }: {
   enabled: boolean;
   centerOpen: boolean;
@@ -506,18 +627,50 @@ export function StartupUpdateAndAnnouncementPopups({
   t: (key: string, params?: Record<string, string | number>) => string;
   onShowToast: (msg: string) => void;
   hasActiveRemoteSession?: boolean;
+  cloudError?: string | null;
 }) {
   const isZh = language.toLowerCase().startsWith("zh");
   const [updatePrompt, setUpdatePrompt] = useState<AppUpdateCheckView | null>(null);
+  const [forcedOfficialUpdate, setForcedOfficialUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string | null>(null);
   const [pendingUiHotVersion, setPendingUiHotVersion] = useState<string | null>(null);
-  const [progress, setProgress] = useAppUpdateProgress(updatePrompt?.latest_version);
+  const {
+    inFlight: storeInFlight,
+    progress,
+    lastFailure,
+  } = useAppUpdateProgressStore(updatePrompt?.latest_version);
+  const effectiveInstallingUpdate = installingUpdate || storeInFlight;
   const resolvedChangelog = useResolvedTargetChangelog(updatePrompt);
 
   const [popupItem, setPopupItem] = useState<ClientAnnouncementItem | null>(null);
   const [sessionDismissedIds, setSessionDismissedIds] = useState<Set<string>>(() => new Set());
   const [visitedCenter, setVisitedCenter] = useState(false);
+
+  const openForcedOfficialUpdatePrompt = useCallback(() => {
+    void remoteApi
+      .forceOfficialUpdateCheck()
+      .catch(() => remoteApi.checkAppUpdate().catch(() => null))
+      .then((info) => {
+        if (!info || !info.has_update || !info.download_url) return;
+        setForcedOfficialUpdate(true);
+        setDismissedUpdateVer(null);
+        setUpdatePrompt(info);
+      });
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onForce = () => openForcedOfficialUpdatePrompt();
+    window.addEventListener(FORCE_OFFICIAL_UPDATE_EVENT, onForce);
+    return () => window.removeEventListener(FORCE_OFFICIAL_UPDATE_EVENT, onForce);
+  }, [openForcedOfficialUpdatePrompt]);
+
+  useEffect(() => {
+    if (cloudError && isForceOfficialUpdateError(cloudError)) {
+      openForcedOfficialUpdatePrompt();
+    }
+  }, [cloudError, openForcedOfficialUpdatePrompt]);
 
   // A late startup response must not reopen a notice on top of the reader
   // or immediately after it closes. Only explicit acknowledgement persists.
@@ -533,11 +686,20 @@ export function StartupUpdateAndAnnouncementPopups({
       remoteApi.checkAppUpdate().catch(() => null),
       getOtaRollbackStatus().catch(() => null),
     ]).then(([info, rb]) => {
-      if (cancelled || !info || !info.has_update) return;
-      const cleanLatest = normalizeVersionTag(info.latest_version);
-      const suppressed = rb?.suppressedVersions?.some(
-        (v) => normalizeVersionTag(v) === cleanLatest
-      );
+      if (cancelled || !info) return;
+      const skippedVersion = loadSkippedUpdateVersion();
+      if (!info.has_update) {
+        if (isUpdateVersionSkipped(info.current_version, skippedVersion)) {
+          clearSkippedUpdateVersion();
+        }
+        return;
+      }
+      const suppressed = shouldSuppressStartupUpdatePrompt({
+        latestVersion: info.latest_version,
+        skippedVersion,
+        rollbackSuppressedVersions: rb?.suppressedVersions,
+        forcedOfficialUpdate: false,
+      });
       if (!suppressed) {
         setUpdatePrompt(info);
       }
@@ -559,7 +721,7 @@ export function StartupUpdateAndAnnouncementPopups({
     };
   }, [enabled]);
 
-  if (centerOpen || (!enabled && !pendingUiHotVersion)) return null;
+  if ((centerOpen && !forcedOfficialUpdate) || (!enabled && !pendingUiHotVersion && !forcedOfficialUpdate)) return null;
 
   if (pendingUiHotVersion) {
     return (
@@ -579,7 +741,7 @@ export function StartupUpdateAndAnnouncementPopups({
           version={pendingUiHotVersion}
           t={t}
           onLater={() => setPendingUiHotVersion(null)}
-          onReloadNow={() => window.location.reload()}
+          onReloadNow={() => triggerUiHotReload(pendingUiHotVersion)}
         />
       </div>
     );
@@ -609,20 +771,60 @@ export function StartupUpdateAndAnnouncementPopups({
   };
 
   if (showUpdateModal && updatePrompt) {
+    const isIosExternalUpdate = isIosExternalUpdateInfo(updatePrompt);
+    const isNativeCatchup = isNativeCoreCatchupUpdate(updatePrompt);
+    const catchupNativeVer = updatePrompt.native_version || updatePrompt.current_version;
+    const catchupUiVer = updatePrompt.active_ui_version || updatePrompt.latest_version;
     return (
       <DecisionDialog
-        title={t("proHome.updAvailableTitle", { version: updatePrompt.latest_version })}
+        title={
+          isNativeCatchup
+            ? t("proHome.updNativeCatchupTitle", { version: updatePrompt.latest_version })
+            : t("proHome.updAvailableTitle", { version: updatePrompt.latest_version })
+        }
         description={updatePrompt.update_mode === "ui_hot"
               ? t("proHome.updUiHotDesc")
               : updatePrompt.update_mode === "core_silent"
-                ? t("proHome.updCoreSilentDesc")
-                : t("proHome.updAvailableDesc")}
+                ? isNativeCatchup
+                  ? t("proHome.updNativeCatchupDesc", {
+                      nativeVersion: catchupNativeVer,
+                      uiVersion: catchupUiVer,
+                    })
+                  : t("proHome.updCoreSilentDesc")
+                : isIosExternalUpdate
+                  ? t("proHome.updIosAvailableDesc")
+                  : isNativeCatchup
+                    ? t("proHome.updNativeCatchupDesc", {
+                        nativeVersion: catchupNativeVer,
+                        uiVersion: catchupUiVer,
+                      })
+                    : t("proHome.updAvailableDesc")}
         icon={Download}
         closeLabel={t("common.close")}
         onCancel={() => setDismissedUpdateVer(updatePrompt.latest_version)}
-        busy={installingUpdate}
+        busy={effectiveInstallingUpdate}
         actions={
           <>
+            {!forcedOfficialUpdate && (
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={effectiveInstallingUpdate}
+                style={{ marginRight: "auto" }}
+                onClick={() => {
+                  saveSkippedUpdateVersion(updatePrompt.latest_version);
+                  setInstallingUpdate(false);
+                  setDismissedUpdateVer(updatePrompt.latest_version);
+                  onShowToast(
+                    t("proHome.updSkippedVersionToast", {
+                      version: updatePrompt.latest_version,
+                    })
+                  );
+                }}
+              >
+                {t("proHome.updSkipVersionBtn")}
+              </Button>
+            )}
             <Button
               type="button"
               variant="outline"
@@ -636,30 +838,15 @@ export function StartupUpdateAndAnnouncementPopups({
             </Button>
             <Button
               type="button"
-              disabled={installingUpdate}
+              disabled={effectiveInstallingUpdate}
               onClick={() => {
-                setProgress(null);
+                beginAppUpdateRun();
                 setInstallingUpdate(true);
-                const stallTimer = window.setTimeout(() => {
-                  setProgress((cur) => {
-                    if (!cur || (cur.stage === "downloading" && cur.downloaded_bytes === 0)) {
-                      setInstallingUpdate(false);
-                      return {
-                        stage: "error",
-                        version: updatePrompt.latest_version,
-                        downloaded_bytes: 0,
-                        total_bytes: updatePrompt.file_size_bytes || 0,
-                        percent: 0,
-                        speed_bps: 0,
-                        detail: t("proHome.updStageError"),
-                      };
-                    }
-                    return cur;
-                  });
-                }, 20_000);
                 void remoteApi
                   .downloadAndInstallAppUpdate()
                   .then((res) => {
+                    finishAppUpdateRun();
+                    void hydrateAppUpdateProgressStore();
                     if (res.startsWith("ui_hot_applied:")) {
                       const ver = res.slice("ui_hot_applied:".length);
                       setDismissedUpdateVer(updatePrompt.latest_version);
@@ -668,8 +855,8 @@ export function StartupUpdateAndAnnouncementPopups({
                           setPendingUiHotVersion(ver);
                           onShowToast(t("proHome.updUiHotReadyToast", { version: ver }));
                         } else {
-                          onShowToast(t("proHome.updUiHotAppliedToast", { version: ver }));
-                          window.setTimeout(() => window.location.reload(), 350);
+                          onShowToast(t("updateCenter.uiHotStagingReloading", { version: ver }));
+                          window.setTimeout(() => triggerUiHotReload(ver), 350);
                         }
                       });
                       return;
@@ -680,6 +867,11 @@ export function StartupUpdateAndAnnouncementPopups({
                       setDismissedUpdateVer(updatePrompt.latest_version);
                       return;
                     }
+                    if (res.startsWith("external_opened:") || res.startsWith("external:")) {
+                      onShowToast(t("proHome.updExternalOpenedToast"));
+                      setDismissedUpdateVer(updatePrompt.latest_version);
+                      return;
+                    }
                     onShowToast(
                       t("proHome.updLaunchedToast", {
                         info: res.replace(/^(?:external(?:_opened)?|installer_silent):/, ""),
@@ -687,26 +879,44 @@ export function StartupUpdateAndAnnouncementPopups({
                     );
                     setDismissedUpdateVer(updatePrompt.latest_version);
                   })
-                  .catch((e) => onShowToast(String(e)))
+                  .catch((e) => {
+                    const msg = String(e);
+                    failAppUpdateRun(updatePrompt.latest_version, msg);
+                    void hydrateAppUpdateProgressStore();
+                    onShowToast(msg);
+                  })
                   .finally(() => {
-                    window.clearTimeout(stallTimer);
                     setInstallingUpdate(false);
                   });
               }}
             >
-              {installingUpdate
-                ? t("proHome.updInstallingBtn")
+              {effectiveInstallingUpdate
+                ? isIosExternalUpdate
+                  ? t("proHome.updOpeningBrowserBtn")
+                  : t("proHome.updInstallingBtn")
                 : updatePrompt.update_mode === "ui_hot"
                   ? t("proHome.updUiHotBtn")
                   : updatePrompt.update_mode === "core_silent"
                     ? t("proHome.updCoreSilentBtn")
-                    : t("proHome.updInstallNowBtn")}
+                    : isIosExternalUpdate
+                      ? t("proHome.updIosDownloadBtn")
+                      : t("proHome.updInstallNowBtn")}
             </Button>
           </>
         }
       >
         <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-          {updatePrompt.current_version} → <strong>{updatePrompt.latest_version}</strong>
+          {isNativeCatchup ? (
+            t("proHome.updNativeCatchupVersionLine", {
+              nativeVersion: catchupNativeVer,
+              latestVersion: updatePrompt.latest_version,
+              uiVersion: catchupUiVer,
+            })
+          ) : (
+            <>
+              {updatePrompt.current_version} → <strong>{updatePrompt.latest_version}</strong>
+            </>
+          )}
           {updatePrompt.file_size_bytes > 0
             ? updatePrompt.file_size_bytes < 1024 * 1024
               ? ` · ${Math.max(1, Math.round(updatePrompt.file_size_bytes / 1024))} KB`
@@ -718,7 +928,8 @@ export function StartupUpdateAndAnnouncementPopups({
           updateInfo={updatePrompt}
           changelog={resolvedChangelog}
           progress={progress}
-          installing={installingUpdate}
+          lastFailure={lastFailure}
+          installing={effectiveInstallingUpdate}
           isZh={isZh}
           t={t}
         />
@@ -790,13 +1001,68 @@ export function AppUpdateCard({
 }) {
   const isZh = language.toLowerCase().startsWith("zh");
   const [checking, setChecking] = useState(false);
-  const [installing, setInstalling] = useState(false);
+  const [triggeringInstall, setTriggeringInstall] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckView | null>(null);
   const [pendingUiHotVersion, setPendingUiHotVersion] = useState<string | null>(null);
-  const [progress, setProgress] = useAppUpdateProgress(updateInfo?.latest_version);
+  const {
+    inFlight: storeInFlight,
+    progress,
+    lastFailure,
+    hydrated: storeHydrated,
+  } = useAppUpdateProgressStore(updateInfo?.latest_version);
+  const installing = triggeringInstall || storeInFlight;
   const resolvedChangelog = useResolvedTargetChangelog(updateInfo);
   const [rollbackStatus, setRollbackStatus] = useState<OtaRollbackStatusView | null>(null);
   const [rollbackDialogOpen, setRollbackDialogOpen] = useState(false);
+  const [skippedVersion, setSkippedVersion] = useState<string | null>(() =>
+    loadSkippedUpdateVersion()
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onSkipSync = () => setSkippedVersion(loadSkippedUpdateVersion());
+    window.addEventListener(SKIPPED_UPDATE_VERSION_EVENT, onSkipSync);
+    window.addEventListener("storage", onSkipSync);
+    return () => {
+      window.removeEventListener(SKIPPED_UPDATE_VERSION_EVENT, onSkipSync);
+      window.removeEventListener("storage", onSkipSync);
+    };
+  }, []);
+
+  const sawActiveRunRef = useRef(false);
+  if (installing) {
+    sawActiveRunRef.current = true;
+  }
+  const failureToastKey =
+    progress?.stage === "error"
+      ? `prog:${progress.run_id ?? 0}:${progress.version}:${progress.detail ?? ""}`
+      : !installing && lastFailure != null && progress?.stage !== "done"
+      ? `persisted:${lastFailure.timestamp_ms}:${lastFailure.version}:${lastFailure.error}`
+      : "";
+  const seenFailureKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!failureToastKey) return;
+    if (!sawActiveRunRef.current) {
+      if (storeHydrated && seenFailureKeyRef.current === null) {
+        seenFailureKeyRef.current = failureToastKey;
+      }
+      return;
+    }
+    if (seenFailureKeyRef.current === failureToastKey) return;
+    seenFailureKeyRef.current = failureToastKey;
+    const msg =
+      lastFailure?.error?.trim() ||
+      progress?.detail?.trim() ||
+      t("proHome.updStageError");
+    onShowToast?.(msg);
+  }, [
+    failureToastKey,
+    lastFailure?.error,
+    onShowToast,
+    progress?.detail,
+    storeHydrated,
+    t,
+  ]);
 
   const refreshRollbackStatus = useCallback(() => {
     void getOtaRollbackStatus()
@@ -810,8 +1076,13 @@ export function AppUpdateCard({
       const info = await remoteApi.checkAppUpdate();
       setUpdateInfo(info);
       refreshRollbackStatus();
-      if (!info.has_update && !silent) {
-        onShowToast?.(t("proHome.updLatestToast", { version: info.current_version }));
+      if (!info.has_update) {
+        if (isUpdateVersionSkipped(info.current_version, loadSkippedUpdateVersion())) {
+          clearSkippedUpdateVersion();
+        }
+        if (!silent) {
+          onShowToast?.(t("proHome.updLatestToast", { version: info.current_version }));
+        }
       }
     } catch (e) {
       if (!silent) onShowToast?.(String(e));
@@ -831,6 +1102,13 @@ export function AppUpdateCard({
         (v) => normalizeVersionTag(v) === normalizeVersionTag(updateInfo.latest_version)
       )
   );
+  const isUserSkippedTarget = Boolean(
+    updateInfo?.has_update && isUpdateVersionSkipped(updateInfo.latest_version, skippedVersion)
+  );
+  const isIosExternalUpdate = isIosExternalUpdateInfo(updateInfo);
+  const isNativeCatchup = isNativeCoreCatchupUpdate(updateInfo, currentVersion);
+  const catchupNativeVer = updateInfo?.native_version || updateInfo?.current_version || currentVersion;
+  const catchupUiVer = updateInfo?.active_ui_version || currentVersion;
 
   return (
     <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -838,8 +1116,18 @@ export function AppUpdateCard({
         <div>
           <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("proHome.updCardTitle")}</div>
           <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
-            v{currentVersion}
-            {updateInfo?.has_update ? ` → v${updateInfo.latest_version}` : ""}
+            {isNativeCatchup && updateInfo
+              ? t("proHome.updNativeCatchupVersionLine", {
+                  nativeVersion: catchupNativeVer,
+                  latestVersion: updateInfo.latest_version,
+                  uiVersion: catchupUiVer,
+                })
+              : (
+                <>
+                  v{currentVersion}
+                  {updateInfo?.has_update ? ` → v${updateInfo.latest_version}` : ""}
+                </>
+              )}
             {updateInfo?.has_update && updateInfo.file_size_bytes > 0
               ? ` · ${formatBytesSize(updateInfo.file_size_bytes)}`
               : ""}
@@ -872,42 +1160,40 @@ export function AppUpdateCard({
           >
             {checking ? t("proHome.updCheckingBtn") : t("proHome.updCheckBtn")}
           </Button>
-          {pendingUiHotVersion && (
-        <UiHotReadyReloadBanner
-          version={pendingUiHotVersion}
-          t={t}
-          onLater={() => setPendingUiHotVersion(null)}
-          onReloadNow={() => window.location.reload()}
-        />
-      )}
+          {updateInfo?.has_update && !isUserSkippedTarget && !installing && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={checking || installing}
+              onClick={() => {
+                saveSkippedUpdateVersion(updateInfo.latest_version);
+                onShowToast?.(
+                  t("proHome.updSkippedVersionToast", {
+                    version: updateInfo.latest_version,
+                  })
+                );
+              }}
+            >
+              {t("proHome.updSkipVersionBtn")}
+            </Button>
+          )}
       {updateInfo?.has_update && (
             <Button
               type="button"
               size="sm"
               disabled={installing}
               onClick={() => {
-                setProgress(null);
-                setInstalling(true);
-                const stallTimer = window.setTimeout(() => {
-                  setProgress((cur) => {
-                    if (!cur || (cur.stage === "downloading" && cur.downloaded_bytes === 0)) {
-                      setInstalling(false);
-                      return {
-                        stage: "error",
-                        version: updateInfo.latest_version,
-                        downloaded_bytes: 0,
-                        total_bytes: updateInfo.file_size_bytes || 0,
-                        percent: 0,
-                        speed_bps: 0,
-                        detail: t("proHome.updStageError"),
-                      };
-                    }
-                    return cur;
-                  });
-                }, 20_000);
+                if (isUserSkippedTarget) {
+                  clearSkippedUpdateVersion();
+                }
+                beginAppUpdateRun();
+                setTriggeringInstall(true);
                 void remoteApi
                   .downloadAndInstallAppUpdate()
                   .then((res) => {
+                    finishAppUpdateRun();
+                    void hydrateAppUpdateProgressStore();
                     if (res.startsWith("ui_hot_applied:")) {
                       const ver = res.slice("ui_hot_applied:".length);
                       void checkSessionActiveForUiHot(hasActiveRemoteSession).then((sessionActive) => {
@@ -915,8 +1201,8 @@ export function AppUpdateCard({
                           setPendingUiHotVersion(ver);
                           onShowToast?.(t("proHome.updUiHotReadyToast", { version: ver }));
                         } else {
-                          onShowToast?.(t("proHome.updUiHotAppliedToast", { version: ver }));
-                          window.setTimeout(() => window.location.reload(), 350);
+                          onShowToast?.(t("updateCenter.uiHotStagingReloading", { version: ver }));
+                          window.setTimeout(() => triggerUiHotReload(ver), 350);
                         }
                       });
                       return;
@@ -926,26 +1212,38 @@ export function AppUpdateCard({
                       onShowToast?.(t("proHome.updCoreRestartToast", { version: ver }));
                       return;
                     }
+                    if (res.startsWith("external_opened:") || res.startsWith("external:")) {
+                      onShowToast?.(t("proHome.updExternalOpenedToast"));
+                      return;
+                    }
                     onShowToast?.(
                       t("proHome.updLaunchedToast", {
                         info: res.replace(/^(?:external(?:_opened)?|installer_silent):/, ""),
                       })
                     );
                   })
-                  .catch((e) => onShowToast?.(String(e)))
+                  .catch((e) => {
+                    const msg = String(e);
+                    sawActiveRunRef.current = true;
+                    failAppUpdateRun(updateInfo.latest_version, msg);
+                    void hydrateAppUpdateProgressStore();
+                  })
                   .finally(() => {
-                    window.clearTimeout(stallTimer);
-                    setInstalling(false);
+                    setTriggeringInstall(false);
                   });
               }}
             >
               {installing
-                ? t("proHome.updInstallingBtn")
+                ? isIosExternalUpdate
+                  ? t("proHome.updOpeningBrowserBtn")
+                  : t("proHome.updInstallingBtn")
                 : updateInfo.update_mode === "ui_hot"
                   ? t("proHome.updUiHotBtn")
                   : updateInfo.update_mode === "core_silent"
                     ? t("proHome.updCoreSilentBtn")
-                    : t("proHome.updInstallNowBtn")}
+                    : isIosExternalUpdate
+                      ? t("proHome.updIosDownloadBtn")
+                      : t("proHome.updInstallNowBtn")}
             </Button>
           )}
         </div>
@@ -955,9 +1253,19 @@ export function AppUpdateCard({
           version={pendingUiHotVersion}
           t={t}
           onLater={() => setPendingUiHotVersion(null)}
-          onReloadNow={() => window.location.reload()}
+          onReloadNow={() => triggerUiHotReload(pendingUiHotVersion)}
         />
       )}
+      {!updateInfo?.has_update &&
+        !installing &&
+        lastFailure != null &&
+        progress?.stage !== "done" && (
+          <PersistedOtaFailureBox
+            failure={lastFailure}
+            detailFallback={progress?.stage === "error" ? progress.detail : null}
+            t={t}
+          />
+        )}
       {updateInfo?.has_update && (
         <>
           {isSuppressedTarget && (
@@ -965,17 +1273,55 @@ export function AppUpdateCard({
               {t("otaRollback.suppressedHint", { version: updateInfo.latest_version })}
             </div>
           )}
+          {isUserSkippedTarget && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                flexWrap: "wrap",
+                fontSize: 12,
+                color: "var(--text-muted)",
+              }}
+            >
+              <span>
+                {t("proHome.updSkippedVersionHint", { version: updateInfo.latest_version })}
+              </span>
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                style={{ height: "auto", minHeight: 0, padding: 0, fontSize: 12 }}
+                onClick={() => clearSkippedUpdateVersion()}
+              >
+                {t("proHome.updRestoreReminderBtn")}
+              </Button>
+            </div>
+          )}
           <div style={{ fontSize: 12, color: "var(--online-text)" }}>
             {updateInfo.update_mode === "ui_hot"
               ? t("proHome.updUiHotDesc")
               : updateInfo.update_mode === "core_silent"
-                ? t("proHome.updCoreSilentDesc")
-                : t("proHome.updAvailableDesc")}
+                ? isNativeCatchup
+                  ? t("proHome.updNativeCatchupDesc", {
+                      nativeVersion: catchupNativeVer,
+                      uiVersion: catchupUiVer,
+                    })
+                  : t("proHome.updCoreSilentDesc")
+                : isIosExternalUpdate
+                  ? t("proHome.updIosAvailableDesc")
+                  : isNativeCatchup
+                    ? t("proHome.updNativeCatchupDesc", {
+                        nativeVersion: catchupNativeVer,
+                        uiVersion: catchupUiVer,
+                      })
+                    : t("proHome.updAvailableDesc")}
           </div>
           <UpdateReleaseNotesAndProgress
             updateInfo={updateInfo}
             changelog={resolvedChangelog}
             progress={progress}
+            lastFailure={lastFailure}
             installing={installing}
             isZh={isZh}
             t={t}

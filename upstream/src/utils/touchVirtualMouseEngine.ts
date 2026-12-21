@@ -6,7 +6,7 @@ import { clientToRemoteNorm, MAX_MOBILE_VIEWPORT_ZOOM, type ViewportTransform } 
  */
 
 export const SILENT_FAB_SIZE_PX = 48;
-export const MOUSE_BODY_WIDTH_PX = 160;
+export const MOUSE_BODY_WIDTH_PX = 104;
 export const MOUSE_BODY_HEIGHT_PX = 120;
 /** Pointer hotspot tip sits 26px to the left of `bodyLeft`. */
 export const CURSOR_TIP_OFFSET_X_PX = -26;
@@ -15,6 +15,51 @@ export const CURSOR_TIP_OFFSET_Y_PX = -2;
 export const CROSS_PAD_SIZE_PX = 132;
 export const CROSS_PUCK_MAX_RADIUS_PX = 36;
 export const CROSS_DEADZONE_PX = 5;
+export const DIRECT_WHEEL_DRAG_SLOP_PX = 3;
+export const WHEEL_CROSS_DRAG_SLOP_PX = 4;
+export const WHEEL_CROSS_TICK_MS = 200;
+export const VIRTUAL_MOUSE_DPI_PRESETS = [1, 1.2, 1.5, 2, 0.7] as const;
+
+const ASCENDING_DPI_PRESETS = [0.7, 1, 1.2, 1.5, 2] as const;
+
+/** Cycles the virtual mouse pointer speed through 1 -> 1.2 -> 1.5 -> 2 -> 0.7 -> 1. */
+export function cycleVirtualMouseDpi(currentSpeed: number): number {
+  const speed = Number.isFinite(currentSpeed) ? currentSpeed : 1;
+  const matchIdx = VIRTUAL_MOUSE_DPI_PRESETS.findIndex(
+    (preset) => Math.abs(speed - preset) < 0.05
+  );
+  if (matchIdx !== -1) {
+    return VIRTUAL_MOUSE_DPI_PRESETS[(matchIdx + 1) % VIRTUAL_MOUSE_DPI_PRESETS.length];
+  }
+  const nextAsc = ASCENDING_DPI_PRESETS.find((preset) => preset > speed + 0.05);
+  return nextAsc ?? 0.7;
+}
+
+/** Formats pointer speed for the compact center DPI badge ("1", "1.2", "1.5", "2", "0.7"). */
+export function formatVirtualMouseDpiLabel(speed: number): string {
+  const clamped = Number.isFinite(speed) ? Math.min(3.0, Math.max(0.4, speed)) : 1;
+  const rounded = Math.round(clamped * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+/** Computes incremental 2D wheel deltas directly while dragging the virtual mouse scroll wheel. */
+export function computeDirectWheelDragDelta(
+  rawDx: number,
+  rawDy: number,
+  cssRotated90: boolean | 0 | 90 | 180 | -90
+): { wheelDx: number; wheelDy: number } {
+  const { dx, dy } = computeToggleMoveDelta(rawDx, rawDy, cssRotated90);
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+    return { wheelDx: 0, wheelDy: 0 };
+  }
+  if (Math.abs(dx) < 0.35 && Math.abs(dy) < 0.35) {
+    return { wheelDx: 0, wheelDy: 0 };
+  }
+  if (Math.abs(dx) > Math.abs(dy) * 1.45) {
+    return { wheelDx: -dx * 2.4, wheelDy: 0 };
+  }
+  return { wheelDx: 0, wheelDy: -dy * 2.6 };
+}
 
 export const TOUCH_VMOUSE_ENABLED_KEY = "kuku.remote.touchVirtualMouseEnabled.v1";
 export const TOUCH_VMOUSE_LAYOUT_KEY = "kuku.remote.touchVirtualMouseLayout.v1";
@@ -82,7 +127,7 @@ export interface VirtualMouseEdgePanParams {
   bounds: VirtualMouseContainerBounds;
   wrapRect?: VirtualMouseRect;
   stageRect?: VirtualMouseRect;
-  cssRotated90?: boolean | 0 | 90 | -90;
+  cssRotated90?: boolean | 0 | 90 | 180 | -90;
 }
 
 function clamp01(v: number, fallback: number): number {
@@ -374,8 +419,9 @@ export function expandedMousePosToRatio(
   };
 }
 
-function toRotDeg(rot: boolean | 0 | 90 | -90 | undefined): 0 | 90 | -90 {
+function toRotDeg(rot: boolean | 0 | 90 | 180 | -90 | undefined): 0 | 90 | 180 | -90 {
   if (rot === -90) return -90;
+  if (rot === 180) return 180;
   if (rot === 90 || rot === true) return 90;
   return 0;
 }
@@ -386,11 +432,13 @@ function toRotDeg(rot: boolean | 0 | 90 | -90 | undefined): 0 | 90 | -90 {
 export function computeToggleMoveDelta(
   rawDxPx: number,
   rawDyPx: number,
-  cssRotated90: boolean | 0 | 90 | -90
+  cssRotated90: boolean | 0 | 90 | 180 | -90
 ): { dx: number; dy: number } {
   const rotDeg = toRotDeg(cssRotated90);
-  const dx = rotDeg === 90 ? rawDyPx : rotDeg === -90 ? -rawDyPx : rawDxPx;
-  const dy = rotDeg === 90 ? -rawDxPx : rotDeg === -90 ? rawDxPx : rawDyPx;
+  const dx =
+    rotDeg === 90 ? rawDyPx : rotDeg === -90 ? -rawDyPx : rotDeg === 180 ? -rawDxPx : rawDxPx;
+  const dy =
+    rotDeg === 90 ? -rawDxPx : rotDeg === -90 ? rawDxPx : rotDeg === 180 ? -rawDyPx : rawDyPx;
   return {
     dx: normalizeZero(dx),
     dy: normalizeZero(dy),
@@ -400,7 +448,7 @@ export function computeToggleMoveDelta(
 /** All parts of the floating mouse share one linear movement scale. */
 export function computePalmQuickDragDelta(
   rawDxPx: number, rawDyPx: number, pointerSpeed: number,
-  cssRotated90: boolean | 0 | 90 | -90
+  cssRotated90: boolean | 0 | 90 | 180 | -90
 ): { dx: number; dy: number } {
   const { dx, dy } = computeToggleMoveDelta(rawDxPx, rawDyPx, cssRotated90);
   const gain = Number.isFinite(pointerSpeed) ? Math.min(3, Math.max(0.4, pointerSpeed)) : 1;
@@ -415,7 +463,7 @@ export function resolveCursorTipClientPoint(
   bodyLeftPx: number,
   bodyTopPx: number,
   wrapRect: VirtualMouseRect,
-  cssRotated90: boolean | 0 | 90 | -90
+  cssRotated90: boolean | 0 | 90 | 180 | -90
 ): { clientX: number; clientY: number } {
   const rotDeg = toRotDeg(cssRotated90);
   const tipLocalX = bodyLeftPx + CURSOR_TIP_OFFSET_X_PX;
@@ -432,6 +480,12 @@ export function resolveCursorTipClientPoint(
       clientY: normalizeZero(wrapRect.bottom - tipLocalX),
     };
   }
+  if (rotDeg === 180) {
+    return {
+      clientX: normalizeZero(wrapRect.right - tipLocalX),
+      clientY: normalizeZero(wrapRect.bottom - tipLocalY),
+    };
+  }
   return {
     clientX: normalizeZero(wrapRect.left + tipLocalX),
     clientY: normalizeZero(wrapRect.top + tipLocalY),
@@ -440,7 +494,7 @@ export function resolveCursorTipClientPoint(
 
 /**
  * Resolves the remote desktop normalized coordinate `(nx, ny)` in `[0..1]^2` directly under
- * the virtual mouse's top-left cursor tip, inverting zoom, pan, and CSS ±90° rotation.
+ * the virtual mouse's top-left cursor tip, inverting zoom, pan, and CSS ±90° / 180° rotation.
  */
 export function resolveCursorTipRemoteNorm(
   bodyLeftPx: number,
@@ -448,7 +502,7 @@ export function resolveCursorTipRemoteNorm(
   wrapRect: VirtualMouseRect,
   stageRect: VirtualMouseRect,
   viewport: ViewportTransform,
-  cssRotated90: boolean | 0 | 90 | -90
+  cssRotated90: boolean | 0 | 90 | 180 | -90
 ): { nx: number; ny: number } {
   const { clientX, clientY } = resolveCursorTipClientPoint(
     bodyLeftPx,
@@ -469,7 +523,7 @@ function resolveLocalStageBox(
   bounds: VirtualMouseContainerBounds,
   wrapRect?: VirtualMouseRect,
   stageRect?: VirtualMouseRect,
-  cssRotated90: boolean | 0 | 90 | -90 = false
+  cssRotated90: boolean | 0 | 90 | 180 | -90 = false
 ): {
   stageLeft: number;
   stageTop: number;
@@ -492,6 +546,14 @@ function resolveLocalStageBox(
         stageTop: stageRect.left - wrapRect.left,
         stageWidth: Math.max(1, stageRect.height),
         stageHeight: Math.max(1, stageRect.width),
+      };
+    }
+    if (rotDeg === 180) {
+      return {
+        stageLeft: wrapRect.right - stageRect.right,
+        stageTop: wrapRect.bottom - stageRect.bottom,
+        stageWidth: Math.max(1, stageRect.width),
+        stageHeight: Math.max(1, stageRect.height),
       };
     }
     return {
@@ -517,10 +579,18 @@ export function clampMouseToVideo(params: VirtualMouseEdgePanParams) {
     const low = offset + (0.5 + (pan - 0.5) * vp.zoom) * size - tip;
     return Math.min(low + size * vp.zoom, Math.max(low, v));
   };
+  const tipBounds: VirtualMouseContainerBounds = {
+    ...bounds,
+    safeLeft: Math.min(bounds.safeLeft, Math.max(0, box.stageLeft)),
+    safeRight: Math.min(
+      bounds.safeRight,
+      Math.max(0, bounds.wrapWidth - (box.stageLeft + box.stageWidth))
+    ),
+  };
   return clampExpandedMousePos(
     axis(params.bodyLeftPx, box.stageLeft, box.stageWidth, vp.panX, CURSOR_TIP_OFFSET_X_PX),
     axis(params.bodyTopPx, box.stageTop, box.stageHeight, vp.panY, CURSOR_TIP_OFFSET_Y_PX),
-    bounds
+    tipBounds
   );
 }
 
@@ -554,7 +624,11 @@ export function computeVirtualMouseEdgePan(
     (bounds.wrapWidth > 0 && stageWidth > bounds.wrapWidth + 2) ||
     (bounds.wrapHeight > 0 && stageHeight > bounds.wrapHeight + 2);
   if (zoom <= 1.005 && !hasStageOverflow) {
-    return { zoom: 1, panX: 0, panY: 0 };
+    return viewport;
+  }
+
+  if (Math.abs(overflowDxPx) < 1e-6 && Math.abs(overflowDyPx) < 1e-6) {
+    return viewport;
   }
 
   const effZoom = zoom <= 1.005 ? 1 : zoom;
@@ -577,28 +651,33 @@ export function computeVirtualMouseEdgePan(
   let nextPanX = viewport.panX - overflowDxPx / Math.max(1, stageWidth * effZoom);
   let nextPanY = viewport.panY - overflowDyPx / Math.max(1, stageHeight * effZoom);
 
-  // Follow the cursor tip smoothly when zoomed (> 1.005x) or overflowing (cover mode) while keeping
-  // pan strictly inside [0, 1] remote desktop bounds so the canvas never over-pans into black void.
+  // Follow the cursor tip smoothly when zoomed (> 1.005x) or overflowing (cover mode) on the
+  // active overflow axis, while preserving any blank-margin pan on orthogonal stationary axes.
   const clampedBody = clampExpandedMousePos(bodyLeftPx, bodyTopPx, bounds);
   const tipX = clampedBody.leftPx + CURSOR_TIP_OFFSET_X_PX;
   const tipY = clampedBody.topPx + CURSOR_TIP_OFFSET_Y_PX;
   const sx = (tipX - stageLeft) / Math.max(1, stageWidth);
   const sy = (tipY - stageTop) / Math.max(1, stageHeight);
-  const nxUnclamped = 0.5 + (sx - 0.5) / effZoom - nextPanX;
-  const nyUnclamped = 0.5 + (sy - 0.5) / effZoom - nextPanY;
-  if (nxUnclamped > 1) {
-    nextPanX += nxUnclamped - 1;
-  } else if (nxUnclamped < 0) {
-    nextPanX -= 0 - nxUnclamped;
-  }
-  if (nyUnclamped > 1) {
-    nextPanY += nyUnclamped - 1;
-  } else if (nyUnclamped < 0) {
-    nextPanY -= 0 - nyUnclamped;
+
+  if (Math.abs(overflowDxPx) >= 1e-6) {
+    const nxUnclamped = 0.5 + (sx - 0.5) / effZoom - nextPanX;
+    if (nxUnclamped > 1) {
+      nextPanX += nxUnclamped - 1;
+    } else if (nxUnclamped < 0) {
+      nextPanX -= 0 - nxUnclamped;
+    }
+    nextPanX = Math.min(maxPanX, Math.max(minPanX, nextPanX));
   }
 
-  nextPanX = Math.min(maxPanX, Math.max(minPanX, nextPanX));
-  nextPanY = Math.min(maxPanY, Math.max(minPanY, nextPanY));
+  if (Math.abs(overflowDyPx) >= 1e-6) {
+    const nyUnclamped = 0.5 + (sy - 0.5) / effZoom - nextPanY;
+    if (nyUnclamped > 1) {
+      nextPanY += nyUnclamped - 1;
+    } else if (nyUnclamped < 0) {
+      nextPanY -= 0 - nyUnclamped;
+    }
+    nextPanY = Math.min(maxPanY, Math.max(minPanY, nextPanY));
+  }
 
   return {
     zoom: effZoom,
@@ -642,7 +721,7 @@ export function resetZoom1EdgePan(
 
 /** The thumb controls speed, not distance. Return near center before changing axes. */
 export function computeWheelCrossVector(
-  rawOffsetXPx: number, rawOffsetYPx: number, cssRotated90: boolean | 0 | 90 | -90,
+  rawOffsetXPx: number, rawOffsetYPx: number, cssRotated90: boolean | 0 | 90 | 180 | -90,
   previous?: WheelCrossVector
 ): WheelCrossVector {
   const { dx, dy } = computeToggleMoveDelta(rawOffsetXPx, rawOffsetYPx, cssRotated90);
@@ -663,4 +742,70 @@ export function computeWheelCrossVector(
   return horizontal
     ? { ...zero, puckX: value, wheelDx: units, activeDir: value < 0 ? "left" : "right" }
     : { ...zero, puckY: value, wheelDy: units, activeDir: value < 0 ? "up" : "down" };
+}
+
+/** Computes the cross-pad position relative to the logical mouse origin, anchored on the visible panel. */
+export function computeWheelCrossPadOffset(
+  mouseLeftPx: number,
+  mouseTopPx: number,
+  bounds: VirtualMouseContainerBounds
+): { left: number; top: number } {
+  const panel = clampMousePanelPos(mouseLeftPx, mouseTopPx, bounds);
+  const idealLeft = panel.leftPx + (MOUSE_BODY_WIDTH_PX - CROSS_PAD_SIZE_PX) / 2;
+  const idealTop = panel.topPx + (MOUSE_BODY_HEIGHT_PX - CROSS_PAD_SIZE_PX) / 2;
+
+  const minLeft = Math.max(4, Math.max(0, bounds.safeLeft || 0) + 4);
+  const maxLeft = Math.max(
+    minLeft,
+    bounds.wrapWidth - Math.max(0, bounds.safeRight || 0) - Math.max(0, bounds.rightRailWidth || 0) - CROSS_PAD_SIZE_PX - 4
+  );
+  const minTop = Math.max(4, Math.max(0, bounds.safeTop || 0) + 4);
+  const maxTop = Math.max(
+    minTop,
+    bounds.wrapHeight - Math.max(0, bounds.safeBottom || 0) - Math.max(0, bounds.bottomBarHeight || 0) - CROSS_PAD_SIZE_PX - 4
+  );
+
+  const clampedLeft = Math.min(maxLeft, Math.max(minLeft, idealLeft));
+  const clampedTop = Math.min(maxTop, Math.max(minTop, idealTop));
+  return {
+    left: normalizeZero(clampedLeft - mouseLeftPx),
+    top: normalizeZero(clampedTop - mouseTopPx),
+  };
+}
+
+/** Refresh-rate-independent integer wheel delta accumulator for cross-wheel scrolling. */
+export function computeWheelCrossFrameStep(
+  vec: WheelCrossVector,
+  dtMs: number,
+  carryX: number,
+  carryY: number
+): { emitDx: number; emitDy: number; nextCarryX: number; nextCarryY: number } {
+  if (!vec.activeDir || !Number.isFinite(dtMs)) {
+    return { emitDx: 0, emitDy: 0, nextCarryX: 0, nextCarryY: 0 };
+  }
+  const clampedDt = Math.min(48, Math.max(4, dtMs));
+  const scale = clampedDt / WHEEL_CROSS_TICK_MS;
+  const rawX = (Number.isFinite(carryX) ? carryX : 0) + vec.wheelDx * scale;
+  const rawY = (Number.isFinite(carryY) ? carryY : 0) + vec.wheelDy * scale;
+  const emitDx = normalizeZero(Math.trunc(rawX));
+  const emitDy = normalizeZero(Math.trunc(rawY));
+  return {
+    emitDx,
+    emitDy,
+    nextCarryX: normalizeZero(rawX - emitDx),
+    nextCarryY: normalizeZero(rawY - emitDy),
+  };
+}
+
+/** Resolves a client pointer coordinate into the rotated local frame centered on the cross pad. */
+export function resolveWheelCrossLocalPoint(
+  clientX: number,
+  clientY: number,
+  padRect: VirtualMouseRect,
+  cssRotated90: boolean | 0 | 90 | 180 | -90
+): { localX: number; localY: number } {
+  const centerX = padRect.left + padRect.width / 2;
+  const centerY = padRect.top + padRect.height / 2;
+  const { dx, dy } = computeToggleMoveDelta(clientX - centerX, clientY - centerY, cssRotated90);
+  return { localX: dx, localY: dy };
 }

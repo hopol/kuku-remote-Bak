@@ -110,12 +110,6 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     });
 
                     ui.column().w_fill().gap(8).children(|ui| {
-                        ui.column().w_fill().gap(4).children(|ui| {
-                            ui.text(lang.pick("云端服务器地址", "Cloud URL")).text_sm().muted();
-                            ui.text_input(&mut state.cloud_url_input)
-                                .placeholder(kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL)
-                                .w_fill();
-                        });
                         ui.row().w_fill().gap(10).children(|ui| {
                             ui.column().w_fill().min_w(0).gap(4).children(|ui| {
                                 ui.text(lang.pick("账号邮箱", "Email")).text_sm().muted();
@@ -146,6 +140,80 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         });
                     });
 
+                    if let Some(mfa_token) = state.mfa_challenge_token.clone() {
+                        ui.card().w_fill().children(|ui| {
+                            ui.column().w_fill().gap(8).children(|ui| {
+                                ui.text(lang.pick("两步验证（TOTP 2FA）", "Two-Factor Verification (TOTP)"))
+                                    .text_sm()
+                                    .text_color(theme.accent);
+                                ui.text(format!(
+                                    "{}: {}",
+                                    lang.pick("账号", "Account"),
+                                    state.mfa_email_hint
+                                ))
+                                .text_sm()
+                                .muted();
+                                let placeholder = if state.mfa_use_recovery {
+                                    "XXXX-XXXX"
+                                } else {
+                                    "000000"
+                                };
+                                ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                                    ui.text_input(&mut state.mfa_code_input)
+                                        .placeholder(placeholder)
+                                        .w(180);
+                                    if ui
+                                        .button(lang.pick("验证并登录", "Verify & Sign In"))
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        let raw_code = state.mfa_code_input.trim().to_owned();
+                                        let use_rec = state.mfa_use_recovery;
+                                        let cloud = if state.mfa_cloud_url.trim().is_empty() {
+                                            kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned()
+                                        } else {
+                                            state.mfa_cloud_url.clone()
+                                        };
+                                        let b = Arc::clone(&backend);
+                                        state.spawn_backend(async move {
+                                            let res = kuku_remote_backend::totp_ops::totp_verify_login(
+                                                &cloud,
+                                                mfa_token,
+                                                if use_rec { None } else { Some(raw_code.clone()) },
+                                                if use_rec { Some(raw_code) } else { None },
+                                            )
+                                            .await
+                                            .map(|login| {
+                                                let tm = if login.access_token.starts_with("ku_piv_") {
+                                                    kuku_proto::DeviceTrustMode::PivPortable
+                                                } else {
+                                                    kuku_proto::DeviceTrustMode::Trusted
+                                                };
+                                                ops::activate_logged_in_session(&b, login, Some(cloud), tm, 30)
+                                            });
+                                            LiteMsg::AccountUpdated(res)
+                                        });
+                                    }
+                                    let toggle_label = if state.mfa_use_recovery {
+                                        lang.pick("改用动态码", "Use 6-digit code")
+                                    } else {
+                                        lang.pick("使用恢复码", "Use recovery code")
+                                    };
+                                    if ui.button(toggle_label).outline().small().clicked() {
+                                        state.mfa_use_recovery = !state.mfa_use_recovery;
+                                        state.mfa_code_input.clear();
+                                    }
+                                    if ui.button(lang.pick("取消", "Cancel")).outline().small().clicked() {
+                                        state.mfa_challenge_token = None;
+                                        state.mfa_code_input.clear();
+                                        state.mfa_use_recovery = false;
+                                    }
+                                });
+                            });
+                        });
+                    }
+
                     ui.row().w_fill().gap(8).flex_wrap().children(|ui| {
                         if ui
                             .button(lang.pick("密码登录", "Sign In"))
@@ -156,7 +224,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             let email = state.email_input.clone();
                             let pwd = state.password_input.clone();
                             let name = state.display_name_input.clone();
-                            let cloud = state.cloud_url_input.clone();
+                            let cloud = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
                             let b = Arc::clone(&backend);
                             state.spawn_backend(async move {
                                 LiteMsg::AccountUpdated(
@@ -180,7 +248,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             let email = state.email_input.clone();
                             let pwd = state.password_input.clone();
                             let name = state.display_name_input.clone();
-                            let cloud = state.cloud_url_input.clone();
+                            let cloud = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
                             let b = Arc::clone(&backend);
                             state.spawn_backend(async move {
                                 LiteMsg::AccountUpdated(
@@ -201,7 +269,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .outline()
                             .clicked()
                         {
-                            let cloud = state.cloud_url_input.clone();
+                            let cloud = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
                             let b = Arc::clone(&backend);
                             state.stop_qr_poller();
                             state.spawn_backend(async move {
@@ -215,7 +283,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .outline()
                             .clicked()
                         {
-                            let cloud = state.cloud_url_input.clone();
+                            let cloud = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
                             let b = Arc::clone(&backend);
                             state.spawn_backend(async move {
                                 LiteMsg::AppSsoChallenge(
@@ -228,6 +296,13 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     .await,
                                 )
                             });
+                        }
+                        if ui
+                            .button(lang.pick("免登录？前往配置自建中继", "No Account? Self-Hosted Relay"))
+                            .outline()
+                            .clicked()
+                        {
+                            state.tab = crate::state::Tab::Relay;
                         }
                     });
 
@@ -296,7 +371,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                             .small()
                                             .clicked()
                                     {
-                                        let cloud = state.cloud_url_input.clone();
+                                        let cloud = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
                                         let b = Arc::clone(&backend);
                                         state.stop_qr_poller();
                                         state.spawn_backend(async move {

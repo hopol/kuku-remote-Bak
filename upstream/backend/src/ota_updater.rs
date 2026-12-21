@@ -59,15 +59,20 @@ pub const fn is_community_build() -> bool {
 }
 
 /// Compile-time & runtime gate enforcing User Rule #1 (Store `controller` APK disables hot-update),
-/// iOS merged `.ipa` packaging, and open-source `community-build` Split OTA isolation.
+/// iOS merged `.ipa` packaging, open-source `community-build`, and no-`cloud` Split OTA isolation.
 pub const fn is_split_ota_allowed() -> bool {
-    #[cfg(any(target_os = "ios", all(target_os = "android", not(feature = "role-agent"))))]
+    #[cfg(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent")),
+        not(feature = "cloud")
+    ))]
     {
         false
     }
     #[cfg(not(any(
         target_os = "ios",
-        all(target_os = "android", not(feature = "role-agent"))
+        all(target_os = "android", not(feature = "role-agent")),
+        not(feature = "cloud")
     )))]
     {
         !is_community_build()
@@ -147,6 +152,8 @@ struct InstalledUiMetaFile {
     version: String,
     baseline_semver: String,
     required_ipc_abi: u32,
+    #[serde(default)]
+    min_native_version: String,
     installed_at_ms: u64,
 }
 
@@ -161,6 +168,50 @@ pub fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// RAII guard for temporary staging / `.part.<uuid>` files. Removes the temporary file on drop
+/// unless explicitly disarmed after an atomic commit.
+pub(crate) struct TempFileGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl TempFileGuard {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    pub(crate) fn disarm(&mut self) -> Option<std::path::PathBuf> {
+        self.path.take()
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// Atomically replaces `dst` with `src` on the same filesystem. On Unix, POSIX `rename(2)`
+/// replaces an existing destination without an intermediate unlink gap.
+pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        std::fs::rename(src, dst).map_err(|e| format!("保存更新包失败: {e}"))
+    }
+    #[cfg(not(unix))]
+    {
+        if dst.exists() {
+            let _ = std::fs::remove_file(dst);
+        }
+        std::fs::rename(src, dst).map_err(|e| format!("保存更新包失败: {e}"))
+    }
 }
 
 /// Sweeps leftover `.old.exe`, `.staging`, and `.part.*` files/directories in `exe_dir` and
@@ -215,6 +266,17 @@ pub fn sweep_stale_ota_artifacts_in_dirs(exe_dir: Option<&Path>, data_dir: Optio
                 if name.starts_with(".staging-") && path.is_dir() {
                     let _ = std::fs::remove_dir_all(&path);
                 } else if name == "state.json.tmp" && path.is_file() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(dd) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && name.starts_with("last_ota_failure.json.tmp.")
+                    && path.is_file()
+                {
                     let _ = std::fs::remove_file(&path);
                 }
             }
@@ -491,6 +553,11 @@ pub fn report_hot_ui_boot_failure_inner(data_dir: &Path, version: &str, reason: 
         let _ = save_hot_ui_state(&root, &st);
         kuku_proto::set_active_ota_ui_version(st.active_version.clone());
         drop(_guard);
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "ota.ui_rollback",
+            &format!("rolled back broken hot_ui v{clean_v}: {reason}"),
+        );
         if let Some(restored_v) = rolled_back_to
             && prev_active_for_notice.as_deref() == Some(clean_v.as_str())
         {
@@ -501,11 +568,6 @@ pub fn report_hot_ui_boot_failure_inner(data_dir: &Path, version: &str, reason: 
                 reason,
             );
         }
-        kuku_proto::record_diag(
-            kuku_proto::DiagLevel::Warn,
-            "ota.ui_rollback",
-            &format!("rolled back broken hot_ui v{clean_v}: {reason}"),
-        );
     }
 }
 
@@ -630,11 +692,18 @@ fn rollback_state_locked(st: &mut HotUiPersistedState) {
     all(target_os = "android", not(feature = "role-agent"))
 )))]
 fn save_hot_ui_state(root: &Path, st: &HotUiPersistedState) -> Result<(), String> {
+    use std::io::Write as _;
+
     fs::create_dir_all(root).map_err(|e| format!("failed creating hot_ui dir: {e}"))?;
     let json = serde_json::to_vec_pretty(st).map_err(|e| e.to_string())?;
     let tmp = root.join("state.json.tmp");
-    fs::write(&tmp, &json).map_err(|e| format!("failed writing hot_ui state: {e}"))?;
-    fs::rename(&tmp, root.join("state.json"))
+    let mut f = fs::File::create(&tmp).map_err(|e| format!("failed writing hot_ui state: {e}"))?;
+    f.write_all(&json)
+        .and_then(|()| f.flush())
+        .and_then(|()| f.sync_data())
+        .map_err(|e| format!("failed syncing hot_ui state: {e}"))?;
+    drop(f);
+    atomic_replace_file(&tmp, &root.join("state.json"))
         .map_err(|e| format!("failed committing hot_ui state: {e}"))
 }
 
@@ -658,6 +727,8 @@ fn is_installed_ui_dir_compatible(root: &Path, ver: &str, native_ver: &str) -> b
         return false;
     };
     meta.required_ipc_abi == kuku_proto::KUKU_REMOTE_IPC_ABI
+        && (meta.min_native_version.is_empty()
+            || !kuku_proto::is_newer_semver(&meta.min_native_version, native_ver))
         && ver_dir.join("kuku-ui-entry.json").is_file()
 }
 
@@ -770,7 +841,7 @@ fn guess_mime_type(path: &str) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppUpdateProgressEvent {
     pub stage: String,
     pub version: String,
@@ -779,6 +850,482 @@ pub struct AppUpdateProgressEvent {
     pub percent: u8,
     pub speed_bps: u64,
     pub detail: String,
+    #[serde(default)]
+    pub run_id: u64,
+    #[serde(default)]
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedOtaFailure {
+    pub version: String,
+    pub stage: String,
+    pub error: String,
+    pub mirror_errors: Vec<String>,
+    pub platform_slot: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppUpdateStateView {
+    pub in_flight: bool,
+    pub run_id: u64,
+    pub latest_progress: Option<AppUpdateProgressEvent>,
+    pub last_failure: Option<PersistedOtaFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtaAcquireResult {
+    Acquired { run_id: u64 },
+    Active(Box<AppUpdateStateView>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtaProgressUpdate<'a> {
+    pub stage: &'a str,
+    pub version: &'a str,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub detail: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtaDownloadError {
+    pub message: String,
+    pub mirror_errors: Vec<String>,
+}
+
+impl std::fmt::Display for OtaDownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OtaDownloadError {}
+
+impl From<OtaDownloadError> for String {
+    fn from(value: OtaDownloadError) -> Self {
+        value.message
+    }
+}
+
+#[derive(Debug, Default)]
+struct MonotonicProgressState {
+    run_id: u64,
+    seq: u64,
+    high_water_bytes: u64,
+    high_water_total_bytes: u64,
+    high_water_percent: u8,
+    latest: Option<AppUpdateProgressEvent>,
+}
+
+impl MonotonicProgressState {
+    fn reset_for_run(&mut self, run_id: u64) {
+        self.run_id = run_id;
+        self.seq = 0;
+        self.high_water_bytes = 0;
+        self.high_water_total_bytes = 0;
+        self.high_water_percent = 0;
+        self.latest = None;
+    }
+
+    fn record(
+        &mut self,
+        stage: &str,
+        version: &str,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        speed_bps: u64,
+        detail: &str,
+    ) -> AppUpdateProgressEvent {
+        self.seq = self.seq.saturating_add(1);
+        let is_error = matches!(stage, "error" | "failed");
+        let is_terminal_ok = matches!(
+            stage,
+            "verifying" | "staging" | "applying" | "done" | "applied" | "handoff_ready"
+        );
+
+        let (dl, tot, percent) = if is_error {
+            (downloaded_bytes, total_bytes, 0u8)
+        } else if is_terminal_ok {
+            let dl = downloaded_bytes.max(self.high_water_bytes);
+            let tot = total_bytes.max(self.high_water_total_bytes).max(dl);
+            self.high_water_bytes = dl;
+            self.high_water_total_bytes = tot;
+            self.high_water_percent = 100;
+            (dl, tot, 100u8)
+        } else {
+            let dl = downloaded_bytes.max(self.high_water_bytes);
+            let mut tot = total_bytes.max(self.high_water_total_bytes);
+            if tot > 0 && dl > tot {
+                tot = dl;
+            }
+            let raw_pct = (dl.saturating_mul(100))
+                .checked_div(tot)
+                .map(|p| p.min(100) as u8)
+                .unwrap_or(0);
+            let pct = raw_pct.max(self.high_water_percent);
+            self.high_water_bytes = dl;
+            self.high_water_total_bytes = tot;
+            self.high_water_percent = pct;
+            (dl, tot, pct)
+        };
+
+        let ev = AppUpdateProgressEvent {
+            stage: stage.to_owned(),
+            version: version.to_owned(),
+            downloaded_bytes: dl,
+            total_bytes: tot,
+            percent,
+            speed_bps,
+            detail: detail.to_owned(),
+            run_id: self.run_id,
+            seq: self.seq,
+        };
+        self.latest = Some(ev.clone());
+        ev
+    }
+}
+
+/// Thread-safe monotonic progress tracker for a single OTA run (`(run_id, seq)` + high-water
+/// byte/percentage clamping across parallel workers and mirror failovers).
+pub struct MonotonicProgressTracker {
+    state: std::sync::Mutex<MonotonicProgressState>,
+}
+
+impl MonotonicProgressTracker {
+    pub fn new(run_id: u64) -> Self {
+        Self {
+            state: std::sync::Mutex::new(MonotonicProgressState {
+                run_id,
+                ..MonotonicProgressState::default()
+            }),
+        }
+    }
+
+    pub fn run_id(&self) -> u64 {
+        self.state.lock().map(|g| g.run_id).unwrap_or(0)
+    }
+
+    pub fn record(
+        &self,
+        stage: &str,
+        version: &str,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        speed_bps: u64,
+        detail: &str,
+    ) -> AppUpdateProgressEvent {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.record(stage, version, downloaded_bytes, total_bytes, speed_bps, detail)
+    }
+
+    pub fn latest(&self) -> Option<AppUpdateProgressEvent> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .latest
+            .clone()
+    }
+}
+
+#[derive(Debug, Default)]
+struct OtaCoordinatorInner {
+    in_flight: bool,
+    current_run_id: u64,
+    tracker: MonotonicProgressState,
+    fallback_seq: u64,
+    last_mirror_errors: Vec<String>,
+}
+
+/// Process-wide single-flight coordinator for self-update runs, monotonic progress emission, and
+/// shared status inspection (`get_app_update_state`).
+pub struct OtaUpdateCoordinator {
+    state: std::sync::Mutex<OtaCoordinatorInner>,
+    emit_lock: std::sync::Mutex<()>,
+}
+
+static GLOBAL_OTA_COORDINATOR: std::sync::OnceLock<OtaUpdateCoordinator> =
+    std::sync::OnceLock::new();
+static LAST_OTA_FAILURE_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl Default for OtaUpdateCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OtaUpdateCoordinator {
+    pub fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(OtaCoordinatorInner::default()),
+            emit_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn global() -> &'static Self {
+        GLOBAL_OTA_COORDINATOR.get_or_init(Self::new)
+    }
+
+    pub fn acquire_or_active(&self, app_data_dir: Option<&Path>) -> OtaAcquireResult {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.in_flight {
+            let view = AppUpdateStateView {
+                in_flight: true,
+                run_id: guard.current_run_id,
+                latest_progress: guard.tracker.latest.clone(),
+                last_failure: app_data_dir.and_then(load_last_ota_failure),
+            };
+            return OtaAcquireResult::Active(Box::new(view));
+        }
+        guard.in_flight = true;
+        guard.current_run_id = guard.current_run_id.saturating_add(1).max(1);
+        let run_id = guard.current_run_id;
+        guard.tracker.reset_for_run(run_id);
+        guard.last_mirror_errors.clear();
+        OtaAcquireResult::Acquired { run_id }
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .in_flight
+    }
+
+    pub fn active_run_id(&self) -> Option<u64> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.in_flight {
+            Some(guard.current_run_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn record_mirror_errors(&self, expected_run_id: Option<u64>, errors: Vec<String>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(req_id) = expected_run_id
+            && guard.current_run_id != req_id
+        {
+            return;
+        }
+        guard.last_mirror_errors = errors;
+    }
+
+    pub fn last_mirror_errors(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_mirror_errors
+            .clone()
+    }
+
+    pub fn emit_progress(
+        &self,
+        ui: Option<&dyn crate::ui_port::UiPort>,
+        expected_run_id: Option<u64>,
+        update: OtaProgressUpdate<'_>,
+    ) -> Option<AppUpdateProgressEvent> {
+        let _emit_guard = self
+            .emit_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let payload = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(req_id) = expected_run_id {
+                if !guard.in_flight || guard.current_run_id != req_id {
+                    return None;
+                }
+                guard.tracker.record(
+                    update.stage,
+                    update.version,
+                    update.downloaded_bytes,
+                    update.total_bytes,
+                    update.speed_bps,
+                    update.detail,
+                )
+            } else if guard.in_flight {
+                guard.tracker.record(
+                    update.stage,
+                    update.version,
+                    update.downloaded_bytes,
+                    update.total_bytes,
+                    update.speed_bps,
+                    update.detail,
+                )
+            } else {
+                guard.fallback_seq = guard.fallback_seq.saturating_add(1);
+                let percent = if matches!(
+                    update.stage,
+                    "verifying" | "staging" | "applying" | "done" | "applied" | "handoff_ready"
+                ) {
+                    100u8
+                } else if matches!(update.stage, "error" | "failed") {
+                    0u8
+                } else {
+                    (update.downloaded_bytes.saturating_mul(100))
+                        .checked_div(update.total_bytes)
+                        .map(|p| p.min(100) as u8)
+                        .unwrap_or(0)
+                };
+                let ev = AppUpdateProgressEvent {
+                    stage: update.stage.to_owned(),
+                    version: update.version.to_owned(),
+                    downloaded_bytes: update.downloaded_bytes,
+                    total_bytes: update.total_bytes,
+                    percent,
+                    speed_bps: update.speed_bps,
+                    detail: update.detail.to_owned(),
+                    run_id: 0,
+                    seq: guard.fallback_seq,
+                };
+                if guard.current_run_id == 0 {
+                    guard.tracker.latest = Some(ev.clone());
+                }
+                ev
+            }
+        };
+        if let Some(handle) = ui {
+            handle.emit_json(
+                "app-update-progress",
+                serde_json::to_value(&payload).unwrap_or_default(),
+            );
+        }
+        Some(payload)
+    }
+
+    pub fn get_app_update_state(&self, app_data_dir: Option<&Path>) -> AppUpdateStateView {
+        let (in_flight, run_id, latest_progress) = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard.in_flight,
+                guard.current_run_id,
+                guard.tracker.latest.clone(),
+            )
+        };
+        AppUpdateStateView {
+            in_flight,
+            run_id,
+            latest_progress,
+            last_failure: app_data_dir.and_then(load_last_ota_failure),
+        }
+    }
+
+    pub fn finish_run(
+        &self,
+        run_id: u64,
+        app_data_dir: Option<&Path>,
+        failure: Option<&PersistedOtaFailure>,
+    ) {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !guard.in_flight || guard.current_run_id != run_id {
+                return;
+            }
+            guard.in_flight = false;
+        }
+        if let Some(dir) = app_data_dir {
+            if let Some(f) = failure {
+                let _ = persist_last_ota_failure(dir, f);
+            } else {
+                let _ = clear_last_ota_failure(dir);
+            }
+        }
+    }
+}
+
+pub fn ota_update_coordinator() -> &'static OtaUpdateCoordinator {
+    OtaUpdateCoordinator::global()
+}
+
+pub fn acquire_ota_update_run(app_data_dir: Option<&Path>) -> OtaAcquireResult {
+    OtaUpdateCoordinator::global().acquire_or_active(app_data_dir)
+}
+
+pub fn get_app_update_state(app_data_dir: Option<&Path>) -> AppUpdateStateView {
+    OtaUpdateCoordinator::global().get_app_update_state(app_data_dir)
+}
+
+pub fn finish_ota_update_run(
+    run_id: u64,
+    app_data_dir: Option<&Path>,
+    failure: Option<&PersistedOtaFailure>,
+) {
+    OtaUpdateCoordinator::global().finish_run(run_id, app_data_dir, failure);
+}
+
+pub fn last_ota_failure_path(app_data_dir: &Path) -> std::path::PathBuf {
+    app_data_dir.join("last_ota_failure.json")
+}
+
+pub fn persist_last_ota_failure(
+    app_data_dir: &Path,
+    failure: &PersistedOtaFailure,
+) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let _guard = LAST_OTA_FAILURE_FILE_LOCK.lock().ok();
+    std::fs::create_dir_all(app_data_dir)
+        .map_err(|e| format!("failed creating OTA state directory: {e}"))?;
+    let target = last_ota_failure_path(app_data_dir);
+    let tmp = app_data_dir.join(format!(
+        "last_ota_failure.json.tmp.{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut tmp_guard = TempFileGuard::new(tmp);
+    let json = serde_json::to_vec_pretty(failure)
+        .map_err(|e| format!("failed serializing OTA failure payload: {e}"))?;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(tmp_guard.path())
+            .map_err(|e| format!("failed creating temp OTA failure file: {e}"))?;
+        f.write_all(&json)
+            .and_then(|()| f.flush())
+            .and_then(|()| f.sync_data())
+            .map_err(|e| format!("failed syncing temp OTA failure file: {e}"))?;
+    }
+    atomic_replace_file(tmp_guard.path(), &target)?;
+    tmp_guard.disarm();
+    Ok(())
+}
+
+pub fn load_last_ota_failure(app_data_dir: &Path) -> Option<PersistedOtaFailure> {
+    let _guard = LAST_OTA_FAILURE_FILE_LOCK.lock().ok();
+    let raw = std::fs::read_to_string(last_ota_failure_path(app_data_dir)).ok()?;
+    serde_json::from_str::<PersistedOtaFailure>(&raw).ok()
+}
+
+pub fn clear_last_ota_failure(app_data_dir: &Path) -> Result<(), String> {
+    let _guard = LAST_OTA_FAILURE_FILE_LOCK.lock().ok();
+    match std::fs::remove_file(last_ota_failure_path(app_data_dir)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed clearing last OTA failure file: {e}")),
+    }
 }
 
 pub fn emit_app_update_progress(
@@ -790,30 +1337,125 @@ pub fn emit_app_update_progress(
     speed_bps: u64,
     detail: &str,
 ) {
-    let Some(handle) = ui else {
+    if ui.is_none() {
         return;
-    };
-    let percent = if matches!(stage, "verifying" | "applying" | "done") {
-        100u8
-    } else {
-        (downloaded_bytes.saturating_mul(100))
-            .checked_div(total_bytes)
-            .map(|p| p.min(100) as u8)
-            .unwrap_or(0)
-    };
-    let payload = AppUpdateProgressEvent {
-        stage: stage.to_owned(),
-        version: version.to_owned(),
-        downloaded_bytes,
-        total_bytes,
-        percent,
-        speed_bps,
-        detail: detail.to_owned(),
-    };
-    handle.emit_json(
-        "app-update-progress",
-        serde_json::to_value(&payload).unwrap_or_default(),
+    }
+    let _ = OtaUpdateCoordinator::global().emit_progress(
+        ui,
+        None,
+        OtaProgressUpdate {
+            stage,
+            version,
+            downloaded_bytes,
+            total_bytes,
+            speed_bps,
+            detail,
+        },
     );
+}
+
+pub fn emit_app_update_progress_for_run(
+    ui: Option<&dyn crate::ui_port::UiPort>,
+    run_id: u64,
+    update: OtaProgressUpdate<'_>,
+) -> Option<AppUpdateProgressEvent> {
+    OtaUpdateCoordinator::global().emit_progress(ui, Some(run_id), update)
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn html_references_script_src(html: &str, clean_js: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel_start) = lower[search_from..].find("<script") {
+        let tag_start = search_from + rel_start;
+        let Some(rel_end) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + rel_end;
+        let tag_orig = &html[tag_start..=tag_end];
+        let tag_lower = &lower[tag_start..=tag_end];
+        let mut attr_search = 0usize;
+        while let Some(src_rel) = tag_lower[attr_search..].find("src") {
+            let src_idx = attr_search + src_rel;
+            let prev_ok =
+                src_idx == 0 || tag_lower.as_bytes()[src_idx - 1].is_ascii_whitespace();
+            let mut cursor = src_idx + 3;
+            while cursor < tag_lower.len() && tag_lower.as_bytes()[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if prev_ok && tag_lower.as_bytes().get(cursor) == Some(&b'=') {
+                cursor += 1;
+                while cursor < tag_lower.len()
+                    && tag_lower.as_bytes()[cursor].is_ascii_whitespace()
+                {
+                    cursor += 1;
+                }
+                if let Some(&quote) = tag_orig.as_bytes().get(cursor)
+                    && (quote == b'"' || quote == b'\'')
+                {
+                    let val_start = cursor + 1;
+                    if let Some(val_rel_end) = tag_orig[val_start..].find(quote as char) {
+                        let raw_val = &tag_orig[val_start..val_start + val_rel_end];
+                        let stripped = raw_val
+                            .split(['?', '#'])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .trim_start_matches("./")
+                            .trim_start_matches('/');
+                        if stripped == clean_js {
+                            return true;
+                        }
+                    }
+                }
+            }
+            attr_search = src_idx + 3;
+        }
+        search_from = tag_end + 1;
+    }
+    false
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn validate_staged_ui_entry_script(staging_dir: &Path, clean_js: &str) -> Result<(), String> {
+    if clean_js.is_empty() {
+        return Err("前端热更包入口脚本缺失".into());
+    }
+    if clean_js.starts_with('/') || clean_js.contains("..") {
+        return Err("前端热更包入口脚本路径非法".into());
+    }
+    let script_path = staging_dir.join(clean_js);
+    if !script_path.is_file() {
+        return Err("前端热更包入口脚本缺失".into());
+    }
+    let index_html_path = staging_dir.join("index.html");
+    if index_html_path.is_file()
+        && let Ok(index_html) = fs::read_to_string(&index_html_path)
+        && html_references_script_src(&index_html, clean_js)
+    {
+        return Err("前端热更包入口清单错指 index.html 引导脚本".into());
+    }
+    let bytes =
+        fs::read(&script_path).map_err(|e| format!("读取前端热更包入口脚本失败: {e}"))?;
+    let script_text = String::from_utf8_lossy(&bytes);
+    if script_text.contains("get_hot_ui_boot_descriptor") {
+        return Err(
+            "前端热更包入口脚本包含引导死循环标记 (get_hot_ui_boot_descriptor)".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Pure-Rust safe `.tar.gz` extractor for `UI OTA` bundles (zero external `tar` dependency, strict
@@ -1208,17 +1850,123 @@ fn build_ota_http_client(no_proxy: bool) -> Result<reqwest::Client, String> {
         all(target_os = "android", not(feature = "role-agent"))
     ))
 ))]
+#[derive(Default)]
+struct MonotonicDownloadState {
+    high_water_bytes: u64,
+    high_water_total: u64,
+    high_water_pct: u8,
+    last_emit_at: Option<std::time::Instant>,
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+struct MonotonicDownloadReporter {
+    cb: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+    state: std::sync::Mutex<MonotonicDownloadState>,
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+impl MonotonicDownloadReporter {
+    fn new(cb: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync>) -> Self {
+        Self {
+            cb,
+            state: std::sync::Mutex::new(MonotonicDownloadState::default()),
+        }
+    }
+
+    fn report_initial_or_preserve(&self, total: u64) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.high_water_total = st.high_water_total.max(total);
+        if st.high_water_bytes == 0 {
+            let tot = st.high_water_total;
+            st.last_emit_at = Some(std::time::Instant::now());
+            (self.cb)(0, tot, 0);
+        }
+    }
+
+    fn report_throttled(&self, downloaded: u64, total: u64, speed_bps: u64, min_interval_ms: u64) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = std::time::Instant::now();
+        if min_interval_ms > 0
+            && let Some(prev) = st.last_emit_at
+            && now.duration_since(prev).as_millis() < u128::from(min_interval_ms)
+        {
+            return;
+        }
+        let dl = downloaded.max(st.high_water_bytes);
+        let mut tot = total.max(st.high_water_total);
+        if tot > 0 && dl > tot {
+            tot = dl;
+        }
+        let raw_pct = (dl.saturating_mul(100))
+            .checked_div(tot)
+            .map(|p| p.min(100) as u8)
+            .unwrap_or(0);
+        st.high_water_bytes = dl;
+        st.high_water_total = tot;
+        st.high_water_pct = raw_pct.max(st.high_water_pct);
+        st.last_emit_at = Some(now);
+        (self.cb)(dl, tot, speed_bps);
+    }
+
+    fn report_final(&self, downloaded: u64, total: u64, speed_bps: u64) {
+        self.report_throttled(downloaded, total, speed_bps, 0);
+    }
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn summarize_url_for_diag(url: &str) -> &str {
+    url.trim().split(['?', '#']).next().unwrap_or("")
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
 async fn download_ota_parallel_ranges(
     client: &reqwest::Client,
     url: &str,
     total_bytes: u64,
     tmp_path: &Path,
-    on_progress: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+    fast_failover: bool,
+    reporter: std::sync::Arc<MonotonicDownloadReporter>,
 ) -> Result<(), String> {
     const RANGE_CHUNK_BYTES: u64 = 1_572_864; // 1.5 MiB dynamic work-queue chunks
     const MAX_RANGE_WORKERS: u64 = 6;
-    const MAX_CHUNK_ATTEMPTS: u32 = 3;
     const FLUSH_CHUNK_BYTES: usize = 256 * 1024;
+    const FAST_FAILOVER_MIN_BPS: u64 = 48 * 1024;
+    let max_chunk_attempts: u32 = if fast_failover { 2 } else { 3 };
+    let chunk_req_timeout = if fast_failover {
+        std::time::Duration::from_secs(10)
+    } else {
+        std::time::Duration::from_secs(20)
+    };
 
     let tmp_init = tmp_path.to_path_buf();
     let shared_file =
@@ -1236,13 +1984,11 @@ async fn download_ota_parallel_ranges(
         .await
         .map_err(|e| format!("预分配任务异常: {e}"))??;
 
-    on_progress(0, total_bytes, 0);
+    reporter.report_initial_or_preserve(total_bytes);
     let chunk_count = total_bytes.div_ceil(RANGE_CHUNK_BYTES).max(1);
     let worker_count = chunk_count.min(MAX_RANGE_WORKERS);
     let next_chunk_idx = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let downloaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let max_reported_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let last_emit_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let direct_client = build_ota_http_client(true).ok();
     let started = std::time::Instant::now();
 
@@ -1254,9 +2000,7 @@ async fn download_ota_parallel_ranges(
         let file_ref = std::sync::Arc::clone(&shared_file);
         let next_idx_ref = std::sync::Arc::clone(&next_chunk_idx);
         let dl_ref = std::sync::Arc::clone(&downloaded);
-        let max_rep_ref = std::sync::Arc::clone(&max_reported_bytes);
-        let emit_ref = std::sync::Arc::clone(&last_emit_ms);
-        let prog_cb = std::sync::Arc::clone(&on_progress);
+        let rep_ref = std::sync::Arc::clone(&reporter);
 
         workers.spawn(async move {
             loop {
@@ -1273,7 +2017,7 @@ async fn download_ota_parallel_ranges(
 
                 let mut last_err = String::new();
                 let mut chunk_ok = false;
-                for attempt in 0..MAX_CHUNK_ATTEMPTS {
+                for attempt in 0..max_chunk_attempts {
                     if attempt > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(
                             250 * u64::from(attempt),
@@ -1288,7 +2032,7 @@ async fn download_ota_parallel_ranges(
                     let mut attempt_added = 0u64;
                     let attempt_res: Result<(), String> = async {
                         let mut resp = tokio::time::timeout(
-                            std::time::Duration::from_secs(20),
+                            chunk_req_timeout,
                             active_cli
                                 .get(&target_url)
                                 .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
@@ -1326,28 +2070,23 @@ async fn download_ota_parallel_ranges(
                                 .fetch_add(c_len, std::sync::atomic::Ordering::Relaxed)
                                 .saturating_add(c_len)
                                 .min(total_bytes);
-                            let reported = max_rep_ref
-                                .fetch_max(cur_dl, std::sync::atomic::Ordering::Relaxed)
-                                .max(cur_dl);
 
                             let elapsed_ms = started.elapsed().as_millis() as u64;
-                            let prev_ms = emit_ref.load(std::sync::atomic::Ordering::Relaxed);
-                            if elapsed_ms.saturating_sub(prev_ms) >= 80
-                                && emit_ref
-                                    .compare_exchange(
-                                        prev_ms,
-                                        elapsed_ms,
-                                        std::sync::atomic::Ordering::SeqCst,
-                                        std::sync::atomic::Ordering::Relaxed,
-                                    )
-                                    .is_ok()
+                            if fast_failover
+                                && elapsed_ms >= 5_000
+                                && total_bytes > 256 * 1024
+                                && cur_dl < total_bytes
                             {
-                                let speed_bps = reported
-                                    .saturating_mul(1000)
-                                    .checked_div(elapsed_ms)
-                                    .unwrap_or(0);
-                                prog_cb(reported, total_bytes, speed_bps);
+                                let avg_bps = cur_dl.saturating_mul(1000) / elapsed_ms.max(1);
+                                if avg_bps < FAST_FAILOVER_MIN_BPS {
+                                    return Err("镜像源吞吐率过低，正在自动切换加速源".into());
+                                }
                             }
+                            let speed_bps = cur_dl
+                                .saturating_mul(1000)
+                                .checked_div(elapsed_ms)
+                                .unwrap_or(0);
+                            rep_ref.report_throttled(cur_dl, total_bytes, speed_bps, 80);
 
                             if buf.len() >= FLUSH_CHUNK_BYTES {
                                 let to_write = std::mem::replace(
@@ -1439,14 +2178,16 @@ async fn download_ota_parallel_ranges(
     }
 
     tokio::task::spawn_blocking(move || {
-        let _ = shared_file.sync_data();
+        shared_file
+            .sync_data()
+            .map_err(|e| format!("同步更新包磁盘缓存失败: {e}"))
     })
     .await
-    .map_err(|e| format!("同步更新包磁盘缓存失败: {e}"))?;
+    .map_err(|e| format!("同步更新包磁盘缓存任务异常: {e}"))??;
 
     let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
     let final_speed = total_bytes.saturating_mul(1000) / elapsed_ms;
-    on_progress(total_bytes, total_bytes, final_speed);
+    reporter.report_final(total_bytes, total_bytes, final_speed);
     Ok(())
 }
 
@@ -1461,12 +2202,14 @@ async fn stream_ota_single_response_to_file(
     mut resp: reqwest::Response,
     tmp_path: &Path,
     expected_sha256: &str,
-    on_progress: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+    fast_failover: bool,
+    reporter: std::sync::Arc<MonotonicDownloadReporter>,
 ) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     use std::io::Write as _;
 
     const FLUSH_CHUNK_BYTES: usize = 256 * 1024;
+    const FAST_FAILOVER_MIN_BPS: u64 = 48 * 1024;
     let total_bytes = resp.content_length().unwrap_or(0);
     let tmp_init = tmp_path.to_path_buf();
     let writer = tokio::task::spawn_blocking(
@@ -1483,12 +2226,11 @@ async fn stream_ota_single_response_to_file(
     .await
     .map_err(|e| format!("创建文件线程异常: {e}"))??;
 
-    on_progress(0, total_bytes, 0);
+    reporter.report_initial_or_preserve(total_bytes);
     let mut sha_ctx = Sha256::new();
     let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536);
     let mut downloaded = 0u64;
     let started = std::time::Instant::now();
-    let mut last_emit_ms = 0u64;
 
     while let Some(chunk) = resp
         .chunk()
@@ -1503,14 +2245,17 @@ async fn stream_ota_single_response_to_file(
         buf.extend_from_slice(&chunk);
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        if elapsed_ms.saturating_sub(last_emit_ms) >= 80 {
-            last_emit_ms = elapsed_ms;
-            let speed_bps = downloaded
-                .saturating_mul(1000)
-                .checked_div(elapsed_ms)
-                .unwrap_or(0);
-            on_progress(downloaded, total_bytes.max(downloaded), speed_bps);
+        if fast_failover && elapsed_ms >= 5_000 && total_bytes > 256 * 1024 {
+            let avg_bps = downloaded.saturating_mul(1000) / elapsed_ms.max(1);
+            if avg_bps < FAST_FAILOVER_MIN_BPS {
+                return Err("镜像源吞吐率过低，正在自动切换加速源".into());
+            }
         }
+        let speed_bps = downloaded
+            .saturating_mul(1000)
+            .checked_div(elapsed_ms)
+            .unwrap_or(0);
+        reporter.report_throttled(downloaded, total_bytes.max(downloaded), speed_bps, 80);
 
         if buf.len() >= FLUSH_CHUNK_BYTES {
             let to_write =
@@ -1528,19 +2273,24 @@ async fn stream_ota_single_response_to_file(
         }
     }
 
-    if !buf.is_empty() {
+    {
         let w_ref = std::sync::Arc::clone(&writer);
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let mut g = w_ref
                 .lock()
                 .map_err(|_| "文件写入互斥锁异常".to_owned())?;
-            g.write_all(&buf)
-                .and_then(|_| g.flush())
-                .map_err(|e| format!("刷新更新包缓存失败: {e}"))
+            if !buf.is_empty() {
+                g.write_all(&buf)
+                    .map_err(|e| format!("写入更新包尾块失败: {e}"))?;
+            }
+            g.flush()
+                .and_then(|()| g.sync_data())
+                .map_err(|e| format!("刷新更新包磁盘缓存失败: {e}"))
         })
         .await
         .map_err(|e| format!("尾块落盘线程异常: {e}"))??;
     }
+    drop(writer);
 
     if downloaded < 128 {
         return Err("下载的更新包体积异常过小".into());
@@ -1553,7 +2303,7 @@ async fn stream_ota_single_response_to_file(
     }
     let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
     let final_speed = downloaded.saturating_mul(1000) / elapsed_ms;
-    on_progress(downloaded, downloaded, final_speed);
+    reporter.report_final(downloaded, downloaded, final_speed);
     Ok(())
 }
 
@@ -1578,15 +2328,181 @@ pub async fn download_verified_ota_artifact_with_progress<F>(
 where
     F: Fn(u64, u64, u64) + Send + Sync + 'static,
 {
-    let progress_cb: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync> =
-        std::sync::Arc::new(on_progress);
-    Box::pin(download_verified_ota_artifact_unboxed(
+    download_verified_ota_artifact_candidates_with_progress(
+        &[],
         download_url,
         expected_sha256,
         dest_path,
-        progress_cb,
-    ))
+        on_progress,
+    )
     .await
+}
+
+/// Multi-mirror failover downloader (`GitHub Releases -> Cloudflare R2 -> Signaling Server`), returning
+/// structured per-mirror failure details on exhaustion.
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+pub async fn download_verified_ota_artifact_candidates_detailed<F>(
+    candidate_urls: &[String],
+    fallback_url: &str,
+    expected_sha256: &str,
+    dest_path: &Path,
+    on_progress: F,
+) -> Result<std::path::PathBuf, OtaDownloadError>
+where
+    F: Fn(u64, u64, u64) + Send + Sync + 'static,
+{
+    let reporter = std::sync::Arc::new(MonotonicDownloadReporter::new(std::sync::Arc::new(
+        on_progress,
+    )));
+    let mut ordered: Vec<String> = Vec::new();
+    for raw in candidate_urls
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(fallback_url))
+    {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if !ordered.iter().any(|u| u == clean) {
+            ordered.push(clean.to_owned());
+        }
+    }
+    if ordered.is_empty() {
+        let msg = "更新安装包缺少可用的 HTTPS 下载地址".to_owned();
+        kuku_proto::record_diag(kuku_proto::DiagLevel::Error, "ota.download_failed", &msg);
+        return Err(OtaDownloadError {
+            message: msg,
+            mirror_errors: vec!["no download URL candidates configured".to_owned()],
+        });
+    }
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if dest_path.is_file() && expected.len() == 64 {
+        let existing_path = dest_path.to_path_buf();
+        if let Ok(Ok((hex, size))) =
+            tokio::task::spawn_blocking(move || compute_file_sha256_streaming(&existing_path)).await
+            && hex == expected
+            && size >= 128
+        {
+            reporter.report_final(size, size, 0);
+            return Ok(dest_path.to_path_buf());
+        }
+    }
+    let mut last_err = String::new();
+    let mut mirror_errors: Vec<String> = Vec::with_capacity(ordered.len());
+    let total_candidates = ordered.len();
+    for (idx, url) in ordered.into_iter().enumerate() {
+        let fast_failover = idx + 1 < total_candidates;
+        match Box::pin(download_verified_ota_artifact_unboxed(
+            &url,
+            &expected,
+            dest_path,
+            fast_failover,
+            std::sync::Arc::clone(&reporter),
+        ))
+        .await
+        {
+            Ok(p) => return Ok(p),
+            Err(err) => {
+                let url_summary = summarize_url_for_diag(&url);
+                mirror_errors.push(format!(
+                    "mirror #{}/{} ({url_summary}): {err}",
+                    idx + 1,
+                    total_candidates
+                ));
+                if fast_failover {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "ota.mirror_failover",
+                        &format!(
+                            "mirror #{}/{} ({url_summary}) failed ({err}), switching to candidate #{}",
+                            idx + 1,
+                            total_candidates,
+                            idx + 2,
+                        ),
+                    );
+                } else {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Error,
+                        "ota.download_failed",
+                        &format!(
+                            "final mirror #{}/{} ({url_summary}) failed ({err}); all {} mirror(s) exhausted",
+                            idx + 1,
+                            total_candidates,
+                            total_candidates,
+                        ),
+                    );
+                }
+                last_err = err;
+            }
+        }
+    }
+    OtaUpdateCoordinator::global().record_mirror_errors(None, mirror_errors.clone());
+    Err(OtaDownloadError {
+        message: last_err,
+        mirror_errors,
+    })
+}
+
+/// Multi-mirror failover downloader (`GitHub Releases -> Cloudflare R2 -> Signaling Server`).
+/// Non-final mirrors use fast failover timeouts (`2.8s` probe, `8s` GET, `< 48 KB/s` early abort)
+/// and silently fall through to the next verified mirror on timeout, HTTP error, or checksum mismatch.
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+pub async fn download_verified_ota_artifact_candidates_with_progress<F>(
+    candidate_urls: &[String],
+    fallback_url: &str,
+    expected_sha256: &str,
+    dest_path: &Path,
+    on_progress: F,
+) -> Result<std::path::PathBuf, String>
+where
+    F: Fn(u64, u64, u64) + Send + Sync + 'static,
+{
+    download_verified_ota_artifact_candidates_detailed(
+        candidate_urls,
+        fallback_url,
+        expected_sha256,
+        dest_path,
+        on_progress,
+    )
+    .await
+    .map_err(|e| e.message)
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn prefer_single_stream_full_get_for_cdn(url: &str) -> bool {
+    let clean = url.trim();
+    let Some(rest) = clean.strip_prefix("https://") else {
+        return false;
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !(host.is_empty()
+        || host == "downloads.kukuvm.com"
+        || host == "github.com"
+        || host.ends_with(".githubusercontent.com"))
 }
 
 #[cfg(any(
@@ -1600,7 +2516,8 @@ async fn download_verified_ota_artifact_unboxed(
     download_url: &str,
     expected_sha256: &str,
     dest_path: &Path,
-    on_progress: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+    fast_failover: bool,
+    reporter: std::sync::Arc<MonotonicDownloadReporter>,
 ) -> Result<std::path::PathBuf, String> {
     const PARALLEL_RANGE_MIN_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -1622,154 +2539,267 @@ async fn download_verified_ota_artifact_unboxed(
             && hex == expected
             && size >= 128
         {
-            on_progress(size, size, 0);
+            reporter.report_final(size, size, 0);
             return Ok(dest_path.to_path_buf());
         }
     }
 
     let tmp_path = dest_path.with_extension(format!("part.{}", uuid::Uuid::new_v4().simple()));
-    on_progress(0, 0, 0);
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    reporter.report_initial_or_preserve(0);
     let primary_client = build_ota_http_client(false)?;
-
-    // Probe 1-byte Range (`bytes=0-0`); if system proxy hangs, fails, or returns 5xx (`500/502/503`),
-    // transparently retry `no_proxy()` (`direct`).
-    let (dl_client, probe_resp_opt) = match tokio::time::timeout(
-        std::time::Duration::from_millis(4_500),
-        primary_client
-            .get(clean_url)
-            .header(reqwest::header::RANGE, "bytes=0-0")
-            .send(),
-    )
-    .await
-    {
-        Ok(Ok(r)) if !r.status().is_server_error() => (primary_client, Some(r)),
-        _ => {
-            let direct = build_ota_http_client(true)?;
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(6_000),
-                direct
-                    .get(clean_url)
-                    .header(reqwest::header::RANGE, "bytes=0-0")
-                    .send(),
-            )
-            .await
-            {
-                Ok(Ok(r)) => (direct, Some(r)),
-                _ => (direct, None),
-            }
-        }
+    let probe_proxy_timeout = if fast_failover {
+        std::time::Duration::from_millis(2_800)
+    } else {
+        std::time::Duration::from_millis(4_500)
+    };
+    let probe_direct_timeout = if fast_failover {
+        std::time::Duration::from_millis(2_800)
+    } else {
+        std::time::Duration::from_millis(6_000)
+    };
+    let single_primary_timeout = if fast_failover {
+        std::time::Duration::from_secs(8)
+    } else {
+        std::time::Duration::from_secs(20)
+    };
+    let single_direct_timeout = if fast_failover {
+        std::time::Duration::from_secs(8)
+    } else {
+        std::time::Duration::from_secs(25)
     };
 
     let mut resolved_url = clean_url.to_owned();
     let mut reusable_full_200: Option<reqwest::Response> = None;
     let mut parallel_total_opt: Option<u64> = None;
 
-    if let Some(probe_resp) = probe_resp_opt {
-        resolved_url = probe_resp.url().as_str().to_owned();
-        let status = probe_resp.status();
-        if status == reqwest::StatusCode::PARTIAL_CONTENT {
-            let accept_ranges_ok = response_supports_byte_ranges(probe_resp.headers());
-            let total_opt = probe_resp
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_total_len);
-            if accept_ranges_ok {
-                parallel_total_opt = total_opt.filter(|&t| t >= PARALLEL_RANGE_MIN_BYTES);
-            }
-            // Drop the 1-byte `206` probe body before either parallel Range or full single-stream GET
-            drop(probe_resp);
-        } else if status == reqwest::StatusCode::OK {
-            // CDN/proxy ignored `Range: bytes=0-0` and returned `200 OK` with full body: stream it directly!
-            reusable_full_200 = Some(probe_resp);
-        } else if status == reqwest::StatusCode::NOT_FOUND
-            || status == reqwest::StatusCode::FORBIDDEN
-            || status == reqwest::StatusCode::UNAUTHORIZED
-        {
-            return Err(format!("下载更新包返回 HTTP {status}"));
-        }
-        // Any other status (e.g. 400 / 416 / 501 from a proxy rejecting `Range`) falls back to clean single-stream GET!
-    }
-
-    if let Some(total_bytes) = parallel_total_opt {
-        match download_ota_parallel_ranges(
-            &dl_client,
-            &resolved_url,
-            total_bytes,
-            &tmp_path,
-            std::sync::Arc::clone(&on_progress),
+    if prefer_single_stream_full_get_for_cdn(clean_url) {
+        // Custom CDN / R2 edges cache full objects on free plans and charge per Class B op;
+        // use 1 single full-stream GET instead of 1 + 25 Range requests.
+        let single_resp = match tokio::time::timeout(
+            probe_proxy_timeout,
+            primary_client.get(clean_url).send(),
         )
         .await
         {
-            Ok(()) => {
-                let verify_path = tmp_path.clone();
-                let (actual_hex, written_len) =
-                    tokio::task::spawn_blocking(move || compute_file_sha256_streaming(&verify_path))
-                        .await
-                        .map_err(|e| format!("校验线程异常: {e}"))??;
-                if written_len >= 128 && (expected.len() != 64 || actual_hex == expected) {
-                    if dest_path.exists() {
-                        let _ = std::fs::remove_file(dest_path);
-                    }
-                    std::fs::rename(&tmp_path, dest_path).map_err(|e| {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        format!("保存更新包失败: {e}")
-                    })?;
-                    return Ok(dest_path.to_path_buf());
+            Ok(Ok(r)) if !r.status().is_server_error() => Some(r),
+            _ => {
+                let direct = build_ota_http_client(true)?;
+                match tokio::time::timeout(probe_direct_timeout, direct.get(clean_url).send()).await {
+                    Ok(Ok(r)) => Some(r),
+                    _ => None,
                 }
-                let _ = std::fs::remove_file(&tmp_path);
             }
-            Err(_) => {
-                // Gracefully fall back to single-stream download if a CDN edge returned 200 OK or dropped a sub-range!
-                let _ = std::fs::remove_file(&tmp_path);
+        };
+        if let Some(resp) = single_resp {
+            resolved_url = resp.url().as_str().to_owned();
+            let st = resp.status();
+            if st.is_success() {
+                reusable_full_200 = Some(resp);
+            } else if st == reqwest::StatusCode::NOT_FOUND
+                || st == reqwest::StatusCode::FORBIDDEN
+                || st == reqwest::StatusCode::UNAUTHORIZED
+            {
+                let msg = format!("下载更新包返回 HTTP {st}");
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "ota.http_rejected",
+                    &format!("{} -> {msg}", summarize_url_for_diag(clean_url)),
+                );
+                return Err(msg);
+            }
+        }
+    } else {
+        // Probe 1-byte Range (`bytes=0-0`); if system proxy hangs, fails, or returns 5xx (`500/502/503`),
+        // transparently retry `no_proxy()` (`direct`).
+        let (dl_client, probe_resp_opt) = match tokio::time::timeout(
+            probe_proxy_timeout,
+            primary_client
+                .get(clean_url)
+                .header(reqwest::header::RANGE, "bytes=0-0")
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) if !r.status().is_server_error() => (primary_client, Some(r)),
+            _ => {
+                let direct = build_ota_http_client(true)?;
+                match tokio::time::timeout(
+                    probe_direct_timeout,
+                    direct
+                        .get(clean_url)
+                        .header(reqwest::header::RANGE, "bytes=0-0")
+                        .send(),
+                )
+                .await
+                {
+                    Ok(Ok(r)) => (direct, Some(r)),
+                    _ => (direct, None),
+                }
+            }
+        };
+
+        if let Some(probe_resp) = probe_resp_opt {
+            resolved_url = probe_resp.url().as_str().to_owned();
+            let has_cf_ray = probe_resp.headers().contains_key("cf-ray");
+            let status = probe_resp.status();
+            if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                let accept_ranges_ok = response_supports_byte_ranges(probe_resp.headers());
+                let total_opt = probe_resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total_len);
+                if accept_ranges_ok && (!has_cf_ray || resolved_url.contains("downloads.kukuvm.com")) {
+                    parallel_total_opt = total_opt.filter(|&t| t >= PARALLEL_RANGE_MIN_BYTES);
+                }
+                // Drop the 1-byte `206` probe body before either parallel Range or full single-stream GET
+                drop(probe_resp);
+            } else if status == reqwest::StatusCode::OK {
+                // CDN/proxy ignored `Range: bytes=0-0` and returned `200 OK` with full body: stream it directly!
+                reusable_full_200 = Some(probe_resp);
+            } else if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::FORBIDDEN
+                || status == reqwest::StatusCode::UNAUTHORIZED
+            {
+                let msg = format!("下载更新包返回 HTTP {status}");
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "ota.http_rejected",
+                    &format!("{} -> {msg}", summarize_url_for_diag(clean_url)),
+                );
+                return Err(msg);
+            }
+            // Any other status (e.g. 400 / 416 / 501 from a proxy rejecting `Range`) falls back to clean single-stream GET!
+        }
+
+        if let Some(total_bytes) = parallel_total_opt {
+            match download_ota_parallel_ranges(
+                &dl_client,
+                &resolved_url,
+                total_bytes,
+                tmp_guard.path(),
+                fast_failover,
+                std::sync::Arc::clone(&reporter),
+            )
+            .await
+            {
+                Ok(()) => {
+                    let verify_path = tmp_guard.path().to_path_buf();
+                    let (actual_hex, written_len) =
+                        tokio::task::spawn_blocking(move || compute_file_sha256_streaming(&verify_path))
+                            .await
+                            .map_err(|e| format!("校验线程异常: {e}"))??;
+                    if written_len >= 128 && (expected.len() != 64 || actual_hex == expected) {
+                        atomic_replace_file(tmp_guard.path(), dest_path).inspect_err(|e| {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Error,
+                                "ota.commit_failed",
+                                e,
+                            );
+                        })?;
+                        tmp_guard.disarm();
+                        return Ok(dest_path.to_path_buf());
+                    }
+                    let _ = std::fs::remove_file(tmp_guard.path());
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "ota.sha256_mismatch",
+                        &format!(
+                            "parallel range checksum/size mismatch on {} (len={written_len}, actual={actual_hex})",
+                            summarize_url_for_diag(&resolved_url)
+                        ),
+                    );
+                    if fast_failover {
+                        return Err("分片下载校验失败".into());
+                    }
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(tmp_guard.path());
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "ota.parallel_range_failed",
+                        &format!(
+                            "parallel range download failed on {}: {err}",
+                            summarize_url_for_diag(&resolved_url)
+                        ),
+                    );
+                    if fast_failover {
+                        return Err(err);
+                    }
+                    // Gracefully fall back to single-stream download on final fallback mirror
+                }
             }
         }
     }
 
     let single_resp = match reusable_full_200 {
         Some(r) => r,
-        None => match tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            dl_client.get(&resolved_url).send(),
-        )
-        .await
-        {
-            Ok(Ok(r)) if r.status().is_success() => r,
-            _ => {
-                let direct = build_ota_http_client(true)?;
-                let r2 = tokio::time::timeout(
-                    std::time::Duration::from_secs(25),
-                    direct.get(clean_url).send(),
-                )
-                .await
-                .map_err(|_| "下载更新包请求超时".to_owned())?
-                .map_err(|e| format!("下载更新包失败: {e}"))?;
-                if !r2.status().is_success() {
-                    return Err(format!("下载更新包返回 HTTP {}", r2.status()));
+        None => {
+            let cli = build_ota_http_client(false)?;
+            match tokio::time::timeout(single_primary_timeout, cli.get(&resolved_url).send()).await {
+                Ok(Ok(r)) if r.status().is_success() => r,
+                _ => {
+                    let direct = build_ota_http_client(true)?;
+                    let r2 = tokio::time::timeout(
+                        single_direct_timeout,
+                        direct.get(clean_url).send(),
+                    )
+                    .await
+                    .map_err(|_| {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "ota.single_stream_timeout",
+                            &format!(
+                                "single-stream GET timed out for {}",
+                                summarize_url_for_diag(clean_url)
+                            ),
+                        );
+                        "下载更新包请求超时".to_owned()
+                    })?
+                    .map_err(|e| {
+                        let msg = format!("下载更新包失败: {e}");
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "ota.single_stream_failed",
+                            &format!("{} -> {msg}", summarize_url_for_diag(clean_url)),
+                        );
+                        msg
+                    })?;
+                    if !r2.status().is_success() {
+                        let msg = format!("下载更新包返回 HTTP {}", r2.status());
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "ota.http_rejected",
+                            &format!("{} -> {msg}", summarize_url_for_diag(clean_url)),
+                        );
+                        return Err(msg);
+                    }
+                    r2
                 }
-                r2
             }
-        },
+        }
     };
 
-    if let Err(err) = stream_ota_single_response_to_file(
+    stream_ota_single_response_to_file(
         single_resp,
-        &tmp_path,
+        tmp_guard.path(),
         &expected,
-        std::sync::Arc::clone(&on_progress),
+        fast_failover,
+        std::sync::Arc::clone(&reporter),
     )
     .await
-    {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if dest_path.exists() {
-        let _ = std::fs::remove_file(dest_path);
-    }
-    std::fs::rename(&tmp_path, dest_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!("保存更新包失败: {e}")
+    .inspect_err(|err| {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "ota.single_stream_failed",
+            &format!("{} -> {err}", summarize_url_for_diag(clean_url)),
+        );
     })?;
+    atomic_replace_file(tmp_guard.path(), dest_path).inspect_err(|e| {
+        kuku_proto::record_diag(kuku_proto::DiagLevel::Error, "ota.commit_failed", e);
+    })?;
+    tmp_guard.disarm();
     Ok(dest_path.to_path_buf())
 }
 
@@ -1785,6 +2815,7 @@ pub async fn resolve_trusted_authority_pubkey(
     let is_loopback =
         clean_url.starts_with("http://127.0.0.1") || clean_url.starts_with("http://localhost");
     if is_loopback && cfg!(test) {
+        #[cfg(feature = "cloud")]
         if let Ok(fetched) = kuku_remote::CloudClient::new(cloud_base_url)
             .fetch_authority_pubkey()
             .await
@@ -1844,6 +2875,13 @@ async fn download_and_stage_ui_bundle_unboxed(
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
+    if is_hot_ui_version_blacklisted(data_dir, &clean_ver) {
+        let msg = format!(
+            "UI_HOT_BLACKLISTED: 版本 {clean_ver} 此前热更启动异常已被跳过，将回退至完整或核心更新"
+        );
+        emit_app_update_progress(ui_ref, "error", &clean_ver, 0, 0, 0, &msg);
+        return Err(msg);
+    }
     let allow_loop = cloud_base_url.contains("127.0.0.1") || cloud_base_url.contains("localhost");
     let pubkey_hex = resolve_trusted_authority_pubkey(cloud_base_url, manifest_pubkey_hex).await?;
     artifact
@@ -1870,9 +2908,11 @@ async fn download_and_stage_ui_bundle_unboxed(
     let archive_dest = data_dir
         .join("updates")
         .join(format!("ui-bundle-{clean_ver}.tar.gz"));
+    let candidates = artifact.effective_download_candidates(allow_loop);
     let ui_for_prog = ui.cloned();
     let ver_for_prog = clean_ver.clone();
-    let saved_archive = download_verified_ota_artifact_with_progress(
+    let saved_archive = download_verified_ota_artifact_candidates_with_progress(
+        &candidates,
         &artifact.download_url,
         &artifact.sha256_hex,
         &archive_dest,
@@ -1917,6 +2957,7 @@ async fn download_and_stage_ui_bundle_unboxed(
     let ver_bg = clean_ver.clone();
     let baseline_bg = artifact.baseline_semver.clone();
     let abi_bg = artifact.required_ipc_abi;
+    let min_native_bg = artifact.min_native_version.clone();
     let allow_rb_bg = artifact.allow_rollback;
     let saved_bg = saved_archive.clone();
     let data_dir_bg = data_dir.to_path_buf();
@@ -1940,15 +2981,16 @@ async fn download_and_stage_ui_bundle_unboxed(
             format!("解析 kuku-ui-entry.json 失败: {e}")
         })?;
         let clean_js = entry.entry_js.trim().trim_start_matches('/');
-        if clean_js.is_empty() || !staging_dir.join(clean_js).is_file() {
+        if let Err(err) = validate_staged_ui_entry_script(&staging_dir, clean_js) {
             let _ = fs::remove_dir_all(&staging_dir);
-            return Err("前端热更包入口脚本缺失".into());
+            return Err(err);
         }
 
         let meta = InstalledUiMetaFile {
             version: ver_bg.clone(),
             baseline_semver: baseline_bg,
             required_ipc_abi: abi_bg,
+            min_native_version: min_native_bg,
             installed_at_ms: now_epoch_ms(),
         };
         let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
@@ -2024,7 +3066,7 @@ async fn download_and_stage_ui_bundle_unboxed(
         archive_len,
         archive_len,
         0,
-        "热更新完成",
+        "热更包已就绪，正在重载验证…",
     );
     Ok(clean_ver)
 }
@@ -2087,9 +3129,11 @@ async fn download_and_apply_desktop_core_patch_unboxed(
     let patch_dest = data_dir
         .join("updates")
         .join(format!("core-patch-{}-{clean_ver}.pkg", artifact.platform));
+    let candidates = artifact.effective_download_candidates(allow_loop);
     let ui_for_prog = std::sync::Arc::clone(ui);
     let ver_for_prog = clean_ver.clone();
-    let saved_patch = download_verified_ota_artifact_with_progress(
+    let saved_patch = download_verified_ota_artifact_candidates_with_progress(
+        &candidates,
         &artifact.download_url,
         &artifact.sha256_hex,
         &patch_dest,
@@ -2490,11 +3534,7 @@ pub fn broadcast_agent_handoff(
 pub fn stop_state_network_handles(state: &crate::RemoteAppState) {
     #[cfg(feature = "role-agent")]
     state.agent_backend.stop_lan_listener();
-    if let Ok(mut ch) = state.cloud_handle.lock()
-        && let Some(prev) = ch.take()
-    {
-        prev.shutdown();
-    }
+    state.shutdown_cloud();
     if let Ok(mut sh) = state.standby_sh_shutdown.lock()
         && let Some(prev) = sh.take()
     {
@@ -2640,6 +3680,7 @@ fn apply_windows_core_patch_in_place(
     crate::thread_guard::execute_global_ordered_shutdown(400);
     ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
+    crate::desktop_host::restore_all_display_resolutions();
     crate::desktop_host::release_single_instance_mutex();
     ui.close_or_destroy_all_windows();
     // Relaunch directly from the current user-session process so the new version opens immediately
@@ -2853,6 +3894,7 @@ fn apply_macos_core_patch_in_place(
     crate::thread_guard::execute_global_ordered_shutdown(400);
     ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
+    crate::desktop_host::restore_all_display_resolutions();
     crate::desktop_host::release_single_instance_mutex();
     let mut cmd = std::process::Command::new("/usr/bin/open");
     cmd.args(["-n"])
@@ -2911,7 +3953,7 @@ pub(crate) fn verify_elf_header(hdr: &[u8], expected_arch: &str) -> Result<(), S
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", feature = "cloud"), test))]
 pub(crate) fn build_linux_deb_pkexec_args(deb_path: &Path) -> Vec<std::ffi::OsString> {
     vec![
         "/bin/sh".into(),
@@ -2932,7 +3974,7 @@ pub(crate) fn build_linux_binary_install_pkexec_args(
         "/bin/sh".into(),
         "-e".into(),
         "-c".into(),
-        r#"tmp="${2}.kuku-stage.$$"; install -m 0755 -- "$1" "$tmp" && mv -f -- "$tmp" "$2" || { rm -f -- "$tmp"; exit 1; }"#.into(),
+        r#"tmp="${2}.kuku-stage.$$"; cleanup() { rm -f -- "$tmp"; }; trap cleanup EXIT INT TERM HUP; install -m 0755 -- "$1" "$tmp" && mv -f -- "$tmp" "$2""#.into(),
         "_".into(),
         staged_bin.as_os_str().to_os_string(),
         target_bin.as_os_str().to_os_string(),
@@ -2999,23 +4041,30 @@ pub(crate) fn install_linux_staged_binary_with_pkexec_fallback(
         .parent()
         .ok_or_else(|| "无法解析目标可执行文件所在目录".to_owned())?;
     let dir_staging = bin_dir.join(format!(".kuku-remote-stage-{}", uuid::Uuid::new_v4()));
-    let direct_err = match fs::copy(source_bin, &dir_staging) {
-        Ok(_) => {
-            if let Ok(meta) = fs::metadata(&dir_staging) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = fs::set_permissions(&dir_staging, perms);
-            }
-            match fs::rename(&dir_staging, target_bin) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    let _ = fs::remove_file(&dir_staging);
-                    e
-                }
-            }
+    let mut stage_guard = TempFileGuard::new(dir_staging.clone());
+    let direct_res: Result<(), std::io::Error> = (|| {
+        let mut src_f = fs::File::open(source_bin)?;
+        let mut dst_f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&dir_staging)?;
+        std::io::copy(&mut src_f, &mut dst_f)?;
+        dst_f.sync_data()?;
+        let mut perms = dst_f.metadata()?.permissions();
+        perms.set_mode(0o755);
+        dst_f.set_permissions(perms)?;
+        drop(dst_f);
+        fs::rename(&dir_staging, target_bin)?;
+        Ok(())
+    })();
+
+    let direct_err = match direct_res {
+        Ok(()) => {
+            stage_guard.disarm();
+            return Ok(());
         }
         Err(e) => {
-            let _ = fs::remove_file(&dir_staging);
+            drop(stage_guard);
             e
         }
     };
@@ -3032,7 +4081,7 @@ pub(crate) fn install_linux_staged_binary_with_pkexec_fallback(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cloud"))]
 fn resolve_linux_relaunch_exe() -> Option<PathBuf> {
     if let Ok(appimage) = std::env::var("APPIMAGE") {
         let p = PathBuf::from(appimage);
@@ -3050,7 +4099,7 @@ fn resolve_linux_relaunch_exe() -> Option<PathBuf> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cloud"))]
 fn relaunch_linux_user_session_and_exit(
     ui: &dyn crate::ui_port::UiPort,
     data_dir: &Path,
@@ -3060,6 +4109,7 @@ fn relaunch_linux_user_session_and_exit(
     crate::thread_guard::execute_global_ordered_shutdown(400);
     ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
+    crate::desktop_host::restore_all_display_resolutions();
     crate::desktop_host::release_single_instance_mutex();
     if let Some(exe) = relaunch_exe {
         let mut cmd = std::process::Command::new(exe);
@@ -3072,7 +4122,7 @@ fn relaunch_linux_user_session_and_exit(
     ui.request_exit(0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cloud"))]
 pub(crate) async fn install_linux_tier3_package(
     ui: &dyn crate::ui_port::UiPort,
     data_dir: &Path,
@@ -3092,7 +4142,6 @@ pub(crate) async fn install_linux_tier3_package(
         if !saved.is_file() {
             return Err(format!("下载的 .deb 更新包不存在: {}", saved.display()));
         }
-        prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
         let saved_len = fs::metadata(saved).map(|m| m.len()).unwrap_or(0);
         emit_app_update_progress(
             Some(ui),
@@ -3115,15 +4164,23 @@ pub(crate) async fn install_linux_tier3_package(
         .await
         .map_err(|e| format!("安装 .deb 更新包任务异常: {e}"))?;
         if let Err(msg) = install_res {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "ota.linux_deb_install_failed",
+                &msg,
+            );
             emit_app_update_progress(Some(ui), "error", latest_version, 0, 0, 0, &msg);
             return Err(msg);
         }
+        // Only handoff and tear down host networking AFTER pkexec authorization & dpkg succeed,
+        // so cancelling polkit keeps the host daemon and remote connections alive.
+        prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
         emit_app_update_progress(
             Some(ui),
             "done",
             latest_version,
-            100,
-            100,
+            saved_len.max(100),
+            saved_len.max(100),
             0,
             "更新安装完成，正在自动重启...",
         );
@@ -3145,7 +4202,6 @@ pub(crate) async fn install_linux_tier3_package(
             .map(PathBuf::from)
             .filter(|p| p.is_file());
         if let Some(target_bin) = target_appimage {
-            prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
             let saved_len = fs::metadata(saved).map(|m| m.len()).unwrap_or(0);
             emit_app_update_progress(
                 Some(ui),
@@ -3164,16 +4220,22 @@ pub(crate) async fn install_linux_tier3_package(
             .await
             .map_err(|e| format!("替换 AppImage 任务异常: {e}"))?;
             if let Err(msg) = swap_res {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "ota.linux_appimage_swap_failed",
+                    &msg,
+                );
                 emit_app_update_progress(Some(ui), "error", latest_version, 0, 0, 0, &msg);
                 return Err(msg);
             }
             let _ = fs::remove_file(saved);
+            prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
             emit_app_update_progress(
                 Some(ui),
                 "done",
                 latest_version,
-                100,
-                100,
+                saved_len.max(100),
+                saved_len.max(100),
                 0,
                 "更新完成，正在自动重启...",
             );
@@ -3228,6 +4290,7 @@ fn apply_linux_core_patch_in_place(
     fs::create_dir_all(&updates_dir)
         .map_err(|e| format!("无法创建用户更新暂存目录: {e}"))?;
     let staging = updates_dir.join(format!(".kuku-remote-stage-{}", uuid::Uuid::new_v4()));
+    let _staging_guard = TempFileGuard::new(staging.clone());
     {
         let gz_file =
             fs::File::open(saved_gz_path).map_err(|e| format!("读取 Linux 核心补丁失败: {e}"))?;
@@ -3239,16 +4302,13 @@ fn apply_linux_core_patch_in_place(
         let out_file = fs::File::create(&staging)
             .map_err(|e| format!("创建 Linux 更新暂存文件失败: {e}"))?;
         let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_file);
-        let written = std::io::copy(&mut gz, &mut writer).map_err(|e| {
-            let _ = fs::remove_file(&staging);
-            format!("解压 Linux 核心补丁失败: {e}")
-        })?;
-        writer.flush().map_err(|e| {
-            let _ = fs::remove_file(&staging);
-            format!("刷新 Linux 核心补丁文件失败: {e}")
-        })?;
+        let written = std::io::copy(&mut gz, &mut writer)
+            .map_err(|e| format!("解压 Linux 核心补丁失败: {e}"))?;
+        writer
+            .flush()
+            .and_then(|()| writer.get_ref().sync_data())
+            .map_err(|e| format!("刷新 Linux 核心补丁文件失败: {e}"))?;
         if written < 64 * 1024 {
-            let _ = fs::remove_file(&staging);
             return Err("Linux 核心补丁体积异常过小".into());
         }
     }
@@ -3257,13 +4317,9 @@ fn apply_linux_core_patch_in_place(
         let mut verify_f =
             fs::File::open(&staging).map_err(|e| format!("校验 Linux 暂存文件失败: {e}"))?;
         if verify_f.read_exact(&mut hdr).is_err() {
-            let _ = fs::remove_file(&staging);
             return Err("Linux 核心补丁 ELF 文件头校验失败".into());
         }
-        if let Err(err) = verify_elf_header(&hdr, std::env::consts::ARCH) {
-            let _ = fs::remove_file(&staging);
-            return Err(err);
-        }
+        verify_elf_header(&hdr, std::env::consts::ARCH)?;
     }
 
     let old_ver = kuku_proto::native_build_version();
@@ -3273,10 +4329,7 @@ fn apply_linux_core_patch_in_place(
         new_version,
         &target_bin,
         allow_rollback,
-    )
-    .inspect_err(|_| {
-        let _ = fs::remove_file(&staging);
-    })?;
+    )?;
 
     if let Ok(meta) = fs::metadata(&staging) {
         let mut perms = meta.permissions();
@@ -3285,10 +4338,9 @@ fn apply_linux_core_patch_in_place(
     }
     if let Err(e) = install_linux_staged_binary_with_pkexec_fallback(&staging, &target_bin) {
         crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
-        let _ = fs::remove_file(&staging);
         return Err(e);
     }
-    let _ = fs::remove_file(&staging);
+    drop(_staging_guard);
     let _ = fs::remove_file(saved_gz_path);
 
     emit_app_update_progress(
@@ -3304,6 +4356,7 @@ fn apply_linux_core_patch_in_place(
     crate::thread_guard::execute_global_ordered_shutdown(400);
     ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
+    crate::desktop_host::restore_all_display_resolutions();
     crate::desktop_host::release_single_instance_mutex();
     let mut cmd = std::process::Command::new(&target_bin);
     cmd.arg("--ota-relaunch");
@@ -3325,7 +4378,8 @@ pub fn spawn_background_ui_ota_prefetch(
 ) {
     #[cfg(any(
         target_os = "ios",
-        all(target_os = "android", not(feature = "role-agent"))
+        all(target_os = "android", not(feature = "role-agent")),
+        not(feature = "cloud")
     ))]
     {
         let _ = (data_dir, cloud_base_url, platform_slot);
@@ -3333,7 +4387,8 @@ pub fn spawn_background_ui_ota_prefetch(
 
     #[cfg(not(any(
         target_os = "ios",
-        all(target_os = "android", not(feature = "role-agent"))
+        all(target_os = "android", not(feature = "role-agent")),
+        not(feature = "cloud")
     )))]
     {
         if !split_ota_enabled() {
@@ -3358,7 +4413,7 @@ pub fn spawn_background_ui_ota_prefetch(
             };
             if info.update_mode == "ui_hot"
                 && let Some(ref bundle) = info.ota_ui_bundle
-                && !crate::ota_rollback::is_version_suppressed(&data_dir, &bundle.version)
+                && !is_hot_ui_version_blacklisted(&data_dir, &bundle.version)
             {
                 let _ = download_and_stage_ui_bundle(
                     None,
@@ -3373,7 +4428,7 @@ pub fn spawn_background_ui_ota_prefetch(
     }
 }
 
-#[cfg(feature = "role-agent")]
+#[cfg(all(feature = "role-agent", feature = "cloud"))]
 fn resolve_official_update_cloud_base_url(raw: &str) -> String {
     let clean = raw.trim().trim_end_matches('/').to_ascii_lowercase();
     if matches!(
@@ -3392,7 +4447,7 @@ fn resolve_official_update_cloud_base_url(raw: &str) -> String {
     kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned()
 }
 
-#[cfg(feature = "role-agent")]
+#[cfg(all(feature = "role-agent", feature = "cloud"))]
 fn format_remote_update_changelog(
     entry: Option<&kuku_proto::PublicChangelogEntry>,
 ) -> Option<String> {
@@ -3425,8 +4480,40 @@ fn format_remote_update_changelog(
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// Security/authenticity OTA errors MUST fail closed and never silently downgrade to Tier 3.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// Returns `true` when a `hot_ui` version was previously blacklisted by boot-guard / rollback
+/// (either in `hot_ui/state.json` or in `ota_rollback` suppression state).
+pub fn is_hot_ui_version_blacklisted(data_dir: &Path, version: &str) -> bool {
+    #[cfg(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))]
+    {
+        let _ = (data_dir, version);
+        false
+    }
+
+    #[cfg(not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    )))]
+    {
+        let clean_v = version.trim().trim_start_matches(['v', 'V']);
+        if clean_v.is_empty() {
+            return false;
+        }
+        if crate::ota_rollback::is_version_suppressed(data_dir, clean_v) {
+            return true;
+        }
+        let _guard = HOT_UI_LOCK.lock().ok();
+        let state_path = data_dir.join("hot_ui").join("state.json");
+        fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<HotUiPersistedState>(&s).ok())
+            .is_some_and(|st| st.blacklisted_versions.iter().any(|b| b == clean_v))
+    }
+}
+
+/// Security/authenticity OTA errors MUST fail closed and never silently downgrade to Tier 2/3.
 pub fn is_non_recoverable_ota_security_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     err.contains("OTA_DOWNGRADE_BLOCKED")
@@ -3445,84 +4532,436 @@ pub async fn remote_check_host_self_update(
     data_dir: &Path,
     cloud_base_url: &str,
 ) -> Result<kuku_proto::KrpRpcMessage, (String, String)> {
-    if !split_ota_enabled() || is_community_build() {
-        let _ = (data_dir, cloud_base_url);
-        return Err((
-            "remote_ota_unsupported".into(),
-            "当前设备或构建不支持远程检查主机更新".into(),
-        ));
-    }
-    let official_base = resolve_official_update_cloud_base_url(cloud_base_url);
-    let slot = crate::ops::current_update_platform_slot();
-    let native_ver = kuku_proto::native_build_version();
-    let effective_ver = kuku_proto::app_display_version();
-    let view = kuku_remote::CloudClient::new(&official_base)
-        .check_smart_app_update(
-            "kuku-remote",
-            slot,
-            &native_ver,
-            &effective_ver,
-            kuku_proto::KUKU_REMOTE_IPC_ABI,
-            split_ota_enabled(),
-        )
-        .await
-        .map_err(|e| ("ota_check_failed".to_owned(), e))?;
-    if !view.has_update {
-        return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
-            current_version: effective_ver,
-            latest_version: Some(view.latest_version).filter(|s| !s.is_empty()),
-            update_mode: "none".into(),
-            stage: "idle".into(),
-            percent: 100,
-            file_size_bytes: 0,
-            changelog: None,
-            detail: "当前已是最新版本".into(),
-        });
-    }
-    let core_patch_allowed = !cfg!(target_os = "linux")
-        || crate::ops::is_linux_core_patch_eligible(crate::ops::detect_linux_install_kind());
-    let update_mode = if view.update_mode.trim().is_empty()
-        || (view.update_mode == "core_silent" && !core_patch_allowed)
+    #[cfg(not(feature = "cloud"))]
     {
-        "full_installer".to_owned()
-    } else {
-        view.update_mode.clone()
-    };
-    let file_size_bytes = match update_mode.as_str() {
-        "ui_hot" => view
-            .ota_ui_bundle
-            .as_ref()
-            .map(|b| b.file_size_bytes)
-            .unwrap_or(view.file_size_bytes),
-        "core_silent" => view
-            .ota_core_patch
-            .as_ref()
-            .map(|p| p.file_size_bytes)
-            .unwrap_or(view.file_size_bytes),
-        _ => view.file_size_bytes,
-    };
-    let clean_latest = view
-        .latest_version
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_owned();
-    let already_staged_ui =
-        update_mode == "ui_hot" && data_dir.join("hot_ui").join(format!("v{clean_latest}")).is_dir();
-    let changelog = format_remote_update_changelog(view.target_changelog.as_ref());
-    Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
-        current_version: effective_ver,
-        latest_version: Some(clean_latest),
-        update_mode,
-        stage: "available".into(),
-        percent: if already_staged_ui { 100 } else { 0 },
-        file_size_bytes,
-        changelog,
-        detail: if already_staged_ui {
-            "新版前端热更新包已就绪".into()
+        let _ = (data_dir, cloud_base_url);
+        Err((
+            "remote_ota_unsupported".into(),
+            crate::cloud_account::CLOUD_DISABLED_ERR.into(),
+        ))
+    }
+    #[cfg(feature = "cloud")]
+    {
+        if !split_ota_enabled() || is_community_build() {
+            let _ = (data_dir, cloud_base_url);
+            return Err((
+                "remote_ota_unsupported".into(),
+                "当前设备或构建不支持远程检查主机更新".into(),
+            ));
+        }
+        let official_base = resolve_official_update_cloud_base_url(cloud_base_url);
+        let slot = crate::ops::current_update_platform_slot();
+        let native_ver = kuku_proto::native_build_version();
+        let effective_ver = kuku_proto::app_display_version();
+        let view = kuku_remote::CloudClient::new(&official_base)
+            .check_smart_app_update(
+                "kuku-remote",
+                slot,
+                &native_ver,
+                &effective_ver,
+                kuku_proto::KUKU_REMOTE_IPC_ABI,
+                split_ota_enabled(),
+            )
+            .await
+            .map_err(|e| ("ota_check_failed".to_owned(), e))?;
+        if !view.has_update {
+            return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                current_version: effective_ver,
+                latest_version: Some(view.latest_version).filter(|s| !s.is_empty()),
+                update_mode: "none".into(),
+                stage: "idle".into(),
+                percent: 100,
+                file_size_bytes: 0,
+                changelog: None,
+                detail: "当前已是最新版本".into(),
+            });
+        }
+        let core_patch_allowed = !cfg!(target_os = "linux")
+            || crate::ops::is_linux_core_patch_eligible(crate::ops::detect_linux_install_kind());
+        let update_mode = if view.update_mode.trim().is_empty()
+            || (view.update_mode == "core_silent" && !core_patch_allowed)
+        {
+            "full_installer".to_owned()
         } else {
-            String::new()
-        },
-    })
+            view.update_mode.clone()
+        };
+        let file_size_bytes = match update_mode.as_str() {
+            "ui_hot" => view
+                .ota_ui_bundle
+                .as_ref()
+                .map(|b| b.file_size_bytes)
+                .unwrap_or(view.file_size_bytes),
+            "core_silent" => view
+                .ota_core_patch
+                .as_ref()
+                .map(|p| p.file_size_bytes)
+                .unwrap_or(view.file_size_bytes),
+            _ => view.file_size_bytes,
+        };
+        let clean_latest = view
+            .latest_version
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_owned();
+        let already_staged_ui =
+            update_mode == "ui_hot" && data_dir.join("hot_ui").join(format!("v{clean_latest}")).is_dir();
+        let changelog = format_remote_update_changelog(view.target_changelog.as_ref());
+        Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+            current_version: effective_ver,
+            latest_version: Some(clean_latest),
+            update_mode,
+            stage: "available".into(),
+            percent: if already_staged_ui { 100 } else { 0 },
+            file_size_bytes,
+            changelog,
+            detail: if already_staged_ui {
+                "新版前端热更新包已就绪".into()
+            } else {
+                String::new()
+            },
+        })
+    }
+}
+
+#[cfg(all(feature = "role-agent", feature = "cloud", not(target_os = "ios")))]
+#[derive(Debug, Clone, Default)]
+struct RemoteOtaProgressMeta {
+    current_version: String,
+    latest_version: Option<String>,
+    update_mode: String,
+    file_size_bytes: u64,
+}
+
+#[cfg(all(feature = "role-agent", feature = "cloud", not(target_os = "ios")))]
+struct RemoteOtaForwardingUiPort {
+    inner: Option<std::sync::Arc<dyn crate::ui_port::UiPort>>,
+    meta: std::sync::Arc<std::sync::RwLock<RemoteOtaProgressMeta>>,
+    progress_tx: tokio::sync::mpsc::UnboundedSender<kuku_proto::KrpRpcMessage>,
+    last_sent: Mutex<(String, u8, std::time::Instant)>,
+}
+
+#[cfg(all(feature = "role-agent", feature = "cloud", not(target_os = "ios")))]
+impl RemoteOtaForwardingUiPort {
+    fn new(
+        inner: Option<std::sync::Arc<dyn crate::ui_port::UiPort>>,
+        meta: std::sync::Arc<std::sync::RwLock<RemoteOtaProgressMeta>>,
+        progress_tx: tokio::sync::mpsc::UnboundedSender<kuku_proto::KrpRpcMessage>,
+    ) -> Self {
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(10))
+            .unwrap_or_else(std::time::Instant::now);
+        Self {
+            inner,
+            meta,
+            progress_tx,
+            last_sent: Mutex::new((String::new(), 255, past)),
+        }
+    }
+
+    fn emit_remote_stage(&self, stage: &str, percent: u8, detail: String) {
+        let meta = self
+            .meta
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let _ = self
+            .progress_tx
+            .send(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                current_version: meta.current_version,
+                latest_version: meta.latest_version,
+                update_mode: meta.update_mode,
+                stage: stage.to_owned(),
+                percent,
+                file_size_bytes: meta.file_size_bytes,
+                changelog: None,
+                detail,
+            });
+    }
+}
+
+#[cfg(all(feature = "role-agent", feature = "cloud", not(target_os = "ios")))]
+impl crate::ui_port::UiPort for RemoteOtaForwardingUiPort {
+    fn emit_json(&self, event: &str, payload: serde_json::Value) {
+        if let Some(ref inner) = self.inner {
+            inner.emit_json(event, payload.clone());
+        }
+        if event != "app-update-progress" {
+            return;
+        }
+        let stage = payload
+            .get("stage")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if stage.is_empty() {
+            return;
+        }
+        let raw_pct = payload
+            .get("percent")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(100) as u8;
+        let downloaded = payload
+            .get("downloaded_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total = payload
+            .get("total_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let mut detail = payload
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+
+        let mapped_pct: u8 = match stage.as_str() {
+            "checking" => 3,
+            "downloading" => 2u8.saturating_add(((u16::from(raw_pct) * 88) / 100) as u8),
+            "verifying" => 93,
+            "staging" | "applying" => 97,
+            "done" | "applied" | "handoff_ready" => 100,
+            "error" | "failed" => 0,
+            _ => raw_pct,
+        };
+        if stage == "downloading" && total > 0 {
+            let dl_mb = (downloaded as f64) / (1024.0 * 1024.0);
+            let tot_mb = (total as f64) / (1024.0 * 1024.0);
+            if detail.is_empty() {
+                detail = format!("正在下载更新包 ({dl_mb:.1} / {tot_mb:.1} MB)");
+            } else {
+                detail = format!("{detail} ({dl_mb:.1} / {tot_mb:.1} MB)");
+            }
+        }
+
+        let force = matches!(
+            stage.as_str(),
+            "verifying" | "staging" | "applying" | "done" | "applied" | "handoff_ready" | "error" | "failed"
+        );
+        let should_send = if let Ok(mut guard) = self.last_sent.lock() {
+            let now = std::time::Instant::now();
+            let stage_changed = guard.0 != stage;
+            let pct_changed = guard.1 != mapped_pct;
+            let elapsed_ok = now.duration_since(guard.2).as_millis() >= 200;
+            if force || stage_changed || (pct_changed && elapsed_ok) {
+                *guard = (stage.clone(), mapped_pct, now);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if should_send {
+            self.emit_remote_stage(&stage, mapped_pct, detail);
+        }
+    }
+
+    fn request_exit(&self, code: i32) {
+        if let Some(ref inner) = self.inner {
+            inner.request_exit(code);
+        }
+    }
+
+    fn mark_quitting(&self) {
+        if let Some(ref inner) = self.inner {
+            inner.mark_quitting();
+        }
+    }
+
+    fn refresh_tray_and_guard(&self) {
+        if let Some(ref inner) = self.inner {
+            inner.refresh_tray_and_guard();
+        }
+    }
+
+    fn show_main_window(&self, section: Option<&str>) {
+        if let Some(ref inner) = self.inner {
+            inner.show_main_window(section);
+        }
+    }
+
+    fn has_window(&self, label: &str) -> bool {
+        self.inner.as_ref().is_some_and(|u| u.has_window(label))
+    }
+
+    fn is_window_visible(&self, label: &str) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|u| u.is_window_visible(label))
+    }
+
+    fn close_or_destroy_all_windows(&self) {
+        if let Some(ref inner) = self.inner {
+            inner.close_or_destroy_all_windows();
+        }
+    }
+
+    fn on_data_dir_ready(&self, data_dir: &Path) {
+        if let Some(ref inner) = self.inner {
+            inner.on_data_dir_ready(data_dir);
+        }
+    }
+
+    fn spawn_app_sso_poller(
+        &self,
+        ticket_id: String,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        expires_at_ms: u64,
+    ) {
+        if let Some(ref inner) = self.inner {
+            inner.spawn_app_sso_poller(ticket_id, shutdown_rx, expires_at_ms);
+        }
+    }
+
+    fn stop_agent_sessions(&self, stop_all: bool, reason: &str) {
+        if let Some(ref inner) = self.inner {
+            inner.stop_agent_sessions(stop_all, reason);
+        }
+    }
+
+    fn force_sign_out_state(&self, reason: &str) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|u| u.force_sign_out_state(reason))
+    }
+
+    fn broadcast_ota_handoff(&self, new_version: &str, estimated_ms: u32) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|u| u.broadcast_ota_handoff(new_version, estimated_ms))
+    }
+
+    fn stop_host_network_handles(&self) {
+        if let Some(ref inner) = self.inner {
+            inner.stop_host_network_handles();
+        }
+    }
+
+    fn is_lite_shell(&self) -> bool {
+        self.inner.as_ref().is_some_and(|u| u.is_lite_shell())
+    }
+
+    #[cfg(target_os = "android")]
+    fn android_agent_call(
+        &self,
+        method: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        match self.inner {
+            Some(ref inner) => inner.android_agent_call(method, payload),
+            None => Err("Android agent plugin bridge is not registered in this shell".to_owned()),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn android_install_apk(&self, apk_path: &str) -> Result<(), String> {
+        match self.inner {
+            Some(ref inner) => inner.android_install_apk(apk_path),
+            None => Err("Android APK installer bridge is not registered in this shell".to_owned()),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn android_open_external_url(&self, url: &str) -> Result<(), String> {
+        match self.inner {
+            Some(ref inner) => inner.android_open_external_url(url),
+            None => Err("无法调用安卓系统浏览器组件".to_owned()),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "cloud"))]
+pub(crate) fn extract_artifact_basename_from_url(download_url: &str) -> Option<String> {
+    let no_frag = download_url.trim().split('#').next().unwrap_or("");
+    let no_query = no_frag.split('?').next().unwrap_or("");
+    let base = no_query.rsplit('/').next().unwrap_or("").trim();
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_owned())
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "cloud",
+        not(target_os = "ios"),
+        any(feature = "role-agent", not(target_os = "android"))
+    )
+))]
+pub(crate) fn resolve_ota_artifact_safe_name(
+    file_name: &str,
+    download_url: &str,
+    version: &str,
+) -> String {
+    let candidate = if !file_name.trim().is_empty() {
+        Some(file_name.trim().to_owned())
+    } else {
+        extract_artifact_basename_from_url(download_url)
+    };
+    if let Some(raw) = candidate
+        && let Some(base) = Path::new(&raw).file_name().and_then(|n| n.to_str())
+        && !base.trim().is_empty()
+    {
+        return base.trim().to_owned();
+    }
+    #[cfg(target_os = "android")]
+    {
+        format!("kuku-remote-update-{version}.apk")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        format!("kuku-remote-update-{version}")
+    }
+}
+
+#[cfg(any(test, feature = "cloud"))]
+pub(crate) fn is_native_full_installer_artifact_for_os(
+    file_name: &str,
+    download_url: &str,
+    target_os: &str,
+) -> bool {
+    let url_base = extract_artifact_basename_from_url(download_url)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let fn_lower = Path::new(file_name.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let effective = if !fn_lower.is_empty() {
+        fn_lower.as_str()
+    } else {
+        url_base.as_str()
+    };
+    if effective.is_empty() {
+        return false;
+    }
+    if effective.starts_with("ui-bundle-")
+        || effective.starts_with("kuku-remote-core-")
+        || url_base.starts_with("ui-bundle-")
+        || url_base.starts_with("kuku-remote-core-")
+    {
+        return false;
+    }
+    match target_os {
+        "linux" => effective.ends_with(".deb") || effective.ends_with(".appimage"),
+        "windows" => effective.ends_with(".exe") || effective.ends_with(".msi"),
+        "macos" => effective.ends_with(".dmg") || effective.ends_with(".pkg"),
+        "android" => effective.ends_with(".apk"),
+        "ios" => effective.ends_with(".ipa"),
+        _ => false,
+    }
+}
+
+#[cfg(any(test, feature = "cloud"))]
+pub(crate) fn is_native_full_installer_artifact(file_name: &str, download_url: &str) -> bool {
+    is_native_full_installer_artifact_for_os(file_name, download_url, std::env::consts::OS)
 }
 
 /// Triggers an in-session remote host self-update (`ui_hot` 0ms / `core_silent` <=1.5s handoff /
@@ -3535,6 +4974,7 @@ pub async fn remote_trigger_host_self_update(
     cloud_base_url: String,
     target_version: Option<String>,
     allow_restart: bool,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<kuku_proto::KrpRpcMessage>>,
 ) -> Result<kuku_proto::KrpRpcMessage, (String, String)> {
     if !split_ota_enabled() || is_community_build() {
         let _ = (
@@ -3544,6 +4984,7 @@ pub async fn remote_trigger_host_self_update(
             cloud_base_url,
             target_version,
             allow_restart,
+            progress_tx,
         );
         return Err((
             "remote_ota_unsupported".into(),
@@ -3551,13 +4992,14 @@ pub async fn remote_trigger_host_self_update(
         ));
     }
     if agent_backend.is_shield_paused() {
+        let _ = progress_tx;
         return Err((
             "agent_shield_paused".into(),
             "被控端当前处于隐私暂停状态，拒绝远程自更新".into(),
         ));
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", not(feature = "cloud")))]
     {
         let _ = (
             ui,
@@ -3565,19 +5007,54 @@ pub async fn remote_trigger_host_self_update(
             cloud_base_url,
             target_version,
             allow_restart,
+            progress_tx,
         );
         Err((
             "remote_ota_unsupported".into(),
-            "iOS 客户端需通过 App Store / TestFlight 更新".into(),
+            if cfg!(not(feature = "cloud")) {
+                crate::cloud_account::CLOUD_DISABLED_ERR.into()
+            } else {
+                "iOS 客户端需通过 App Store / TestFlight 更新".into()
+            },
         ))
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(all(not(target_os = "ios"), feature = "cloud"))]
     {
+        let has_real_ui = ui.is_some();
         let official_base = resolve_official_update_cloud_base_url(&cloud_base_url);
         let slot = crate::ops::current_update_platform_slot();
         let native_ver = kuku_proto::native_build_version();
         let effective_ver = kuku_proto::app_display_version();
+
+        let progress_meta = std::sync::Arc::new(std::sync::RwLock::new(RemoteOtaProgressMeta {
+            current_version: effective_ver.clone(),
+            latest_version: target_version
+                .as_deref()
+                .map(|s| s.trim().trim_start_matches(['v', 'V']).to_owned())
+                .filter(|s| !s.is_empty()),
+            update_mode: "full_installer".to_owned(),
+            file_size_bytes: 0,
+        }));
+        let forwarding_port = progress_tx.map(|ptx| {
+            std::sync::Arc::new(RemoteOtaForwardingUiPort::new(
+                ui.clone(),
+                std::sync::Arc::clone(&progress_meta),
+                ptx,
+            ))
+        });
+        if let Some(ref fwd) = forwarding_port {
+            fwd.emit_remote_stage("checking", 2, "正在检查被控端可用更新...".to_owned());
+        }
+        let forwarded_ui: Option<std::sync::Arc<dyn crate::ui_port::UiPort>> =
+            match forwarding_port {
+                Some(ref fwd) => {
+                    Some(std::sync::Arc::clone(fwd)
+                        as std::sync::Arc<dyn crate::ui_port::UiPort>)
+                }
+                None => ui,
+            };
+
         let info = kuku_remote::CloudClient::new(&official_base)
             .check_smart_app_update(
                 "kuku-remote",
@@ -3620,6 +5097,32 @@ pub async fn remote_trigger_host_self_update(
             ));
         }
 
+        let detected_file_size = match info.update_mode.as_str() {
+            "ui_hot" => info
+                .ota_ui_bundle
+                .as_ref()
+                .map(|b| b.file_size_bytes)
+                .unwrap_or(info.file_size_bytes),
+            "core_silent" => info
+                .ota_core_patch
+                .as_ref()
+                .map(|p| p.file_size_bytes)
+                .unwrap_or(info.file_size_bytes),
+            _ => info.file_size_bytes,
+        };
+        if let Ok(mut meta) = progress_meta.write() {
+            meta.latest_version = Some(clean_latest.clone());
+            meta.update_mode = if info.update_mode.trim().is_empty() {
+                "full_installer".to_owned()
+            } else {
+                info.update_mode.clone()
+            };
+            meta.file_size_bytes = detected_file_size;
+        }
+        if let Some(ref fwd) = forwarding_port {
+            fwd.emit_remote_stage("downloading", 3, "正在准备下载被控端更新...".to_owned());
+        }
+
         let changelog = format_remote_update_changelog(info.target_changelog.as_ref());
 
         // 1. Tier 1: Zero-disconnect `UI OTA`
@@ -3627,7 +5130,7 @@ pub async fn remote_trigger_host_self_update(
             && let Some(ref bundle) = info.ota_ui_bundle
         {
             let applied_ver = download_and_stage_ui_bundle(
-                ui.as_ref(),
+                forwarded_ui.as_ref(),
                 &data_dir,
                 &official_base,
                 bundle,
@@ -3655,7 +5158,13 @@ pub async fn remote_trigger_host_self_update(
             let core_patch_allowed = !cfg!(target_os = "linux")
                 || crate::ops::is_linux_core_patch_eligible(crate::ops::detect_linux_install_kind());
             if !core_patch_allowed {
-                if !info.download_url.trim().is_empty() {
+                if !info.download_url.trim().is_empty()
+                    && is_native_full_installer_artifact(&info.file_name, &info.download_url)
+                {
+                    if let Ok(mut meta) = progress_meta.write() {
+                        meta.update_mode = "full_installer".to_owned();
+                        meta.file_size_bytes = info.file_size_bytes;
+                    }
                     info
                 } else if let Ok(full_fallback) = kuku_remote::CloudClient::new(&official_base)
                     .check_latest_release("kuku-remote", slot, &native_ver)
@@ -3663,6 +5172,10 @@ pub async fn remote_trigger_host_self_update(
                     && full_fallback.has_update
                     && !full_fallback.download_url.trim().is_empty()
                 {
+                    if let Ok(mut meta) = progress_meta.write() {
+                        meta.update_mode = "full_installer".to_owned();
+                        meta.file_size_bytes = full_fallback.file_size_bytes;
+                    }
                     full_fallback
                 } else {
                     return Err((
@@ -3677,7 +5190,13 @@ pub async fn remote_trigger_host_self_update(
                         "核心补丁需要平滑重启被控端进程，当前请求未允许重启".into(),
                     ));
                 }
-                let Some(ref ui_port) = ui else {
+                if !has_real_ui {
+                    return Err((
+                        "headless_restart_unsupported".into(),
+                        "无界面宿主模式暂不支持触发重启类自更新".into(),
+                    ));
+                }
+                let Some(ref ui_port) = forwarded_ui else {
                     return Err((
                         "headless_restart_unsupported".into(),
                         "无界面宿主模式暂不支持触发重启类自更新".into(),
@@ -3714,6 +5233,10 @@ pub async fn remote_trigger_host_self_update(
                             && full_fallback.has_update
                             && !full_fallback.download_url.trim().is_empty()
                         {
+                            if let Ok(mut meta) = progress_meta.write() {
+                                meta.update_mode = "full_installer".to_owned();
+                                meta.file_size_bytes = full_fallback.file_size_bytes;
+                            }
                             full_fallback
                         } else {
                             return Err(("ota_apply_failed".to_owned(), core_err));
@@ -3742,26 +5265,13 @@ pub async fn remote_trigger_host_self_update(
             ));
         }
 
-        let safe_name = if info.file_name.trim().is_empty() {
-            #[cfg(target_os = "android")]
-            {
-                format!("kuku-remote-update-{clean_latest}.apk")
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                format!("kuku-remote-update-{clean_latest}")
-            }
-        } else {
-            Path::new(info.file_name.trim())
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("kuku-remote-update.bin")
-                .to_owned()
-        };
+        let safe_name =
+            resolve_ota_artifact_safe_name(&info.file_name, &info.download_url, &clean_latest);
         let dest = data_dir.join("updates").join(&safe_name);
         let ver_for_prog = clean_latest.clone();
-        let ui_for_prog = ui.clone();
-        let saved = download_verified_ota_artifact_with_progress(
+        let ui_for_prog = forwarded_ui.clone();
+        let saved = download_verified_ota_artifact_candidates_with_progress(
+            &info.download_mirrors,
             &info.download_url,
             &info.sha256,
             &dest,
@@ -3780,6 +5290,17 @@ pub async fn remote_trigger_host_self_update(
         .await
         .map_err(|e| ("ota_download_failed".to_owned(), e))?;
 
+        let saved_len = fs::metadata(&saved).map(|m| m.len()).unwrap_or(0);
+        emit_app_update_progress(
+            forwarded_ui.as_deref(),
+            "verifying",
+            &clean_latest,
+            saved_len,
+            saved_len,
+            0,
+            "已完成安装包完整性校验",
+        );
+
         #[cfg(target_os = "windows")]
         {
             if !allow_restart {
@@ -3788,7 +5309,13 @@ pub async fn remote_trigger_host_self_update(
                     "完整安装包升级需要重启被控端进程，当前请求未允许重启".into(),
                 ));
             }
-            let Some(ref ui_port) = ui else {
+            if !has_real_ui {
+                return Err((
+                    "headless_restart_unsupported".into(),
+                    "无界面宿主模式暂不支持静默安装重启".into(),
+                ));
+            }
+            let Some(ref ui_port) = forwarded_ui else {
                 return Err((
                     "headless_restart_unsupported".into(),
                     "无界面宿主模式暂不支持静默安装重启".into(),
@@ -3797,6 +5324,7 @@ pub async fn remote_trigger_host_self_update(
             let lower_name = saved.to_string_lossy().to_ascii_lowercase();
             if lower_name.ends_with(".exe") {
                 prepare_pre_installer_handoff(ui_port.as_ref(), &clean_latest, 4_500).await;
+                crate::desktop_host::restore_all_display_resolutions();
                 if launch_windows_installer_elevated_or_direct(&saved, "/S") {
                     ui_port.mark_quitting();
                     kuku_proto::mark_clean_process_exit(&data_dir);
@@ -3824,6 +5352,7 @@ pub async fn remote_trigger_host_self_update(
                     "/C msiexec.exe /i \"{msi_quoted}\" /passive /norestart && \"%WINDIR%\\explorer.exe\" \"{relaunch_quoted}\" --ota-relaunch --handoff"
                 );
                 prepare_pre_installer_handoff(ui_port.as_ref(), &clean_latest, 5_000).await;
+                crate::desktop_host::restore_all_display_resolutions();
                 if launch_windows_installer_elevated_or_direct(Path::new("cmd.exe"), &chain) {
                     ui_port.mark_quitting();
                     kuku_proto::mark_clean_process_exit(&data_dir);
@@ -3850,7 +5379,7 @@ pub async fn remote_trigger_host_self_update(
         #[cfg(target_os = "macos")]
         {
             let _ = allow_restart;
-            if ui.is_some() {
+            if has_real_ui {
                 let _ = std::process::Command::new("/usr/bin/open")
                     .arg(&saved)
                     .spawn();
@@ -3875,7 +5404,13 @@ pub async fn remote_trigger_host_self_update(
                     "完整安装包升级需要重启被控端进程，当前请求未允许重启".into(),
                 ));
             }
-            let Some(ref ui_port) = ui else {
+            if !has_real_ui {
+                return Err((
+                    "headless_restart_unsupported".into(),
+                    "无界面宿主模式暂不支持拉起桌面安装器".into(),
+                ));
+            }
+            let Some(ref ui_port) = forwarded_ui else {
                 return Err((
                     "headless_restart_unsupported".into(),
                     "无界面宿主模式暂不支持拉起桌面安装器".into(),
@@ -3899,7 +5434,9 @@ pub async fn remote_trigger_host_self_update(
         #[cfg(target_os = "android")]
         {
             let _ = allow_restart;
-            if let Some(ref ui_port) = ui {
+            if has_real_ui
+                && let Some(ref ui_port) = forwarded_ui
+            {
                 let _ = ui_port.android_install_apk(&saved.to_string_lossy());
             }
             Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
@@ -3979,6 +5516,7 @@ mod tests {
     #[test]
     fn split_ota_gate_matches_store_and_platform_rules() {
         if is_community_build()
+            || !crate::cloud_account::CLOUD_ENABLED
             || cfg!(target_os = "ios")
             || cfg!(all(target_os = "android", not(feature = "role-agent")))
         {
@@ -4196,6 +5734,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn multi_mirror_failover_skips_unreachable_and_corrupted_primary_to_healthy_secondary() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let good_payload: Vec<u8> = (0..16_384usize)
+            .map(|i| ((i.wrapping_mul(73) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        let expected_sha = hex_lower_32(&Sha256::digest(&good_payload));
+        let bad_payload = vec![0x55u8; 4096];
+
+        // 1. Unreachable local port (immediate connection refused)
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        // 2. Corrupted mirror returning wrong bytes (triggers SHA-256 mismatch)
+        let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_port = bad_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = bad_listener.accept().await else {
+                    break;
+                };
+                let body = bad_payload.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        // 3. Healthy fallback mirror returning verified bytes
+        let good_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_port = good_listener.local_addr().unwrap().port();
+        let good_shared = std::sync::Arc::new(good_payload.clone());
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = good_listener.accept().await else {
+                    break;
+                };
+                let body = std::sync::Arc::clone(&good_shared);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("kuku-ota-failover-{}", uuid::Uuid::new_v4()));
+        let dest = dir.join("bundle.tar.gz");
+        let candidates = vec![
+            format!("http://127.0.0.1:{dead_port}/dead.tar.gz"),
+            format!("http://127.0.0.1:{bad_port}/corrupted.tar.gz"),
+        ];
+        let fallback = format!("http://127.0.0.1:{good_port}/healthy.tar.gz");
+        let saved = download_verified_ota_artifact_candidates_with_progress(
+            &candidates,
+            &fallback,
+            &expected_sha,
+            &dest,
+            |_, _, _| {},
+        )
+        .await
+        .expect("failover to healthy tertiary mirror must succeed");
+        let got = std::fs::read(&saved).unwrap();
+        assert_eq!(got, good_payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ota_http_client_builds_with_pure_rust_webpki_tls_without_platform_verifier() {
         let _c_default = build_ota_http_client(false)
@@ -4281,5 +5901,435 @@ mod tests {
         assert_eq!(bin_args[4], "_");
         assert_eq!(bin_args[5], staged.as_os_str());
         assert_eq!(bin_args[6], target.as_os_str());
+    }
+
+    #[test]
+    fn validate_staged_ui_entry_script_blocks_boot_loop_and_index_script() {
+        let tmp =
+            std::env::temp_dir().join(format!("kuku-ui-entry-validate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("assets")).unwrap();
+        std::fs::write(
+            tmp.join("index.html"),
+            r#"<!doctype html><html><head><script type="module" crossorigin src="./assets/index-123.js"></script></head><body><div id="root"></div></body></html>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("assets/index-123.js"),
+            "console.log('boot entry');",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("assets/boot-loop.js"),
+            "export async function x(){ return invoke('get_hot_ui_boot_descriptor'); }",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("assets/main-abc.js"),
+            "import React from 'react'; invoke('confirm_hot_ui_healthy');",
+        )
+        .unwrap();
+
+        let err_boot = validate_staged_ui_entry_script(&tmp, "assets/boot-loop.js")
+            .expect_err("must reject script containing get_hot_ui_boot_descriptor");
+        assert!(err_boot.contains("get_hot_ui_boot_descriptor"));
+
+        let err_index = validate_staged_ui_entry_script(&tmp, "assets/index-123.js")
+            .expect_err("must reject script matching index.html module script");
+        assert!(err_index.contains("index.html"));
+
+        assert!(validate_staged_ui_entry_script(&tmp, "").is_err());
+        assert!(validate_staged_ui_entry_script(&tmp, "/assets/main-abc.js").is_err());
+        assert!(validate_staged_ui_entry_script(&tmp, "../assets/main-abc.js").is_err());
+
+        validate_staged_ui_entry_script(&tmp, "assets/main-abc.js")
+            .expect("valid React main-abc.js must pass");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r2_custom_cdn_prefers_single_stream_while_github_and_origin_keep_parallel_ranges() {
+        assert!(prefer_single_stream_full_get_for_cdn(
+            "https://r2-dl.kukuvm.com/remote/v0.1.9.008/KuKu-Remote-windows-x64-setup.exe"
+        ));
+        assert!(!prefer_single_stream_full_get_for_cdn(
+            "https://github.com/kukuvm/kuku-remote/releases/download/v0.1.9.008/app.exe"
+        ));
+        assert!(!prefer_single_stream_full_get_for_cdn(
+            "https://objects.githubusercontent.com/github-production-release-asset-123/app.exe"
+        ));
+        assert!(!prefer_single_stream_full_get_for_cdn(
+            "https://downloads.kukuvm.com/remote/v0.1.9.008/KuKu-Remote-windows-x64-setup.exe"
+        ));
+        assert!(!prefer_single_stream_full_get_for_cdn(
+            "http://127.0.0.1:9999/test.bin"
+        ));
+    }
+
+    #[cfg(not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    )))]
+    #[test]
+    fn is_hot_ui_version_blacklisted_detects_state_and_rollback_suppression() {
+        let dir =
+            std::env::temp_dir().join(format!("kuku-ui-blacklist-{}", uuid::Uuid::new_v4()));
+        assert!(!is_hot_ui_version_blacklisted(&dir, "0.1.9.123"));
+        assert!(!is_hot_ui_version_blacklisted(&dir, ""));
+
+        let root = dir.join("hot_ui");
+        let mut st = HotUiPersistedState {
+            active_version: Some("0.1.9.123".into()),
+            previous_good_version: None,
+            pending_boot_attempts: 1,
+            healthy_confirmed: false,
+            blacklisted_versions: Vec::new(),
+        };
+        save_hot_ui_state(&root, &st).unwrap();
+        assert!(!is_hot_ui_version_blacklisted(&dir, "0.1.9.123"));
+
+        if split_ota_enabled() {
+            // Official non-Lite builds: report boot failure blacklists `0.1.9.123` in state.json
+            report_hot_ui_boot_failure_inner(&dir, "v0.1.9.123", "watchdog_8s_timeout");
+        } else {
+            // Community / Lite builds: `report_hot_ui_boot_failure_inner` is intentionally a no-op;
+            // verify `is_hot_ui_version_blacklisted` still detects persisted `state.json` blacklist entries.
+            report_hot_ui_boot_failure_inner(&dir, "v0.1.9.123", "watchdog_8s_timeout");
+            assert!(!is_hot_ui_version_blacklisted(&dir, "0.1.9.123"));
+            st.blacklisted_versions.push("0.1.9.123".into());
+            save_hot_ui_state(&root, &st).unwrap();
+        }
+        assert!(is_hot_ui_version_blacklisted(&dir, "0.1.9.123"));
+        assert!(is_hot_ui_version_blacklisted(&dir, "v0.1.9.123"));
+        assert!(!is_hot_ui_version_blacklisted(&dir, "0.1.9.124"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monotonic_progress_tracker_clamps_out_of_order_workers_and_mirror_fallback() {
+        let tracker = std::sync::Arc::new(MonotonicProgressTracker::new(7));
+        let e1 = tracker.record("checking", "0.1.9.010", 0, 0, 0, "checking");
+        assert_eq!(e1.run_id, 7);
+        assert_eq!(e1.seq, 1);
+        assert_eq!(e1.percent, 0);
+
+        let e2 = tracker.record("downloading", "0.1.9.010", 400, 1000, 100, "dl");
+        assert_eq!(e2.seq, 2);
+        assert_eq!(e2.downloaded_bytes, 400);
+        assert_eq!(e2.percent, 40);
+
+        // Out-of-order worker reporting smaller byte count must not regress
+        let e3 = tracker.record("downloading", "0.1.9.010", 250, 1000, 90, "dl");
+        assert_eq!(e3.seq, 3);
+        assert_eq!(e3.downloaded_bytes, 400);
+        assert_eq!(e3.percent, 40);
+
+        // Mirror failover resetting to (0, 0) must preserve high-water mark
+        let e4 = tracker.record("downloading", "0.1.9.010", 0, 0, 0, "failover");
+        assert_eq!(e4.seq, 4);
+        assert_eq!(e4.downloaded_bytes, 400);
+        assert_eq!(e4.total_bytes, 1000);
+        assert_eq!(e4.percent, 40);
+
+        // Multi-threaded stress check for strict monotonicity of (seq, downloaded_bytes, percent)
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<AppUpdateProgressEvent>::new()));
+        let mut handles = Vec::new();
+        for tid in 0..6u64 {
+            let t = std::sync::Arc::clone(&tracker);
+            let evs = std::sync::Arc::clone(&events);
+            handles.push(std::thread::spawn(move || {
+                for step in 0..20u64 {
+                    let bytes = if step % 3 == 0 {
+                        100 + tid * 10
+                    } else {
+                        400 + step * 30 + tid * 5
+                    };
+                    let ev = t.record("downloading", "0.1.9.010", bytes.min(1000), 1000, 500, "dl");
+                    evs.lock().unwrap().push(ev);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut collected = events.lock().unwrap().clone();
+        collected.sort_by_key(|e| e.seq);
+        for w in collected.windows(2) {
+            assert_eq!(w[1].seq, w[0].seq + 1);
+            assert!(w[1].downloaded_bytes >= w[0].downloaded_bytes);
+            assert!(w[1].percent >= w[0].percent);
+        }
+
+        let e_ver = tracker.record("verifying", "0.1.9.010", 1000, 1000, 0, "verifying");
+        assert_eq!(e_ver.percent, 100);
+        let e_done = tracker.record("done", "0.1.9.010", 1000, 1000, 0, "done");
+        assert_eq!(e_done.seq, e_ver.seq + 1);
+        assert_eq!(e_done.percent, 100);
+
+        // MonotonicDownloadReporter must not emit 0 on failover after partial progress
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, u64, u64)>::new()));
+        let rec_clone = std::sync::Arc::clone(&recorded);
+        let reporter = MonotonicDownloadReporter::new(std::sync::Arc::new(move |dl, tot, bps| {
+            rec_clone.lock().unwrap().push((dl, tot, bps));
+        }));
+        reporter.report_initial_or_preserve(1000);
+        reporter.report_throttled(600, 1000, 120, 0);
+        reporter.report_initial_or_preserve(0);
+        reporter.report_throttled(200, 1000, 80, 0);
+        let got = recorded.lock().unwrap();
+        assert_eq!(got[0], (0, 1000, 0));
+        assert_eq!(got[1], (600, 1000, 120));
+        assert_eq!(got.len(), 3, "failover report_initial_or_preserve must not emit 0");
+        assert_eq!(got[2], (600, 1000, 80));
+    }
+
+    #[test]
+    fn ota_coordinator_single_flight_and_persisted_failure_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("kuku-ota-coord-{}", uuid::Uuid::new_v4()));
+        let coord = OtaUpdateCoordinator::new();
+
+        let run_id = match coord.acquire_or_active(Some(&dir)) {
+            OtaAcquireResult::Acquired { run_id } => run_id,
+            OtaAcquireResult::Active(v) => panic!("expected Acquired, got {v:?}"),
+        };
+        assert_eq!(run_id, 1);
+        assert!(coord.is_in_flight());
+
+        let ev = coord
+            .emit_progress(
+                None,
+                Some(run_id),
+                OtaProgressUpdate {
+                    stage: "downloading",
+                    version: "0.1.9.020",
+                    downloaded_bytes: 512,
+                    total_bytes: 1024,
+                    speed_bps: 256,
+                    detail: "downloading",
+                },
+            )
+            .expect("active run emission must succeed");
+        assert_eq!(ev.run_id, 1);
+        assert_eq!(ev.seq, 1);
+        assert_eq!(ev.percent, 50);
+
+        // Stale run_id must be ignored
+        assert!(
+            coord
+                .emit_progress(
+                    None,
+                    Some(999),
+                    OtaProgressUpdate {
+                        stage: "downloading",
+                        version: "0.1.9.020",
+                        downloaded_bytes: 10,
+                        total_bytes: 100,
+                        speed_bps: 0,
+                        detail: "stale",
+                    },
+                )
+                .is_none()
+        );
+
+        // Concurrent acquire must return Active with latest_progress
+        match coord.acquire_or_active(Some(&dir)) {
+            OtaAcquireResult::Active(view) => {
+                assert!(view.in_flight);
+                assert_eq!(view.run_id, 1);
+                assert_eq!(view.latest_progress, Some(ev.clone()));
+                assert!(view.last_failure.is_none());
+            }
+            OtaAcquireResult::Acquired { run_id } => {
+                panic!("must not acquire second run while in flight: {run_id}");
+            }
+        }
+
+        let failure = PersistedOtaFailure {
+            version: "0.1.9.020".to_owned(),
+            stage: "downloading".to_owned(),
+            error: "all mirrors failed".to_owned(),
+            mirror_errors: vec![
+                "mirror #1/2 (https://m1.example): timeout".to_owned(),
+                "mirror #2/2 (https://m2.example): HTTP 404".to_owned(),
+            ],
+            platform_slot: "linux-x86_64".to_owned(),
+            timestamp_ms: 1_700_000_000_000,
+        };
+        coord.finish_run(run_id, Some(&dir), Some(&failure));
+        assert!(!coord.is_in_flight());
+        assert!(last_ota_failure_path(&dir).is_file());
+
+        let state_after_fail = coord.get_app_update_state(Some(&dir));
+        assert!(!state_after_fail.in_flight);
+        assert_eq!(state_after_fail.run_id, 1);
+        assert_eq!(state_after_fail.latest_progress, Some(ev));
+        assert_eq!(state_after_fail.last_failure, Some(failure.clone()));
+
+        // Serde roundtrip + #[serde(default)] compatibility for legacy AppUpdateProgressEvent
+        let state_json = serde_json::to_string(&state_after_fail).unwrap();
+        let decoded_state: AppUpdateStateView = serde_json::from_str(&state_json).unwrap();
+        assert_eq!(decoded_state, state_after_fail);
+
+        let legacy_ev_json = r#"{"stage":"downloading","version":"0.1.9.001","downloaded_bytes":10,"total_bytes":20,"percent":50,"speed_bps":5,"detail":"ok"}"#;
+        let legacy_ev: AppUpdateProgressEvent = serde_json::from_str(legacy_ev_json).unwrap();
+        assert_eq!(legacy_ev.run_id, 0);
+        assert_eq!(legacy_ev.seq, 0);
+
+        // Second run succeeds -> clears persisted failure
+        let run2 = match coord.acquire_or_active(Some(&dir)) {
+            OtaAcquireResult::Acquired { run_id } => run_id,
+            OtaAcquireResult::Active(v) => panic!("expected Acquired run 2, got {v:?}"),
+        };
+        assert_eq!(run2, 2);
+        coord.finish_run(run2, Some(&dir), None);
+        assert!(!last_ota_failure_path(&dir).exists());
+        assert!(coord.get_app_update_state(Some(&dir)).last_failure.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mirror_error_collection_includes_final_mirror_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let not_found_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let not_found_port = not_found_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = not_found_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("kuku-ota-mirror-errs-{}", uuid::Uuid::new_v4()));
+        let dest = dir.join("missing.bin");
+        let candidates = vec![format!("http://127.0.0.1:{dead_port}/m1.bin")];
+        let fallback = format!("http://127.0.0.1:{not_found_port}/m2.bin");
+
+        let err = download_verified_ota_artifact_candidates_detailed(
+            &candidates,
+            &fallback,
+            "",
+            &dest,
+            |_, _, _| {},
+        )
+        .await
+        .expect_err("all mirrors failing must return OtaDownloadError");
+
+        assert_eq!(err.mirror_errors.len(), 2);
+        assert!(err.mirror_errors[0].contains("mirror #1/2"));
+        assert!(err.mirror_errors[1].contains("mirror #2/2"));
+        assert!(err.mirror_errors[1].contains("404"));
+        assert!(err.message.contains("404"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_file_guard_atomic_replace_and_pkexec_trap_cleanup() {
+        let dir =
+            std::env::temp_dir().join(format!("kuku-ota-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. TempFileGuard removes temp file when dropped without disarm()
+        let dropped_tmp = dir.join("aborted.part.1");
+        std::fs::write(&dropped_tmp, b"partial").unwrap();
+        {
+            let _guard = TempFileGuard::new(dropped_tmp.clone());
+        }
+        assert!(!dropped_tmp.exists(), "TempFileGuard must delete undisarmed file on drop");
+
+        // 2. TempFileGuard preserves file after disarm() and atomic_replace_file swaps cleanly
+        let staged_tmp = dir.join("good.part.2");
+        let target_file = dir.join("installed.bin");
+        std::fs::write(&target_file, b"old-binary").unwrap();
+        std::fs::write(&staged_tmp, b"new-binary").unwrap();
+        {
+            let mut guard = TempFileGuard::new(staged_tmp.clone());
+            atomic_replace_file(guard.path(), &target_file).unwrap();
+            guard.disarm();
+        }
+        assert!(!staged_tmp.exists());
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"new-binary");
+
+        // 3. build_linux_binary_install_pkexec_args includes POSIX trap cleanup
+        let staged = dir.join("missing-src");
+        let target = dir.join("pkexec-target");
+        let args = build_linux_binary_install_pkexec_args(&staged, &target);
+        let script = args[3].to_string_lossy();
+        assert!(script.contains("trap cleanup EXIT INT TERM HUP"));
+        assert!(script.contains("rm -f -- \"$tmp\""));
+
+        #[cfg(unix)]
+        {
+            let status = std::process::Command::new(&args[0])
+                .args(&args[1..])
+                .status()
+                .unwrap();
+            assert!(!status.success(), "missing staged source must fail");
+            let leftover_stage = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".kuku-stage."));
+            assert!(!leftover_stage, "POSIX trap must clean up .kuku-stage.$$ on failure");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_full_installer_artifact_rejects_ui_and_core_bundles_and_preserves_url_ext() {
+        for os in ["linux", "windows", "macos", "android", "ios"] {
+            assert!(!is_native_full_installer_artifact_for_os(
+                "ui-bundle-0.1.9.014.tar.gz",
+                "https://downloads.kukuvm.com/ota/ui-bundle-0.1.9.014.tar.gz",
+                os,
+            ));
+            assert!(!is_native_full_installer_artifact_for_os(
+                "kuku-remote-core-linux-x64-0.1.9.014.gz",
+                "https://downloads.kukuvm.com/ota/kuku-remote-core-linux-x64-0.1.9.014.gz?v=1",
+                os,
+            ));
+            assert!(!is_native_full_installer_artifact_for_os("", "", os));
+        }
+
+        assert!(is_native_full_installer_artifact_for_os(
+            "kuku-remote_0.1.9.014_amd64.deb",
+            "https://downloads.kukuvm.com/dl/kuku-remote_0.1.9.014_amd64.deb?sig=abc",
+            "linux",
+        ));
+        assert!(is_native_full_installer_artifact_for_os(
+            "",
+            "https://downloads.kukuvm.com/dl/kuku-remote_0.1.9.014_amd64.AppImage?sig=abc#top",
+            "linux",
+        ));
+        assert!(!is_native_full_installer_artifact_for_os(
+            "kuku-remote_0.1.9.014_amd64.tar.gz",
+            "https://downloads.kukuvm.com/dl/kuku-remote_0.1.9.014_amd64.tar.gz",
+            "linux",
+        ));
+        assert_eq!(
+            resolve_ota_artifact_safe_name(
+                "",
+                "https://downloads.kukuvm.com/releases/kuku-remote_0.1.9.014_amd64.deb?token=xyz#frag",
+                "0.1.9.014",
+            ),
+            "kuku-remote_0.1.9.014_amd64.deb"
+        );
     }
 }

@@ -5,6 +5,11 @@
 
 import type { StreamQualityPreset } from "../types/remote.ts";
 import {
+  DEFAULT_CUSTOM_STAGE_SHORTCUTS,
+  normalizeCustomStageShortcuts,
+  type CustomStageShortcutsMap,
+} from "./customShortcuts.ts";
+import {
   normalizeSmartClipboardWindowMinutes,
   type SmartClipboardWindowMinutes,
 } from "./smartClipboard.ts";
@@ -30,7 +35,34 @@ export type StageNonLockedTopBarMode = Exclude<StageTopBarMode, "locked_hidden">
 
 export type DesktopStageWindowMode = "tabs" | "separate";
 
+export type FitWindowDisplayTarget = "physical" | "virtual_experimental";
+
 export type MacWinKeymapMode = "smart_hybrid" | "direct" | "swap_cmd_ctrl";
+
+export type MacModifierTarget = "control" | "option" | "command";
+
+export interface WinToMacModifierMap {
+  ctrl: MacModifierTarget;
+  meta: MacModifierTarget;
+  alt: MacModifierTarget;
+}
+
+export type WinToMacModifierPreset = "default" | "physical_mac" | "direct" | "custom";
+
+export const WIN_TO_MAC_MODIFIER_PRESETS: Readonly<
+  Record<Exclude<WinToMacModifierPreset, "custom">, WinToMacModifierMap>
+> = {
+  /** Existing default: Ctrl -> Command, Win -> Control, Alt -> Option. */
+  default: { ctrl: "command", meta: "control", alt: "option" },
+  /** Physical Apple bottom-row layout: Ctrl (far left) -> Control, Win (middle) -> Option, Alt (next to Space) -> Command. */
+  physical_mac: { ctrl: "control", meta: "option", alt: "command" },
+  /** Strict 1:1 HID passthrough: Ctrl -> Control, Win -> Command, Alt -> Option. */
+  direct: { ctrl: "control", meta: "command", alt: "option" },
+};
+
+export const DEFAULT_WIN_TO_MAC_MODIFIER_MAP: WinToMacModifierMap = {
+  ...WIN_TO_MAC_MODIFIER_PRESETS.default,
+};
 
 export type MobileNativeOrientationCommand =
   | "auto"
@@ -63,8 +95,12 @@ export interface StageShortcutPreferences {
   mobileAutoPipOnBackground: boolean;
   /** Intercept OS-level shortcuts (`Win`, `Alt+Tab`, `Cmd+Tab`, `Cmd+Space`, `Ctrl+Arrows`) while the remote desktop window is focused. */
   captureSystemShortcuts: boolean;
+  /** Strictly intercept bare modifier taps/holds (`Ctrl` / `Shift`) when `captureSystemShortcuts` is enabled so local tools (e.g. double-tap Ctrl launchers) never see them; temporarily disables local double-tap Ctrl unlock. */
+  captureBareModifiers: boolean;
   /** Cross-OS Command / Win / Ctrl modifier mapping mode (`"smart_hybrid"` [default]: single-tap Command = Win, chords/clicks Command+... = Ctrl+..., Control = Win; `"direct"`: 1:1 Command <-> Win & Control <-> Ctrl; `"swap_cmd_ctrl"`: full Command <-> Ctrl swap). */
   macWinKeymapMode: MacWinKeymapMode;
+  /** Windows / Linux -> macOS physical modifier mapping (`ctrl`, `meta`/`Win`, `alt` -> `control` | `option` | `command`). */
+  winToMacModifierMap: WinToMacModifierMap;
   /** Forward multi-touch trackpad gestures (pinch zoom, rotate, smart zoom, 2/3/4-finger swipes, Force Touch) directly to the remote host instead of zooming the local stage canvas. */
   trackpadGesturePassthrough: boolean;
   /** Controls visibility of the mobile IME auxiliary shortcut bar (`Esc`/`Tab`/`Ctrl`...) above the soft keyboard. */
@@ -109,12 +145,18 @@ export interface StageShortcutPreferences {
   defaultLockHostOnDisconnect: boolean;
   /** Show left-edge mobile shortcut trigger handles during a mobile remote session (`true` default). */
   mobileEdgeShortcutsVisible: boolean;
+  /** Collapse left-edge mobile shortcut trigger pills into a flush-left reveal tab (`false` default). */
+  mobileEdgeTriggersCollapsed: boolean;
   /** Auto-hide the floating mobile quick-action bar after 4s of inactivity (`false` default). */
   mobileAutoHideToolbar: boolean;
   /** Show microphone toggle directly inside the mobile floating quick-action bar (`false` default). */
   mobileShowMicInQuickBar: boolean;
   /** Automatically create a matching virtual display on mobile when host aspect ratio differs > 4% (`false` default). */
   mobileAutoVddOnAspectMismatch: boolean;
+  /** Target display strategy for "Fit Window Resolution" (`"physical"` default mutates the current monitor temporarily; `"virtual_experimental"` never mutates physical monitors and uses a session virtual display when ready). */
+  fitWindowDisplayTarget: FitWindowDisplayTarget;
+  /** User-configurable exclusive stage hotkeys (Ctrl+Alt+F fullscreen toggle, topbar lock, monitor switch, mouse lock, exit stage). */
+  customShortcuts: CustomStageShortcutsMap;
 }
 
 export const STAGE_PREFS_STORAGE_KEY = "kuku.remote.stagePrefs.v2";
@@ -128,10 +170,12 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   customIntervalAdjusted: false,
   spacebarHandPan: false,
   showMinimapOnOverflow: true,
-  keepConnectionOnStageExit: true,
+  keepConnectionOnStageExit: false,
   mobileAutoPipOnBackground: true,
   captureSystemShortcuts: true,
+  captureBareModifiers: false,
   macWinKeymapMode: "smart_hybrid",
+  winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
   trackpadGesturePassthrough: true,
   mobileImeShortcutBarMode: "landscape_auto",
   mobileImeShortcutBarStyle: "standard",
@@ -151,9 +195,12 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   defaultPrivacyBlackoutOnConnect: false,
   defaultLockHostOnDisconnect: false,
   mobileEdgeShortcutsVisible: true,
+  mobileEdgeTriggersCollapsed: false,
   mobileAutoHideToolbar: false,
   mobileShowMicInQuickBar: false,
   mobileAutoVddOnAspectMismatch: false,
+  fitWindowDisplayTarget: "physical",
+  customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
 };
 
 function getStorageSafe(): Storage | null {
@@ -269,6 +316,16 @@ export function normalizeDesktopStageWindowMode(
   return fallback;
 }
 
+export function normalizeFitWindowDisplayTarget(
+  val: unknown,
+  fallback: FitWindowDisplayTarget = DEFAULT_STAGE_SHORTCUT_PREFS.fitWindowDisplayTarget
+): FitWindowDisplayTarget {
+  if (val === "physical" || val === "virtual_experimental") {
+    return val;
+  }
+  return fallback;
+}
+
 export function normalizeMacWinKeymapMode(
   val: unknown,
   fallback: MacWinKeymapMode = DEFAULT_STAGE_SHORTCUT_PREFS.macWinKeymapMode
@@ -283,6 +340,53 @@ export function cycleNextMacWinKeymapMode(cur: MacWinKeymapMode): MacWinKeymapMo
   if (cur === "smart_hybrid") return "direct";
   if (cur === "direct") return "swap_cmd_ctrl";
   return "smart_hybrid";
+}
+
+export function normalizeMacModifierTarget(
+  val: unknown,
+  fallback: MacModifierTarget
+): MacModifierTarget {
+  if (val === "control" || val === "option" || val === "command") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeWinToMacModifierMap(
+  val: unknown,
+  fallback: WinToMacModifierMap = DEFAULT_WIN_TO_MAC_MODIFIER_MAP
+): WinToMacModifierMap {
+  if (!val || typeof val !== "object") {
+    return { ...fallback };
+  }
+  const obj = val as Partial<Record<keyof WinToMacModifierMap, unknown>>;
+  return {
+    ctrl: normalizeMacModifierTarget(obj.ctrl, fallback.ctrl),
+    meta: normalizeMacModifierTarget(obj.meta, fallback.meta),
+    alt: normalizeMacModifierTarget(obj.alt, fallback.alt),
+  };
+}
+
+export function detectWinToMacModifierPreset(
+  map: WinToMacModifierMap
+): WinToMacModifierPreset {
+  const matches = (preset: WinToMacModifierMap) =>
+    map.ctrl === preset.ctrl && map.meta === preset.meta && map.alt === preset.alt;
+  if (matches(WIN_TO_MAC_MODIFIER_PRESETS.default)) return "default";
+  if (matches(WIN_TO_MAC_MODIFIER_PRESETS.physical_mac)) return "physical_mac";
+  if (matches(WIN_TO_MAC_MODIFIER_PRESETS.direct)) return "direct";
+  return "custom";
+}
+
+export function hasDuplicateWinToMacModifierTargets(map: WinToMacModifierMap): boolean {
+  return new Set([map.ctrl, map.meta, map.alt]).size < 3;
+}
+
+export function cycleNextWinToMacModifierMap(cur: WinToMacModifierMap): WinToMacModifierMap {
+  const preset = detectWinToMacModifierPreset(cur);
+  if (preset === "default") return { ...WIN_TO_MAC_MODIFIER_PRESETS.physical_mac };
+  if (preset === "physical_mac") return { ...WIN_TO_MAC_MODIFIER_PRESETS.direct };
+  return { ...WIN_TO_MAC_MODIFIER_PRESETS.default };
 }
 
 export function clampNormalizedRatio(
@@ -363,9 +467,16 @@ export function computeToggleLockHideTopBarPatch(
   };
 }
 
+export interface DesktopNotchAvoidBand {
+  leftPx: number;
+  rightPx: number;
+  marginPx?: number;
+}
+
 /**
  * Computes a clamped pixel `left` position for the ~64px top pull-tab capsule so it never overlaps
- * macOS overlay traffic lights (`x < 84px`) or the right-edge Android action dock rail (`54px`).
+ * macOS overlay traffic lights (`x < 84px`), the right-edge Android action dock rail (`54px`), or
+ * an active MacBook camera housing (`notchAvoidBand`) in borderless fullscreen.
  */
 export function clampDesktopPullTabLeftPx(params: {
   ratio: number;
@@ -373,6 +484,7 @@ export function clampDesktopPullTabLeftPx(params: {
   pillWidth?: number;
   macTrafficLightInset?: number;
   hasRightAndroidDockRail?: boolean;
+  notchAvoidBand?: DesktopNotchAvoidBand | null;
 }): number {
   const pillW = Math.max(40, params.pillWidth ?? 64);
   const vw = Math.max(240, params.viewportWidth || 1200);
@@ -381,7 +493,27 @@ export function clampDesktopPullTabLeftPx(params: {
   const maxLeft = Math.max(minLeft, vw - pillW - rightReserve);
   const safeRatio = clampNormalizedRatio(params.ratio, 0.06, 0.94, 0.5);
   const desiredLeft = Math.round(vw * safeRatio - pillW / 2);
-  return Math.min(maxLeft, Math.max(minLeft, desiredLeft));
+  const clamped = Math.min(maxLeft, Math.max(minLeft, desiredLeft));
+  const notch = params.notchAvoidBand;
+  if (!notch || !(notch.rightPx > notch.leftPx)) {
+    return clamped;
+  }
+  const margin = Math.max(0, Math.round(notch.marginPx ?? 12));
+  const exclLeft = Math.max(0, Math.floor(notch.leftPx) - margin);
+  const exclRight = Math.min(vw, Math.ceil(notch.rightPx) + margin);
+  if (clamped < exclRight && clamped + pillW > exclLeft) {
+    const rightCand = exclRight;
+    const leftCand = exclLeft - pillW;
+    const canRight = rightCand <= maxLeft;
+    const canLeft = leftCand >= minLeft;
+    const desiredCenter = desiredLeft + pillW / 2;
+    const notchCenter = (notch.leftPx + notch.rightPx) / 2;
+    if (desiredCenter < notchCenter) {
+      return canLeft ? leftCand : canRight ? rightCand : clamped;
+    }
+    return canRight ? rightCand : canLeft ? leftCand : clamped;
+  }
+  return clamped;
 }
 
 /**
@@ -444,10 +576,49 @@ export function resolveDesiredMobileStageOrientation(params: {
   return params.isDesktopTarget ? "auto_landscape" : "auto";
 }
 
+type StoredStageShortcutPreferences = Partial<StageShortcutPreferences> & {
+  keepConnectionOnStageExitExplicit?: boolean;
+};
+
+function readRawStoredStagePrefsMeta(storage: Storage | null): {
+  keepConnectionOnStageExitExplicit: boolean;
+} {
+  if (!storage) {
+    return { keepConnectionOnStageExitExplicit: false };
+  }
+  try {
+    const raw = storage.getItem(STAGE_PREFS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as StoredStageShortcutPreferences;
+      if (parsed && typeof parsed === "object") {
+        return {
+          keepConnectionOnStageExitExplicit: parsed.keepConnectionOnStageExitExplicit === true,
+        };
+      }
+    }
+  } catch {
+    // ignore malformed storage JSON
+  }
+  return { keepConnectionOnStageExitExplicit: false };
+}
+
 function normalizeStageShortcutPreferences(
-  parsed: Partial<StageShortcutPreferences>,
+  parsed: StoredStageShortcutPreferences,
   preserveSpacebarHandPan: boolean
 ): StageShortcutPreferences {
+  const macWinKeymapMode = normalizeMacWinKeymapMode(
+    parsed.macWinKeymapMode,
+    DEFAULT_STAGE_SHORTCUT_PREFS.macWinKeymapMode
+  );
+  const winToMacModifierMap =
+    parsed.winToMacModifierMap && typeof parsed.winToMacModifierMap === "object"
+      ? normalizeWinToMacModifierMap(
+          parsed.winToMacModifierMap,
+          DEFAULT_WIN_TO_MAC_MODIFIER_MAP
+        )
+      : macWinKeymapMode === "direct"
+      ? { ...WIN_TO_MAC_MODIFIER_PRESETS.direct }
+      : { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP };
   return {
     doubleTapCtrlUnlock:
       typeof parsed.doubleTapCtrlUnlock === "boolean"
@@ -472,7 +643,9 @@ function normalizeStageShortcutPreferences(
         : DEFAULT_STAGE_SHORTCUT_PREFS.showMinimapOnOverflow,
     keepConnectionOnStageExit:
       typeof parsed.keepConnectionOnStageExit === "boolean"
-        ? parsed.keepConnectionOnStageExit
+        ? parsed.keepConnectionOnStageExitExplicit === true
+          ? parsed.keepConnectionOnStageExit
+          : false
         : DEFAULT_STAGE_SHORTCUT_PREFS.keepConnectionOnStageExit,
     mobileAutoPipOnBackground:
       typeof parsed.mobileAutoPipOnBackground === "boolean"
@@ -482,10 +655,12 @@ function normalizeStageShortcutPreferences(
       typeof parsed.captureSystemShortcuts === "boolean"
         ? parsed.captureSystemShortcuts
         : DEFAULT_STAGE_SHORTCUT_PREFS.captureSystemShortcuts,
-    macWinKeymapMode: normalizeMacWinKeymapMode(
-      parsed.macWinKeymapMode,
-      DEFAULT_STAGE_SHORTCUT_PREFS.macWinKeymapMode
-    ),
+    captureBareModifiers:
+      typeof parsed.captureBareModifiers === "boolean"
+        ? parsed.captureBareModifiers
+        : DEFAULT_STAGE_SHORTCUT_PREFS.captureBareModifiers,
+    macWinKeymapMode,
+    winToMacModifierMap,
     trackpadGesturePassthrough:
       typeof parsed.trackpadGesturePassthrough === "boolean"
         ? parsed.trackpadGesturePassthrough
@@ -568,6 +743,10 @@ function normalizeStageShortcutPreferences(
       typeof parsed.mobileEdgeShortcutsVisible === "boolean"
         ? parsed.mobileEdgeShortcutsVisible
         : DEFAULT_STAGE_SHORTCUT_PREFS.mobileEdgeShortcutsVisible,
+    mobileEdgeTriggersCollapsed:
+      typeof parsed.mobileEdgeTriggersCollapsed === "boolean"
+        ? parsed.mobileEdgeTriggersCollapsed
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileEdgeTriggersCollapsed,
     mobileAutoHideToolbar:
       typeof parsed.mobileAutoHideToolbar === "boolean"
         ? parsed.mobileAutoHideToolbar
@@ -580,13 +759,22 @@ function normalizeStageShortcutPreferences(
       typeof parsed.mobileAutoVddOnAspectMismatch === "boolean"
         ? parsed.mobileAutoVddOnAspectMismatch
         : DEFAULT_STAGE_SHORTCUT_PREFS.mobileAutoVddOnAspectMismatch,
+    fitWindowDisplayTarget: normalizeFitWindowDisplayTarget(
+      parsed.fitWindowDisplayTarget,
+      DEFAULT_STAGE_SHORTCUT_PREFS.fitWindowDisplayTarget
+    ),
+    customShortcuts: normalizeCustomStageShortcuts(parsed.customShortcuts),
   };
 }
 
 export function loadStageShortcutPreferences(): StageShortcutPreferences {
   const storage = getStorageSafe();
   if (!storage) {
-    return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
+    return {
+      ...DEFAULT_STAGE_SHORTCUT_PREFS,
+      winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+      customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
+    };
   }
   try {
     const raw = storage.getItem(STAGE_PREFS_STORAGE_KEY);
@@ -601,14 +789,28 @@ export function loadStageShortcutPreferences(): StageShortcutPreferences {
   }
   try {
     const legacyRaw = storage.getItem(LEGACY_STAGE_PREFS_STORAGE_KEY);
-    if (!legacyRaw) return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
+    if (!legacyRaw) {
+      return {
+        ...DEFAULT_STAGE_SHORTCUT_PREFS,
+        winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+        customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
+      };
+    }
     const legacyParsed = JSON.parse(legacyRaw) as Partial<StageShortcutPreferences>;
     if (!legacyParsed || typeof legacyParsed !== "object") {
-      return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
+      return {
+        ...DEFAULT_STAGE_SHORTCUT_PREFS,
+        winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+        customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
+      };
     }
     return normalizeStageShortcutPreferences(legacyParsed, false);
   } catch {
-    return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
+    return {
+      ...DEFAULT_STAGE_SHORTCUT_PREFS,
+      winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+      customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
+    };
   }
 }
 
@@ -619,6 +821,22 @@ export function saveStageShortcutPreferences(
   const next: StageShortcutPreferences = {
     ...current,
     ...patch,
+    captureBareModifiers:
+      patch.captureBareModifiers !== undefined
+        ? Boolean(patch.captureBareModifiers)
+        : current.captureBareModifiers,
+    macWinKeymapMode:
+      patch.macWinKeymapMode !== undefined
+        ? normalizeMacWinKeymapMode(patch.macWinKeymapMode, current.macWinKeymapMode)
+        : current.macWinKeymapMode,
+    winToMacModifierMap:
+      patch.winToMacModifierMap !== undefined
+        ? normalizeWinToMacModifierMap(patch.winToMacModifierMap, current.winToMacModifierMap)
+        : { ...current.winToMacModifierMap },
+    customShortcuts:
+      patch.customShortcuts !== undefined
+        ? normalizeCustomStageShortcuts({ ...current.customShortcuts, ...patch.customShortcuts })
+        : { ...current.customShortcuts },
     doubleTapIntervalMs:
       patch.doubleTapIntervalMs !== undefined
         ? clampInterval(patch.doubleTapIntervalMs, current.doubleTapIntervalMs)
@@ -732,6 +950,10 @@ export function saveStageShortcutPreferences(
       patch.mobileEdgeShortcutsVisible !== undefined
         ? Boolean(patch.mobileEdgeShortcutsVisible)
         : current.mobileEdgeShortcutsVisible,
+    mobileEdgeTriggersCollapsed:
+      patch.mobileEdgeTriggersCollapsed !== undefined
+        ? Boolean(patch.mobileEdgeTriggersCollapsed)
+        : current.mobileEdgeTriggersCollapsed,
     mobileAutoHideToolbar:
       patch.mobileAutoHideToolbar !== undefined
         ? Boolean(patch.mobileAutoHideToolbar)
@@ -744,11 +966,26 @@ export function saveStageShortcutPreferences(
       patch.mobileAutoVddOnAspectMismatch !== undefined
         ? Boolean(patch.mobileAutoVddOnAspectMismatch)
         : current.mobileAutoVddOnAspectMismatch,
+    fitWindowDisplayTarget:
+      patch.fitWindowDisplayTarget !== undefined
+        ? normalizeFitWindowDisplayTarget(
+            patch.fitWindowDisplayTarget,
+            current.fitWindowDisplayTarget
+          )
+        : current.fitWindowDisplayTarget,
   };
   const storage = getStorageSafe();
+  const prevMeta = readRawStoredStagePrefsMeta(storage);
+  const keepConnectionOnStageExitExplicit =
+    patch.keepConnectionOnStageExit !== undefined
+      ? true
+      : prevMeta.keepConnectionOnStageExitExplicit;
   if (storage) {
     try {
-      storage.setItem(STAGE_PREFS_STORAGE_KEY, JSON.stringify(next));
+      const persisted: StoredStageShortcutPreferences = keepConnectionOnStageExitExplicit
+        ? { ...next, keepConnectionOnStageExitExplicit: true }
+        : next;
+      storage.setItem(STAGE_PREFS_STORAGE_KEY, JSON.stringify(persisted));
     } catch {
       // ignore storage quota errors
     }
@@ -770,6 +1007,16 @@ export function loadMobileEdgeShortcutsVisible(): boolean {
 export function saveMobileEdgeShortcutsVisible(visible: boolean): boolean {
   const next = Boolean(visible);
   saveStageShortcutPreferences({ mobileEdgeShortcutsVisible: next });
+  return next;
+}
+
+export function loadMobileEdgeTriggersCollapsed(): boolean {
+  return loadStageShortcutPreferences().mobileEdgeTriggersCollapsed;
+}
+
+export function saveMobileEdgeTriggersCollapsed(collapsed: boolean): boolean {
+  const next = Boolean(collapsed);
+  saveStageShortcutPreferences({ mobileEdgeTriggersCollapsed: next });
   return next;
 }
 
@@ -805,6 +1052,8 @@ export function saveMobileAutoVddOnAspectMismatch(enabled: boolean): boolean {
 
 // ---- Persisted Stage Scale Mode & Stream Quality Preferences (`globalDefault` + `byHost` LRU) ----
 
+export type PreferredVideoCodec = "auto" | "h264" | "hevc" | "av1" | "vp9";
+
 export interface StageDisplayPreferences {
   scaleMode: StageScaleMode;
   customPhysicalScale: number;
@@ -812,6 +1061,8 @@ export interface StageDisplayPreferences {
   userStreamFps: number | null;
   customBitrateMbps: number | null;
   preferYuv444: boolean;
+  dataSaver: boolean;
+  preferredCodec: PreferredVideoCodec;
 }
 
 export interface StageHostDisplayPreferencesEntry extends StageDisplayPreferences {
@@ -834,13 +1085,17 @@ export const DEFAULT_STAGE_DISPLAY_PREFS: StageDisplayPreferences = {
   userStreamFps: null,
   customBitrateMbps: null,
   preferYuv444: false,
+  dataSaver: false,
+  preferredCodec: "auto",
 };
 
 const VALID_STREAM_QUALITY_PRESETS: ReadonlySet<StreamQualityPreset> = new Set<StreamQualityPreset>([
   "auto",
   "p720",
   "p1080",
+  "p15k",
   "p2k",
+  "p3k",
   "p4k",
   "original",
   "ultra",
@@ -892,6 +1147,16 @@ function normalizeCustomBitrateMbps(val: unknown, fallback: number | null = null
   return Math.min(200, Math.max(0.2, Math.round(num * 100) / 100));
 }
 
+export function normalizePreferredVideoCodec(
+  val: unknown,
+  fallback: PreferredVideoCodec = DEFAULT_STAGE_DISPLAY_PREFS.preferredCodec
+): PreferredVideoCodec {
+  if (val === "auto" || val === "h264" || val === "hevc" || val === "av1" || val === "vp9") {
+    return val;
+  }
+  return fallback;
+}
+
 function normalizeStageDisplayPrefsRecord(
   raw: Partial<StageDisplayPreferences> | null | undefined,
   fallback: StageDisplayPreferences = DEFAULT_STAGE_DISPLAY_PREFS
@@ -916,6 +1181,9 @@ function normalizeStageDisplayPrefsRecord(
         : fallback.customBitrateMbps,
     preferYuv444:
       typeof raw.preferYuv444 === "boolean" ? raw.preferYuv444 : fallback.preferYuv444,
+    dataSaver:
+      typeof raw.dataSaver === "boolean" ? raw.dataSaver : fallback.dataSaver,
+    preferredCodec: normalizePreferredVideoCodec(raw.preferredCodec, fallback.preferredCodec),
   };
 }
 
@@ -982,6 +1250,8 @@ export function resolveInitialStageDisplayPrefs(
       userStreamFps: entry.userStreamFps,
       customBitrateMbps: entry.customBitrateMbps,
       preferYuv444: entry.preferYuv444,
+      dataSaver: entry.dataSaver,
+      preferredCodec: entry.preferredCodec,
     };
   }
   return { ...store.globalDefault };
@@ -1000,6 +1270,19 @@ export function loadPreferYuv444(hostId?: string | null): boolean {
 export function savePreferYuv444(enabled: boolean, hostId?: string | null): boolean {
   const next = Boolean(enabled);
   saveStageDisplayPreferences(hostId, { preferYuv444: next });
+  return next;
+}
+
+export function loadPreferredCodec(hostId?: string | null): PreferredVideoCodec {
+  return resolveInitialStageDisplayPrefs(hostId).preferredCodec;
+}
+
+export function savePreferredCodec(
+  codec: PreferredVideoCodec,
+  hostId?: string | null
+): PreferredVideoCodec {
+  const next = normalizePreferredVideoCodec(codec);
+  saveStageDisplayPreferences(hostId, { preferredCodec: next });
   return next;
 }
 
@@ -1211,4 +1494,17 @@ export function saveHostPrivacyPreference(
     }
   }
   return nextEntry;
+}
+
+/**
+ * Determines whether the remote stage should render the touchscreen mobile HUD/dock.
+ * Native desktop Tauri stage windows (e.g. a 432x820 portrait Android window on macOS/Windows/Linux)
+ * stay in desktop stage mode with `DesktopStageBar` and `data-tauri-drag-region`.
+ */
+export function resolveIsStageMobile(
+  isNativeMobile: boolean,
+  isTauri: boolean,
+  isNarrowViewport: boolean
+): boolean {
+  return isNativeMobile || (!isTauri && isNarrowViewport);
 }

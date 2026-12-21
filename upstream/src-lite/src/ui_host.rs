@@ -6,6 +6,8 @@ use cpui::{IconName, Ui};
 use kuku_remote_backend::ops;
 
 use crate::state::{short_id, LiteAppState, LiteMsg};
+#[cfg(feature = "cloud")]
+use crate::state::localize_lite_error;
 
 pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
@@ -38,11 +40,14 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 });
             });
         }
-        // OS Permission & Elevation Alert Banner (macOS TCC / Windows UIPI)
+        // OS Permission & Elevation Alert Banner (macOS TCC / Windows UIPI / Linux Portal Isolation)
         if let Some(ref perm) = state.permissions {
             let needs_screen = !perm.screen_capture_granted;
             let needs_input = !perm.input_control_granted;
             let needs_admin = cfg!(target_os = "windows") && !perm.is_elevated;
+            let is_linux_wayland =
+                perm.platform == "linux" && perm.session_type.as_deref() == Some("wayland");
+            let linux_prelogin_snap = state.linux_prelogin.clone();
             if needs_screen || needs_input || needs_admin {
                 ui.card().w_fill().children(|ui| {
                     ui.column().w_fill().gap(8).children(|ui| {
@@ -73,15 +78,15 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     }
                                 });
                                 ui.text(perm.permission_hint.as_deref().unwrap_or_else(|| {
-                                    if perm.session_type.as_deref() == Some("wayland") {
+                                    if is_linux_wayland {
                                         lang.pick(
-                                            "当前为 Linux Wayland 会话：支持 xdg-desktop-portal + PipeWire + ConnectToEIS（授权后自动保存 RestoreToken 免二次弹窗），也可安装系统级 Root DRM/KMS 登录前服务。",
-                                            "Linux Wayland supports xdg-desktop-portal + PipeWire + ConnectToEIS (RestoreToken persisted to skip repeat prompts), or the Root DRM/KMS pre-login daemon.",
+                                            "当前为 Linux Wayland 安全隔离会话：① 默认优先使用 xdg-desktop-portal（PipeWire + RemoteDesktop + ConnectToEIS，保存 RestoreToken 免二次弹窗，无需 root 与 input 组）；② 如需无人值守/锁屏/开机前控制，可安装权限隔离的 systemd Root DRM/KMS 守护服务（仅通过 SO_PEERCRED 本地 IPC 通信，UI 保持普通用户权限）。",
+                                            "Linux Wayland privilege-isolated modes: (1) default xdg-desktop-portal (PipeWire + RemoteDesktop + ConnectToEIS with RestoreToken, no root or input group needed); (2) optional isolated systemd Root DRM/KMS daemon (SO_PEERCRED local IPC, UI stays unprivileged) for lockscreen / unattended control.",
                                         )
                                     } else {
                                         lang.pick(
-                                            "当前为 Linux 会话：请检查 X11/Wayland 录屏与输入权限，或在服务页安装系统级 Root DRM/KMS 登录前服务。",
-                                            "Linux session: check X11/Wayland capture & input access, or install the Root DRM/KMS pre-login daemon in Service.",
+                                            "当前为 Linux 会话：请检查 X11/Wayland 录屏与输入权限，或安装隔离的 systemd Root DRM/KMS 登录前守护服务（无需将用户加入 input 组）。",
+                                            "Linux session: check X11/Wayland capture & input access, or install the optional isolated systemd Root DRM/KMS pre-login service (no input group needed).",
                                         )
                                     }
                                 }))
@@ -98,45 +103,86 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         }
                         if needs_admin {
                             ui.text(lang.pick(
-                                "当前以普通用户权限运行（asInvoker），受 Windows UIPI 限制将无法点击任务管理器、UAC 弹窗及管理员窗口。",
-                                "Running without Administrator privileges (asInvoker); Windows UIPI blocks remote clicks on Task Manager, UAC prompts, and elevated windows.",
+                                "当前以受限普通用户权限运行（未提权），UAC 弹窗、任务管理器/高权限窗口可能无法操作，且无法在 Windows 登录/锁屏界面被控。建议立即以管理员身份重启提权。",
+                                "Running with limited user privileges (not elevated): UAC prompts and elevated windows may be inoperable, and the Windows login/lock screen cannot be controlled. Restarting as Administrator is strongly recommended.",
                             ))
                             .text_sm()
                             .muted();
                         }
                         ui.row().gap(8).flex_wrap().children(|ui| {
-                            if needs_screen
-                                && ui
-                                    .button(lang.pick("请求录屏权限", "Grant Screen"))
-                                    .primary()
-                                    .small()
-                                    .clicked()
-                            {
-                                let b = Arc::clone(&backend);
-                                state.spawn_backend(async move {
-                                    LiteMsg::DesktopPermissions(
-                                        ops::request_desktop_permission("screen".to_owned(), &b)
-                                            .await,
-                                    )
-                                });
-                            }
-                            if needs_input
-                                && ui
-                                    .button(lang.pick("请求辅助输入权限", "Grant Input"))
-                                    .primary()
-                                    .small()
-                                    .clicked()
-                            {
-                                let b = Arc::clone(&backend);
-                                state.spawn_backend(async move {
-                                    LiteMsg::DesktopPermissions(
-                                        ops::request_desktop_permission(
-                                            "accessibility".to_owned(),
-                                            &b,
+                            if is_linux_wayland {
+                                if (needs_screen || needs_input)
+                                    && ui
+                                        .button(lang.pick(
+                                            "授权 Wayland 屏幕与输入 (Portal)",
+                                            "Grant Wayland Screen & Input (Portal)",
+                                        ))
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::DesktopPermissions(
+                                            ops::request_desktop_permission("all".to_owned(), &b)
+                                                .await,
                                         )
-                                        .await,
-                                    )
-                                });
+                                    });
+                                }
+                                if let Some(ref ls) = linux_prelogin_snap
+                                    && ls.supported
+                                    && !ls.service_installed
+                                    && !ls.is_appimage
+                                    && ui
+                                        .button(lang.pick(
+                                            "安装隔离 Root 守护服务（锁屏/无人值守）",
+                                            "Install Isolated Root Service (Lockscreen)",
+                                        ))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::LinuxPrelogin(
+                                            ops::install_linux_prelogin_service(&b).await,
+                                        )
+                                    });
+                                }
+                            } else {
+                                if needs_screen
+                                    && ui
+                                        .button(lang.pick("请求录屏权限", "Grant Screen"))
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::DesktopPermissions(
+                                            ops::request_desktop_permission("screen".to_owned(), &b)
+                                                .await,
+                                        )
+                                    });
+                                }
+                                if needs_input
+                                    && ui
+                                        .button(lang.pick("请求辅助输入权限", "Grant Input"))
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::DesktopPermissions(
+                                            ops::request_desktop_permission(
+                                                "accessibility".to_owned(),
+                                                &b,
+                                            )
+                                            .await,
+                                        )
+                                    });
+                                }
                             }
                             if needs_admin
                                 && ui
@@ -154,8 +200,7 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 });
                             }
                             if perm.platform == "linux"
-                                && (perm.session_type.as_deref() == Some("wayland")
-                                    || perm.wayland_restore_token_saved == Some(true))
+                                && (is_linux_wayland || perm.wayland_restore_token_saved == Some(true))
                             {
                                 if ui
                                     .button(lang.pick("重置 Wayland 屏幕授权", "Reset Wayland Auth"))
@@ -170,14 +215,15 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         )
                                     });
                                 }
-                                if ui
-                                    .button(lang.pick(
-                                        "重新弹窗授权 Wayland Portal",
-                                        "Re-authorize Wayland Portal",
-                                    ))
-                                    .outline()
-                                    .small()
-                                    .clicked()
+                                if !(is_linux_wayland && (needs_screen || needs_input))
+                                    && ui
+                                        .button(lang.pick(
+                                            "重新弹窗授权 Wayland Portal",
+                                            "Re-authorize Wayland Portal",
+                                        ))
+                                        .outline()
+                                        .small()
+                                        .clicked()
                                 {
                                     let b = Arc::clone(&backend);
                                     state.spawn_backend(async move {
@@ -272,11 +318,110 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     } else if !st.supported {
                         ui.badge(lang.pick("不支持被控", "Unsupported")).warning();
                     } else if st.listening && !st.shield_paused {
-                        ui.badge(lang.pick("被控在线 · 就绪", "Hosting Ready")).success();
+                        if st.lan_only_mode {
+                            ui.badge(lang.pick("仅局域网模式", "LAN-Only Mode"));
+                        } else if state.account.signed_in && state.account.cloud_online {
+                            ui.badge(lang.pick("被控在线 · 云端就绪", "Hosting · Cloud Online"))
+                                .success();
+                        } else if state.account.signed_in {
+                            ui.badge(lang.pick(
+                                "仅局域网就绪（云信令离线）",
+                                "LAN Ready (Cloud Offline)",
+                            ))
+                            .warning();
+                        } else {
+                            ui.badge(lang.pick(
+                                "仅局域网就绪（未登录）",
+                                "LAN Ready (Signed Out)",
+                            ));
+                        }
                     } else {
                         ui.badge(lang.pick("已暂停被控", "Hosting Paused")).warning();
                     }
                 });
+                #[cfg(feature = "cloud")]
+                if allow_host_mode
+                    && st.supported
+                    && st.listening
+                    && !st.shield_paused
+                    && !st.lan_only_mode
+                    && state.account.signed_in
+                    && !state.account.cloud_online
+                {
+                    ui.row()
+                        .w_fill()
+                        .px(10)
+                        .py(6)
+                        .gap(8)
+                        .items_center()
+                        .bg_muted()
+                        .rounded_md()
+                        .children(|ui| {
+                            ui.icon(IconName::Warning)
+                                .size(14)
+                                .text_color(theme.warning);
+                            let detail = state
+                                .account
+                                .cloud_error
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| localize_lite_error(lang, s))
+                                .unwrap_or_else(|| {
+                                    lang.pick(
+                                        "云端信令离线，跨网设备暂无法通过识别码连接本机。",
+                                        "Cloud signaling is offline; remote devices cannot reach this host by Peer ID.",
+                                    )
+                                    .to_owned()
+                                });
+                            ui.column().w_fill().min_w(0).children(|ui| {
+                                ui.text(detail).text_sm().muted().truncate();
+                            });
+                            if ui
+                                .button(lang.pick("重连云端", "Reconnect Cloud"))
+                                .icon(IconName::Refresh)
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                let b = Arc::clone(&backend);
+                                state.toast(
+                                    lang.pick(
+                                        "正在重连云端信令...",
+                                        "Reconnecting cloud signaling...",
+                                    ),
+                                    false,
+                                );
+                                state.spawn_backend(async move {
+                                    let has_refresh = b
+                                        .account
+                                        .read()
+                                        .ok()
+                                        .and_then(|g| g.refresh_token.clone())
+                                        .is_some_and(|s| !s.trim().is_empty());
+                                    let res = if has_refresh {
+                                        match ops::refresh_cloud_session(&b).await {
+                                            Ok(acc) => {
+                                                ops::sync_cloud_mesh_registration_inner(&b);
+                                                ops::wake_cloud_signal_reconnect(&b);
+                                                Ok(acc)
+                                            }
+                                            Err(err) => {
+                                                ops::sync_cloud_mesh_registration_inner(&b);
+                                                ops::wake_cloud_signal_reconnect(&b);
+                                                Err(err)
+                                            }
+                                        }
+                                    } else {
+                                        ops::sync_cloud_mesh_registration_inner(&b);
+                                        ops::wake_cloud_signal_reconnect(&b);
+                                        Ok(ops::get_account_session(&b))
+                                    };
+                                    LiteMsg::AccountUpdated(res)
+                                });
+                            }
+                        });
+                }
                 if let Some(ref perm) = state.permissions
                     && perm.platform == "linux"
                 {
@@ -309,7 +454,9 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
 
                 // Two-column credential grid
                 ui.row().w_fill().gap(12).children(|ui| {
-                    // Box 1: Host ID & Endpoints
+                    // Box 1: 9-Digit Peer ID, Secondary Host ID & Endpoints
+                    let peer_code = kuku_proto::derive_peer_code(&st.host_id);
+                    let formatted_peer = kuku_proto::format_peer_code(&peer_code);
                     ui.column()
                         .w_fill()
                         .min_w(0)
@@ -318,8 +465,8 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .bg_muted()
                         .rounded_md()
                         .children(|ui| {
-                            ui.row().w_fill().items_center().children(|ui| {
-                                ui.text(lang.pick("本机识别码 (Host ID)", "Host ID"))
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                ui.text(lang.pick("本机识别码 (Peer ID)", "Device Peer ID"))
                                     .text_sm()
                                     .muted();
                                 ui.spacer();
@@ -330,18 +477,44 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     .small()
                                     .clicked()
                                 {
-                                    ui.copy_text(&st.host_id);
+                                    ui.copy_text(&peer_code);
                                     state.toast(
-                                        lang.pick("已复制本机 ID", "Host ID copied"),
+                                        lang.pick(
+                                            "已复制 9 位设备识别码",
+                                            "9-digit Peer ID copied",
+                                        ),
                                         false,
                                     );
                                 }
                             });
-                            ui.text(short_id(&st.host_id))
-                                .text_size(18)
+                            ui.text(&formatted_peer)
+                                .text_size(22)
                                 .mono()
                                 .font_bold()
+                                .text_color(theme.accent)
                                 .truncate();
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                ui.column().w_fill().min_w(0).children(|ui| {
+                                    ui.text(format!("Host ID: {}", short_id(&st.host_id)))
+                                        .text_sm()
+                                        .muted()
+                                        .mono()
+                                        .truncate();
+                                });
+                                if ui
+                                    .button(lang.pick("复制 Host ID", "Copy Host ID"))
+                                    .icon(IconName::Copy)
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    ui.copy_text(&st.host_id);
+                                    state.toast(
+                                        lang.pick("已复制完整 Host ID", "Host ID copied"),
+                                        false,
+                                    );
+                                }
+                            });
                             let lan_str = if st.local_lan_ips.is_empty() {
                                 "-".to_owned()
                             } else {
@@ -471,10 +644,50 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .disabled(!allow_host_mode)
                         .clicked()
                     {
-                        let b = Arc::clone(&backend);
-                        state.spawn_backend(async move {
-                            LiteMsg::HostStatus(ops::resume_agent_hosting(&b).await)
-                        });
+                        let win_needs_admin = cfg!(target_os = "windows")
+                            && state.permissions.as_ref().is_some_and(|p| !p.is_elevated);
+                        if win_needs_admin {
+                            state.win_host_elevate_prompt_open = true;
+                        } else {
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::HostStatus(ops::resume_agent_hosting(&b).await)
+                            });
+                        }
+                    }
+
+                    if st.mic_uplink_active {
+                        let who = st
+                            .mic_uplink_controller_name
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Remote");
+                        let cut_label = format!(
+                            "{} · {who}",
+                            lang.pick("切断远程麦克风", "Cut Remote Mic")
+                        );
+                        if ui.button(cut_label).danger().small().clicked() {
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                b.agent_backend
+                                    .host_mute_mic_uplink_now(Some("lite_host_mute"));
+                                LiteMsg::HostStatus(Ok(ops::get_agent_host_status_inner(&b)))
+                            });
+                        }
+                    } else if st.mic_uplink_supported {
+                        let next_allow = !st.allow_mic_uplink;
+                        let allow_label = if st.allow_mic_uplink {
+                            lang.pick("允许远程麦克风: 开", "Remote Mic: On")
+                        } else {
+                            lang.pick("允许远程麦克风: 关", "Remote Mic: Off")
+                        };
+                        if ui.button(allow_label).outline().small().clicked() {
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                b.agent_backend.set_allow_mic_uplink(next_allow);
+                                LiteMsg::HostStatus(Ok(ops::get_agent_host_status_inner(&b)))
+                            });
+                        }
                     }
 
                     if !st.active_controllers.is_empty()
@@ -496,6 +709,77 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         });
                     }
                 });
+                if cfg!(target_os = "windows") && state.win_host_elevate_prompt_open {
+                    ui.column()
+                        .w_fill()
+                        .p(10)
+                        .gap(8)
+                        .bg_muted()
+                        .rounded_md()
+                        .children(|ui| {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.icon(IconName::Warning).size(16).text_color(theme.warning);
+                                ui.text(lang.pick(
+                                    "建议提权到管理员身份后开启被控",
+                                    "Administrator Elevation Recommended",
+                                ))
+                                .font_bold();
+                            });
+                            ui.text(lang.pick(
+                                "当前以受限普通权限运行：不提权将无法操作 UAC 弹窗、任务管理器等管理员窗口，且无法在 Windows 登录/锁屏界面使用远控。",
+                                "Currently running with limited privileges: UAC prompts and elevated windows may be inoperable, and the Windows login/lock screen cannot be controlled.",
+                            ))
+                            .text_sm()
+                            .muted();
+                            ui.row().gap(8).flex_wrap().children(|ui| {
+                                if ui
+                                    .button(lang.pick(
+                                        "提权为管理员并开启",
+                                        "Elevate to Admin & Enable",
+                                    ))
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    state.win_host_elevate_prompt_open = false;
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        let _ = ops::resume_agent_hosting(&b).await;
+                                        LiteMsg::DesktopPermissions(
+                                            ops::request_desktop_permission(
+                                                "admin".to_owned(),
+                                                &b,
+                                            )
+                                            .await,
+                                        )
+                                    });
+                                }
+                                if ui
+                                    .button(lang.pick(
+                                        "仅受限权限开启",
+                                        "Enable with Limited Privileges",
+                                    ))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    state.win_host_elevate_prompt_open = false;
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::HostStatus(ops::resume_agent_hosting(&b).await)
+                                    });
+                                }
+                                if ui
+                                    .button(lang.pick("取消", "Cancel"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    state.win_host_elevate_prompt_open = false;
+                                }
+                            });
+                        });
+                }
             });
         });
 
@@ -545,6 +829,19 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     {
                         security_changed = true;
                     }
+                    if state.lan_only_toggle
+                        && ui
+                            .switch(
+                                &mut state.lan_allow_overlay_toggle,
+                                lang.pick(
+                                    "允许虚拟组网直连 (Tailscale/WireGuard)",
+                                    "Allow overlay mesh direct (Tailscale/WireGuard)",
+                                ),
+                            )
+                            .changed()
+                    {
+                        security_changed = true;
+                    }
                     if ui
                         .switch(
                             &mut state.require_piv_hardware_controller_toggle,
@@ -556,6 +853,197 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .changed()
                     {
                         security_changed = true;
+                    }
+                    ui.text(lang.pick(
+                        "本机 Authenticator 验证器（100% 离线，仅存本机加密库）",
+                        "Local Authenticator TOTP (100% offline, sealed locally)",
+                    ))
+                    .text_sm()
+                    .font_semibold();
+                    let totp_enabled = state.host_status.host_totp_enabled;
+                    let totp_mode = state.host_status.host_totp_mode;
+                    let totp_status_label = if totp_enabled {
+                        format!(
+                            "{} ({}) · {}{}",
+                            lang.pick("已启用", "Enabled"),
+                            totp_mode.as_str(),
+                            lang.pick("剩余恢复码 ", "Recovery left: "),
+                            state.host_status.host_totp_recovery_codes_remaining
+                        )
+                    } else {
+                        lang.pick("未启用", "Disabled").to_owned()
+                    };
+                    ui.text(totp_status_label).text_sm().muted();
+                    if !state.host_totp_last_recovery_codes.is_empty() {
+                        ui.text(format!(
+                            "{}: {}",
+                            lang.pick("应急恢复码（仅展示一次，请保存）", "Recovery codes (save now)"),
+                            state.host_totp_last_recovery_codes.join("  ")
+                        ))
+                        .text_sm();
+                    }
+                    if !totp_enabled {
+                        if state.host_status.has_static_pin && state.host_totp_setup.is_none() {
+                            ui.text_input(&mut state.host_totp_password_input)
+                                .password()
+                                .revealable()
+                                .placeholder(lang.pick("当前静态连接密码", "Current static password"));
+                        }
+                        if let Some(ref setup) = state.host_totp_setup {
+                            ui.text(format!("Base32: {}", setup.secret_base32)).text_sm();
+                            ui.text_input(&mut state.host_totp_code_input)
+                                .placeholder(lang.pick("输入 6 位验证码", "6-digit TOTP code"));
+                            if ui
+                                .button(lang.pick("确认激活验证器", "Confirm & Enable"))
+                                .primary()
+                                .small()
+                                .clicked()
+                            {
+                                let code = state.host_totp_code_input.trim().to_owned();
+                                let default_mode = if state.host_status.has_static_pin {
+                                    Some(kuku_proto::HostTotpMode::PasswordAndTotp)
+                                } else {
+                                    Some(kuku_proto::HostTotpMode::TotpOnly)
+                                };
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::HostTotpConfirmed(ops::confirm_host_totp(
+                                        code,
+                                        default_mode,
+                                        &b,
+                                    ))
+                                });
+                            }
+                        } else if ui
+                            .button(lang.pick("启用本机验证器", "Enable Host TOTP"))
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            let pwd = {
+                                let t = state.host_totp_password_input.trim().to_owned();
+                                (!t.is_empty()).then_some(t)
+                            };
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::HostTotpSetup(ops::setup_host_totp(pwd, &b))
+                            });
+                        }
+                    } else {
+                        let mut totp_policy_changed = false;
+                        if ui
+                            .switch(
+                                &mut state.host_totp_require_trusted_toggle,
+                                lang.pick(
+                                    "已信任设备每次连接也需校验验证器",
+                                    "Require TOTP for trusted controllers",
+                                ),
+                            )
+                            .changed()
+                        {
+                            totp_policy_changed = true;
+                        }
+                        if ui
+                            .switch(
+                                &mut state.host_totp_require_piv_toggle,
+                                lang.pick(
+                                    "硬件 PIV 主控也需校验验证器",
+                                    "Require TOTP even with hardware PIV",
+                                ),
+                            )
+                            .changed()
+                        {
+                            totp_policy_changed = true;
+                        }
+                        if totp_policy_changed {
+                            let req_tr = Some(state.host_totp_require_trusted_toggle);
+                            let req_pv = Some(state.host_totp_require_piv_toggle);
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::HostTotpPolicy(ops::set_host_totp_policy(
+                                    None, req_tr, req_pv, &b,
+                                ))
+                            });
+                        }
+                        ui.row().gap(6).flex_wrap().children(|ui| {
+                            for (mode, zh, en) in [
+                                (kuku_proto::HostTotpMode::TotpOnly, "仅验证器", "TOTP Only"),
+                                (
+                                    kuku_proto::HostTotpMode::PasswordAndTotp,
+                                    "密码 + 验证器",
+                                    "Password + TOTP",
+                                ),
+                            ] {
+                                let active = totp_mode == mode;
+                                let btn = if active {
+                                    ui.button(lang.pick(zh, en)).primary().small()
+                                } else {
+                                    ui.button(lang.pick(zh, en)).outline().small()
+                                };
+                                if btn.clicked() && !active {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::HostTotpPolicy(ops::set_host_totp_policy(
+                                            Some(mode),
+                                            None,
+                                            None,
+                                            &b,
+                                        ))
+                                    });
+                                }
+                            }
+                        });
+                        if state.host_status.has_static_pin {
+                            ui.text_input(&mut state.host_totp_password_input)
+                                .password()
+                                .revealable()
+                                .placeholder(lang.pick("静态密码（关闭验证器时必填）", "Static password (for disable)"));
+                        }
+                        ui.text_input(&mut state.host_totp_code_input)
+                            .placeholder(lang.pick("6 位动态码（关闭/重生成）", "6-digit TOTP code"));
+                        ui.text_input(&mut state.host_totp_recovery_input)
+                            .placeholder(lang.pick("或恢复码 XXXX-XXXX", "Or recovery code"));
+                        ui.row().gap(6).flex_wrap().children(|ui| {
+                            if ui
+                                .button(lang.pick("重生成恢复码", "Regen Recovery"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                let code = state.host_totp_code_input.trim().to_owned();
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::HostTotpRecovery(
+                                        ops::regenerate_host_totp_recovery(code, &b),
+                                    )
+                                });
+                            }
+                            if ui
+                                .button(lang.pick("关闭本机验证器", "Disable TOTP"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                let pwd = {
+                                    let t = state.host_totp_password_input.trim().to_owned();
+                                    (!t.is_empty()).then_some(t)
+                                };
+                                let code = {
+                                    let t = state.host_totp_code_input.trim().to_owned();
+                                    (!t.is_empty()).then_some(t)
+                                };
+                                let rc = {
+                                    let t = state.host_totp_recovery_input.trim().to_owned();
+                                    (!t.is_empty()).then_some(t)
+                                };
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::HostTotpPolicy(ops::disable_host_totp(
+                                        pwd, code, rc, &b,
+                                    ))
+                                });
+                            }
+                        });
                     }
                     ui.text(lang.pick(
                         "被控直连最低加密门槛（仅对连入本机的局域网/P2P 生效，中继始终完全加密）",
@@ -605,6 +1093,7 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     let man = Some(state.manual_approval_toggle);
                     let same_acc = Some(state.same_account_verify_toggle);
                     let lan = Some(state.lan_only_toggle);
+                    let lan_overlay = Some(state.lan_allow_overlay_toggle);
                     let req_piv = Some(state.require_piv_hardware_controller_toggle);
                     let b = Arc::clone(&backend);
                     state.spawn_backend(async move {
@@ -616,6 +1105,7 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 lan,
                                 None,
                                 req_piv,
+                                lan_overlay,
                                 &b,
                             )
                             .await,
@@ -709,6 +1199,19 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     {
                         cap_changed = true;
                     }
+                    if ui
+                        .switch(
+                            &mut state.allow_host_hybrid_gfx_toggle,
+                            lang.pick(
+                                "允许 KuKu-GFX 混合无损编码",
+                                "Allow KuKu-GFX Hybrid Lossless",
+                            ),
+                        )
+                        .changed()
+                    {
+                        let allow = state.allow_host_hybrid_gfx_toggle;
+                        let _ = ops::set_host_hybrid_gfx_policy(allow, &backend);
+                    }
                 });
                 if state.mcp_allowed_toggle {
                     ui.row().w_fill().gap(16).flex_wrap().children(|ui| {
@@ -732,6 +1235,27 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         }
                     });
                 }
+                ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                    ui.text(lang.pick("远程文件访问范围:", "Remote File Scope:"))
+                        .text_sm()
+                        .muted();
+                    for (scope_id, zh_lbl, en_lbl) in [
+                        ("full_filesystem", "完整文件系统 (全部磁盘)", "Full Filesystem"),
+                        ("user_home", "仅用户目录", "User Home Only"),
+                        ("sandbox_shared", "仅共享沙箱", "Shared Sandbox"),
+                    ] {
+                        let active = state.filesystem_scope == scope_id;
+                        let clicked = if active {
+                            ui.button(lang.pick(zh_lbl, en_lbl)).primary().small().clicked()
+                        } else {
+                            ui.button(lang.pick(zh_lbl, en_lbl)).outline().small().clicked()
+                        };
+                        if clicked {
+                            state.filesystem_scope = scope_id.to_owned();
+                            cap_changed = true;
+                        }
+                    }
+                });
                 if cap_changed {
                     let b = Arc::clone(&backend);
                     let rt = Some(state.allow_terminal_toggle);
@@ -740,10 +1264,11 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     let me = Some(state.mcp_exec_toggle);
                     let mr = Some(state.mcp_read_toggle);
                     let mw = Some(state.mcp_write_toggle);
+                    let fs_scope = Some(state.filesystem_scope.clone());
                     state.spawn_backend(async move {
                         LiteMsg::HostStatus(
                             ops::set_agent_terminal_and_mcp_options(
-                                rt, rp, ma, me, mr, mw, None, None, &b,
+                                rt, rp, ma, me, mr, mw, None, None, fs_scope, &b,
                             )
                             .await,
                         )

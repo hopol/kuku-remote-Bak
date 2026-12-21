@@ -12,10 +12,20 @@
 //!   to newest IDR (`encode_next_h264_packet`) when a slow viewer falls behind.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use kuku_proto::{CursorShapeSync, KrpInputPacket, OP_VIDEO_ACK, VideoFrameAck};
+static DOM_KEY_LIVENESS_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Registers an optional platform callback invoked when a WebView DOM `HidKey` press arrives
+/// over the localhost `frame_ws` channel (used on Windows to verify low-level keyboard hook liveness).
+pub fn register_dom_key_liveness_hook(hook: fn()) {
+    let _ = DOM_KEY_LIVENESS_HOOK.set(hook);
+}
+
+use kuku_proto::{
+    CursorShapeSync, KrpInputPacket, OP_AUDIO_UPLINK_FRAME, OP_VIDEO_ACK, VideoFrameAck,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -387,6 +397,8 @@ async fn handle_ws_client(
     let mut audio_candidate = client.register_frame_ws_audio_candidate(slot);
     let mut client_disconnect_rx = client.subscribe_disconnect();
     let mut last_seq = 0u32;
+    let mut last_tile_seq = 0u32;
+    let mut pending_tile_epoch_reset = false;
     let mut observed_stream_epoch = active_frames.stream_epoch();
     let mut last_audio_seq = 0u32;
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
@@ -425,6 +437,8 @@ async fn handle_ws_client(
                     audio_candidate = client.register_frame_ws_audio_candidate(slot);
                     client_disconnect_rx = client.subscribe_disconnect();
                     last_seq = 0;
+                    last_tile_seq = 0;
+                    pending_tile_epoch_reset = true;
                     observed_stream_epoch = active_frames.stream_epoch();
                     last_audio_seq = 0;
                     last_sent_cursor = None;
@@ -440,6 +454,8 @@ async fn handle_ws_client(
                 active_frames = latest_store;
                 frame_rx = active_frames.subscribe_seq();
                 last_seq = 0;
+                last_tile_seq = 0;
+                pending_tile_epoch_reset = true;
                 observed_stream_epoch = active_frames.stream_epoch();
             }
         }
@@ -476,6 +492,8 @@ async fn handle_ws_client(
         if cur_stream_epoch != observed_stream_epoch {
             observed_stream_epoch = cur_stream_epoch;
             last_seq = 0;
+            last_tile_seq = 0;
+            pending_tile_epoch_reset = true;
             last_kf_req = std::time::Instant::now();
         }
 
@@ -539,6 +557,37 @@ async fn handle_ws_client(
             {
                 let _ = client.request_keyframe();
                 last_kf_req = std::time::Instant::now();
+            }
+        }
+
+        let (tile_pkts, gap_detected) = active_frames.drain_tile_packets_with_seq(last_tile_seq);
+        if !tile_pkts.is_empty() {
+            let mut tile_write_err = false;
+            let mut stamp_first = gap_detected || pending_tile_epoch_reset;
+            for (pseq, tpkt) in tile_pkts {
+                let res = if stamp_first && tpkt.len() >= 8 {
+                    let mut copy = (*tpkt).clone();
+                    if gap_detected {
+                        copy[6] |= 0x01;
+                    }
+                    if pending_tile_epoch_reset {
+                        copy[6] |= 0x02;
+                    }
+                    stamp_first = false;
+                    pending_tile_epoch_reset = false;
+                    send_binary_ws_frame(&mut write_half, &copy).await
+                } else {
+                    send_binary_ws_frame(&mut write_half, &tpkt).await
+                };
+                if res.is_err() {
+                    tile_write_err = true;
+                    break;
+                }
+                last_tile_seq = pseq;
+                last_ws_keepalive_at = std::time::Instant::now();
+            }
+            if tile_write_err {
+                break;
             }
         }
 
@@ -650,7 +699,14 @@ fn drain_decoded_client_frames(
                     {
                         let _ = reader_client.send_video_ack(ack);
                     }
+                } else if payload.first() == Some(&OP_AUDIO_UPLINK_FRAME) {
+                    let _ = reader_client.send_mic_uplink_frame(&payload);
                 } else if let Ok(input_pkt) = KrpInputPacket::decode(&payload) {
+                    if matches!(input_pkt, KrpInputPacket::HidKey { pressed: true, .. })
+                        && let Some(hook) = DOM_KEY_LIVENESS_HOOK.get()
+                    {
+                        hook();
+                    }
                     let cur_tid = bound_target.lock().ok().and_then(|g| g.clone());
                     reader_client.ensure_input_target_bound(cur_tid.as_deref());
                     let _ = reader_client.send_input_now(&input_pkt);

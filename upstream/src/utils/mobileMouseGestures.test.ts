@@ -53,7 +53,12 @@ function advanceTimersTo(targetMs: number) {
   }
 }
 
-const { MobileMouseGestures } = await import("./mobileMouseGestures.ts");
+const {
+  MobileMouseGestures,
+  encodeWheelGesturePhaseFlags,
+  resolveFloatingWheelStripTapDy,
+  shouldSendRemoteWheelPacket,
+} = await import("./mobileMouseGestures.ts");
 const { normalizeMobileLongPressAction, loadStageShortcutPreferences } = await import(
   "./stageViewportPreferences.ts"
 );
@@ -64,7 +69,7 @@ function makeHarness(
 ) {
   let cursor = { x: 0.5, y: 0.5 };
   const events: Array<{ x: number; y: number; buttons: number; dragging: boolean }> = [];
-  const wheels: Array<{ dx: number; dy: number }> = [];
+  const wheels: Array<{ dx: number; dy: number; phase?: string }> = [];
   const feedbacks: Array<string | null> = [];
   const surface = {
     mode,
@@ -83,8 +88,8 @@ function makeHarness(
       cursor = p;
       events.push({ x: p.x, y: p.y, buttons, dragging });
     },
-    wheel: (dx: number, dy: number) => {
-      wheels.push({ dx, dy });
+    wheel: (dx: number, dy: number, phase?: string) => {
+      wheels.push({ dx, dy, phase });
     },
     canPan: false,
     pan: () => {},
@@ -183,5 +188,89 @@ describe("mobileMouseGestures long-press configurability & handoff", () => {
     gestures.handle("down", { id: 3, x: 240, y: 520, time: 150 }, surface);
     gestures.handle("move", { id: 3, x: 240, y: 460, time: 190 }, surface);
     assert.ok(wheels.length > countBeforeHandoff);
+  });
+
+  it("emits began, changed, and ended wheel phases for two-finger scroll", () => {
+    nowMock = 0;
+    timers.clear();
+    const gestures = new MobileMouseGestures();
+    const { surface, wheels } = makeHarness("touch", "right_click");
+
+    gestures.handle("down", { id: 1, x: 200, y: 500, time: 0 }, surface);
+    gestures.handle("down", { id: 2, x: 240, y: 500, time: 10 }, surface);
+    assert.equal(gestures.contactCount, 2);
+    gestures.handle("move", { id: 1, x: 200, y: 440, time: 80 }, surface);
+    gestures.handle("move", { id: 2, x: 240, y: 440, time: 80 }, surface);
+    gestures.handle("move", { id: 1, x: 200, y: 390, time: 120 }, surface);
+    gestures.handle("move", { id: 2, x: 240, y: 390, time: 120 }, surface);
+    gestures.handle("up", { id: 2, x: 240, y: 390, time: 150 }, surface);
+    gestures.handle("move", { id: 1, x: 200, y: 340, time: 190 }, surface);
+    gestures.handle("up", { id: 1, x: 200, y: 340, time: 220 }, surface);
+    gestures.handle("up", { id: 1, x: 200, y: 340, time: 240 }, surface);
+
+    assert.equal(wheels[0]?.phase, "began");
+    for (let i = 1; i < wheels.length - 1; i += 1) {
+      assert.equal(wheels[i]?.phase, "changed");
+    }
+    const last = wheels[wheels.length - 1];
+    assert.deepEqual(last, { dx: 0, dy: 0, phase: "ended" });
+    assert.equal(
+      wheels.filter((w) => w.phase === "ended").length,
+      1,
+      "ended phase must emit exactly once"
+    );
+  });
+
+  it("emits cancelled wheel phase exactly once on cancel or third-finger abort", () => {
+    nowMock = 0;
+    timers.clear();
+    const gestures = new MobileMouseGestures();
+    const { surface, wheels } = makeHarness("trackpad", "right_click");
+
+    gestures.handle("down", { id: 1, x: 200, y: 500, time: 0 }, surface);
+    gestures.handle("down", { id: 2, x: 240, y: 500, time: 10 }, surface);
+    gestures.handle("move", { id: 1, x: 200, y: 440, time: 60 }, surface);
+    gestures.handle("move", { id: 2, x: 240, y: 440, time: 60 }, surface);
+    assert.equal(wheels[0]?.phase, "began");
+
+    // Third finger down cancels active gesture and must emit cancelled exactly once.
+    gestures.handle("down", { id: 3, x: 280, y: 500, time: 90 }, surface);
+    gestures.cancel();
+
+    assert.deepEqual(wheels[wheels.length - 1], { dx: 0, dy: 0, phase: "cancelled" });
+    assert.equal(
+      wheels.filter((w) => w.phase === "cancelled").length,
+      1,
+      "cancelled phase must emit exactly once"
+    );
+  });
+
+  it("encodes wheel phase flags for trackpad hosts and resolves rotated tap notches", () => {
+    assert.equal(encodeWheelGesturePhaseFlags("began", true), 1);
+    assert.equal(encodeWheelGesturePhaseFlags("changed", true), 2);
+    assert.equal(encodeWheelGesturePhaseFlags("ended", true), 3);
+    assert.equal(encodeWheelGesturePhaseFlags("cancelled", true), 4);
+    assert.equal(encodeWheelGesturePhaseFlags("began", false), 0);
+    assert.equal(encodeWheelGesturePhaseFlags("ended", false), 0);
+    assert.equal(encodeWheelGesturePhaseFlags(undefined, true), 0);
+
+    assert.equal(shouldSendRemoteWheelPacket(0, 0, 0), false);
+    assert.equal(shouldSendRemoteWheelPacket(0, 0, 3), true);
+    assert.equal(shouldSendRemoteWheelPacket(0, -12, 0), true);
+    assert.equal(shouldSendRemoteWheelPacket(8, 0, 0), true);
+
+    const rect = { left: 100, top: 200, width: 40, height: 120 };
+    // 0 deg: visual upper half has smaller clientY
+    assert.equal(resolveFloatingWheelStripTapDy(120, 220, rect, 0), 48);
+    assert.equal(resolveFloatingWheelStripTapDy(120, 300, rect, 0), -48);
+    // +90 deg: visual upper half has larger clientX (-clientX is smaller)
+    assert.equal(resolveFloatingWheelStripTapDy(135, 260, rect, 90), 48);
+    assert.equal(resolveFloatingWheelStripTapDy(105, 260, rect, 90), -48);
+    // -90 deg: visual upper half has smaller clientX
+    assert.equal(resolveFloatingWheelStripTapDy(105, 260, rect, -90), 48);
+    assert.equal(resolveFloatingWheelStripTapDy(135, 260, rect, -90), -48);
+    // 180 deg: visual upper half has larger clientY (-clientY is smaller)
+    assert.equal(resolveFloatingWheelStripTapDy(120, 300, rect, 180), 48);
+    assert.equal(resolveFloatingWheelStripTapDy(120, 220, rect, 180), -48);
   });
 });

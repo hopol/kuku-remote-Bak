@@ -5,6 +5,7 @@
 //! to `kuku-remote-backend`.
 
 pub mod boss_key;
+pub mod cloud_commands;
 pub mod commands;
 pub mod desktop_tray;
 pub mod mcp;
@@ -14,12 +15,12 @@ pub mod system_key_hook;
 pub use kuku_remote_backend::*;
 pub use kuku_remote::SavedHostBookmark;
 
-#[cfg(not(mobile))]
+#[cfg(any(not(mobile), test))]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(not(mobile))]
+#[cfg(any(not(mobile), test))]
 use std::sync::Mutex;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -184,37 +185,45 @@ impl ui_port::UiPort for TauriUiPort {
     fn spawn_app_sso_poller(
         &self,
         ticket_id: String,
+        #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
         expires_at_ms: u64,
     ) {
-        let app = self.app.clone();
-        let remain_ms = expires_at_ms
-            .saturating_sub(kuku_remote::now_epoch_ms())
-            .max(5_000);
-        tauri::async_runtime::spawn(async move {
-            let deadline =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(remain_ms + 2_000);
-            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1400));
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
+        #[cfg(not(feature = "cloud"))]
+        {
+            let _ = (ticket_id, &mut shutdown_rx, expires_at_ms);
+        }
+        #[cfg(feature = "cloud")]
+        {
+            let app = self.app.clone();
+            let remain_ms = expires_at_ms
+                .saturating_sub(kuku_remote::now_epoch_ms())
+                .max(5_000);
+            tauri::async_runtime::spawn(async move {
+                let deadline = tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(remain_ms + 2_000);
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1400));
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
                         }
-                    }
-                    _ = tokio::time::sleep_until(deadline) => break,
-                    _ = ticker.tick() => {
-                        let st = app.state::<RemoteAppState>();
-                        if let Ok(res) = app_sso::poll_app_sso_flow(&st, &ticket_id).await
-                            && res.status != "pending"
-                        {
-                            break;
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = ticker.tick() => {
+                            let st = app.state::<RemoteAppState>();
+                            if let Ok(res) = app_sso::poll_app_sso_flow(&st, &ticket_id).await
+                                && res.status != "pending"
+                            {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+        }
     }
 
     fn stop_agent_sessions(&self, stop_all: bool, reason: &str) {
@@ -354,10 +363,8 @@ fn handle_kukuota_uri_request(
 #[cfg(not(mobile))]
 static NEXT_DESKTOP_WIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-#[cfg(not(mobile))]
 static NEXT_WINDOW_FOCUS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-#[cfg(not(mobile))]
 pub(crate) fn next_window_focus_seq() -> u64 {
     NEXT_WINDOW_FOCUS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -436,6 +443,509 @@ pub(crate) fn update_stage_merge_hover_targets(
             }
         }
     }
+}
+
+#[cfg(any(not(mobile), test))]
+const STAGE_WINDOW_MIN_WIDTH: f64 = 420.0;
+#[cfg(any(not(mobile), test))]
+const STAGE_WINDOW_MIN_HEIGHT: f64 = 360.0;
+#[cfg(any(not(mobile), test))]
+const STAGE_WINDOW_BOUNDS_MAX_HOSTS: usize = 128;
+#[cfg(any(not(mobile), test))]
+const STAGE_WINDOW_BOUNDS_FILE: &str = "window_bounds.json";
+
+#[cfg(any(not(mobile), test))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedStageWindowBounds {
+    pub width: f64,
+    pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[cfg(any(not(mobile), test))]
+fn default_stage_bounds_store_version() -> u32 {
+    1
+}
+
+#[cfg(any(not(mobile), test))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StageWindowBoundsStore {
+    #[serde(default = "default_stage_bounds_store_version")]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_landscape: Option<SavedStageWindowBounds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_portrait: Option<SavedStageWindowBounds>,
+    #[serde(default)]
+    pub by_host: HashMap<String, SavedStageWindowBounds>,
+}
+
+#[cfg(any(not(mobile), test))]
+impl Default for StageWindowBoundsStore {
+    fn default() -> Self {
+        Self {
+            version: default_stage_bounds_store_version(),
+            global_landscape: None,
+            global_portrait: None,
+            by_host: HashMap::new(),
+        }
+    }
+}
+
+#[cfg(any(not(mobile), test))]
+pub(crate) fn sanitize_stage_window_bounds(
+    bounds: &SavedStageWindowBounds,
+) -> Option<SavedStageWindowBounds> {
+    if !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width < 120.0
+        || bounds.height < 120.0
+    {
+        return None;
+    }
+    Some(SavedStageWindowBounds {
+        width: bounds.width.clamp(STAGE_WINDOW_MIN_WIDTH, 16_384.0),
+        height: bounds.height.clamp(STAGE_WINDOW_MIN_HEIGHT, 16_384.0),
+        x: bounds.x,
+        y: bounds.y,
+        maximized: bounds.maximized,
+        updated_at_ms: bounds.updated_at_ms,
+    })
+}
+
+#[cfg(any(not(mobile), test))]
+pub(crate) fn clamp_logical_size_to_work_area(
+    width: f64,
+    height: f64,
+    work_logical_w: f64,
+    work_logical_h: f64,
+) -> (f64, f64) {
+    let safe_w = if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        STAGE_WINDOW_MIN_WIDTH
+    };
+    let safe_h = if height.is_finite() && height > 0.0 {
+        height
+    } else {
+        STAGE_WINDOW_MIN_HEIGHT
+    };
+    let max_w = if work_logical_w.is_finite() && work_logical_w > 0.0 {
+        work_logical_w.floor().max(STAGE_WINDOW_MIN_WIDTH)
+    } else {
+        16_384.0
+    };
+    let max_h = if work_logical_h.is_finite() && work_logical_h > 0.0 {
+        work_logical_h.floor().max(STAGE_WINDOW_MIN_HEIGHT)
+    } else {
+        16_384.0
+    };
+    (
+        safe_w.clamp(STAGE_WINDOW_MIN_WIDTH, max_w),
+        safe_h.clamp(STAGE_WINDOW_MIN_HEIGHT, max_h),
+    )
+}
+
+#[cfg(any(not(mobile), test))]
+impl StageWindowBoundsStore {
+    pub fn load_from_dir(data_dir: &Path) -> Self {
+        let path = data_dir.join(STAGE_WINDOW_BOUNDS_FILE);
+        let mut store = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default();
+        store.version = 1;
+        store.global_landscape = store
+            .global_landscape
+            .as_ref()
+            .and_then(sanitize_stage_window_bounds);
+        store.global_portrait = store
+            .global_portrait
+            .as_ref()
+            .and_then(sanitize_stage_window_bounds);
+        store.by_host = store
+            .by_host
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let trimmed = k.trim().to_owned();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                sanitize_stage_window_bounds(&v).map(|clean| (trimmed, clean))
+            })
+            .collect();
+        store.evict_lru_if_needed();
+        store
+    }
+
+    pub fn save_to_dir(&self, data_dir: &Path) {
+        if kuku_remote::portable::is_read_only_portable() {
+            return;
+        }
+        let _ = fs::create_dir_all(data_dir);
+        let Ok(json) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        let target = data_dir.join(STAGE_WINDOW_BOUNDS_FILE);
+        let tmp = data_dir.join(format!("{STAGE_WINDOW_BOUNDS_FILE}.tmp"));
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, &target);
+        }
+    }
+
+    fn evict_lru_if_needed(&mut self) {
+        while self.by_host.len() > STAGE_WINDOW_BOUNDS_MAX_HOSTS {
+            let oldest_key = self
+                .by_host
+                .iter()
+                .min_by(|(ka, va), (kb, vb)| {
+                    va.updated_at_ms
+                        .cmp(&vb.updated_at_ms)
+                        .then_with(|| ka.cmp(kb))
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                self.by_host.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn record(
+        &mut self,
+        host_id: Option<&str>,
+        portrait: bool,
+        bounds: SavedStageWindowBounds,
+    ) -> bool {
+        let Some(clean) = sanitize_stage_window_bounds(&bounds) else {
+            return false;
+        };
+        let apply_to_slot = |slot: &mut Option<SavedStageWindowBounds>| {
+            if clean.maximized {
+                if let Some(prev) = slot.as_ref().and_then(sanitize_stage_window_bounds) {
+                    *slot = Some(SavedStageWindowBounds {
+                        maximized: true,
+                        updated_at_ms: clean.updated_at_ms,
+                        ..prev
+                    });
+                } else {
+                    *slot = Some(clean.clone());
+                }
+            } else {
+                *slot = Some(clean.clone());
+            }
+        };
+        if portrait {
+            apply_to_slot(&mut self.global_portrait);
+        } else {
+            apply_to_slot(&mut self.global_landscape);
+        }
+        if let Some(hid) = host_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if clean.maximized {
+                if let Some(prev) = self.by_host.get(hid).and_then(sanitize_stage_window_bounds) {
+                    self.by_host.insert(
+                        hid.to_owned(),
+                        SavedStageWindowBounds {
+                            maximized: true,
+                            updated_at_ms: clean.updated_at_ms,
+                            ..prev
+                        },
+                    );
+                } else {
+                    self.by_host.insert(hid.to_owned(), clean);
+                }
+            } else {
+                self.by_host.insert(hid.to_owned(), clean);
+            }
+            self.evict_lru_if_needed();
+        }
+        true
+    }
+
+    pub fn resolve(&self, host_id: Option<&str>, portrait: bool) -> Option<SavedStageWindowBounds> {
+        if let Some(hid) = host_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(found) = self.by_host.get(hid).and_then(sanitize_stage_window_bounds)
+        {
+            return Some(found);
+        }
+        let global = if portrait {
+            self.global_portrait.as_ref()
+        } else {
+            self.global_landscape.as_ref()
+        };
+        global.and_then(sanitize_stage_window_bounds)
+    }
+}
+
+#[cfg(not(mobile))]
+#[derive(Debug, Clone)]
+struct StageWindowRuntimeMeta {
+    host_id: String,
+    portrait: bool,
+    dirty_bounds: bool,
+}
+
+#[cfg(not(mobile))]
+#[derive(Default)]
+struct StageWindowBoundsManager {
+    loaded_dir: Option<PathBuf>,
+    store: StageWindowBoundsStore,
+    runtime: HashMap<String, StageWindowRuntimeMeta>,
+}
+
+#[cfg(not(mobile))]
+impl StageWindowBoundsManager {
+    fn ensure_loaded(&mut self, data_dir: &Path) {
+        if self.loaded_dir.as_deref() != Some(data_dir) {
+            self.store = StageWindowBoundsStore::load_from_dir(data_dir);
+            self.loaded_dir = Some(data_dir.to_path_buf());
+        }
+    }
+}
+
+#[cfg(not(mobile))]
+static STAGE_WINDOW_BOUNDS_MANAGER: std::sync::LazyLock<Mutex<StageWindowBoundsManager>> =
+    std::sync::LazyLock::new(|| Mutex::new(StageWindowBoundsManager::default()));
+
+#[cfg(not(mobile))]
+fn app_stage_bounds_data_dir(app: &AppHandle) -> PathBuf {
+    app.try_state::<RemoteAppState>()
+        .map(|st| st.data_dir.clone())
+        .unwrap_or_else(resolve_remote_data_dir)
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn resolve_stage_window_bounds(
+    app: &AppHandle,
+    host_id: Option<&str>,
+    portrait: bool,
+) -> Option<SavedStageWindowBounds> {
+    let data_dir = app_stage_bounds_data_dir(app);
+    let mut mgr = STAGE_WINDOW_BOUNDS_MANAGER.lock().ok()?;
+    mgr.ensure_loaded(&data_dir);
+    mgr.store.resolve(host_id, portrait)
+}
+
+#[cfg(not(mobile))]
+fn register_stage_window_runtime(label: &str, host_id: &str, portrait: bool) {
+    if !is_stage_remote_window_label(label) {
+        return;
+    }
+    if let Ok(mut mgr) = STAGE_WINDOW_BOUNDS_MANAGER.lock() {
+        mgr.runtime.insert(
+            label.to_owned(),
+            StageWindowRuntimeMeta {
+                host_id: host_id.to_owned(),
+                portrait,
+                dirty_bounds: false,
+            },
+        );
+    }
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn update_stage_window_runtime_host(label: &str, host_id: &str) {
+    let trimmed = host_id.trim();
+    if trimmed.is_empty() || !is_stage_remote_window_label(label) {
+        return;
+    }
+    if let Ok(mut mgr) = STAGE_WINDOW_BOUNDS_MANAGER.lock()
+        && let Some(meta) = mgr.runtime.get_mut(label)
+    {
+        meta.host_id = trimmed.to_owned();
+    }
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn capture_stage_window_bounds(app: &AppHandle, win: &tauri::WebviewWindow) {
+    let label = win.label();
+    if !is_stage_remote_window_label(label) {
+        return;
+    }
+    if win.is_minimized().unwrap_or(false) || win.is_fullscreen().unwrap_or(false) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if macos_is_borderless_fullscreen(win) {
+        return;
+    }
+    let Ok(inner) = win.inner_size() else {
+        return;
+    };
+    let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let width = f64::from(inner.width) / scale;
+    let height = f64::from(inner.height) / scale;
+    let outer_pos = win.outer_position().ok();
+    let x = outer_pos.map(|p| p.x);
+    let y = outer_pos.map(|p| p.y);
+    let maximized = win.is_maximized().unwrap_or(false);
+    let data_dir = app_stage_bounds_data_dir(app);
+    let Ok(mut mgr) = STAGE_WINDOW_BOUNDS_MANAGER.lock() else {
+        return;
+    };
+    let Some((host_id, portrait)) = mgr
+        .runtime
+        .get(label)
+        .map(|m| (m.host_id.clone(), m.portrait))
+    else {
+        return;
+    };
+    mgr.ensure_loaded(&data_dir);
+    let recorded = mgr.store.record(
+        Some(&host_id),
+        portrait,
+        SavedStageWindowBounds {
+            width,
+            height,
+            x,
+            y,
+            maximized,
+            updated_at_ms: kuku_remote::now_epoch_ms(),
+        },
+    );
+    if recorded && let Some(meta) = mgr.runtime.get_mut(label) {
+        meta.dirty_bounds = true;
+    }
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn flush_stage_window_bounds(app: &AppHandle, label: &str, remove_runtime: bool) {
+    if !is_stage_remote_window_label(label) {
+        return;
+    }
+    let data_dir = app_stage_bounds_data_dir(app);
+    let Ok(mut mgr) = STAGE_WINDOW_BOUNDS_MANAGER.lock() else {
+        return;
+    };
+    let dirty = if remove_runtime {
+        mgr.runtime.remove(label).is_some_and(|m| m.dirty_bounds)
+    } else if let Some(meta) = mgr.runtime.get_mut(label) {
+        let was_dirty = meta.dirty_bounds;
+        meta.dirty_bounds = false;
+        was_dirty
+    } else {
+        false
+    };
+    if dirty {
+        mgr.ensure_loaded(&data_dir);
+        mgr.store.save_to_dir(&data_dir);
+    }
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn capture_and_flush_stage_window_bounds(
+    app: &AppHandle,
+    win: &tauri::WebviewWindow,
+    remove_runtime: bool,
+) {
+    capture_stage_window_bounds(app, win);
+    flush_stage_window_bounds(app, win.label(), remove_runtime);
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn flush_all_dirty_stage_window_bounds(app: &AppHandle) {
+    let data_dir = app_stage_bounds_data_dir(app);
+    let Ok(mut mgr) = STAGE_WINDOW_BOUNDS_MANAGER.lock() else {
+        return;
+    };
+    let mut any_dirty = false;
+    for meta in mgr.runtime.values_mut() {
+        if meta.dirty_bounds {
+            meta.dirty_bounds = false;
+            any_dirty = true;
+        }
+    }
+    if any_dirty {
+        mgr.ensure_loaded(&data_dir);
+        mgr.store.save_to_dir(&data_dir);
+    }
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn clamp_stage_window_size_to_monitors(
+    app: &AppHandle,
+    width: f64,
+    height: f64,
+    pos_hint: Option<(i32, i32)>,
+) -> (f64, f64) {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let target_mon = if let Some((px, py)) = pos_hint {
+        let probe_x = px.saturating_add(160);
+        let probe_y = py.saturating_add(20);
+        monitors
+            .iter()
+            .find(|m| {
+                let pos = m.position();
+                let sz = m.size();
+                let left = pos.x;
+                let top = pos.y;
+                let right = left.saturating_add(sz.width as i32);
+                let bottom = top.saturating_add(sz.height as i32);
+                probe_x >= left && probe_x <= right && probe_y >= top && probe_y <= bottom
+            })
+            .or_else(|| monitors.first())
+            .cloned()
+    } else {
+        app.primary_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| monitors.into_iter().next())
+    };
+    if let Some(mon) = target_mon {
+        let work = mon.work_area();
+        let scale = mon.scale_factor().max(0.5);
+        let work_logical_w = f64::from(work.size.width) / scale;
+        let work_logical_h = f64::from(work.size.height) / scale;
+        return clamp_logical_size_to_work_area(width, height, work_logical_w, work_logical_h);
+    }
+    clamp_logical_size_to_work_area(width, height, f64::INFINITY, f64::INFINITY)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sync_macos_dock_visibility(app: &AppHandle) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let hide_dock_when_in_tray = app_handle
+            .try_state::<RemoteAppState>()
+            .map(|st| kuku_remote_backend::ops::get_ui_preferences(&st).hide_dock_when_in_tray)
+            .unwrap_or_else(|| {
+                load_ui_preferences(&resolve_remote_data_dir()).hide_dock_when_in_tray
+            });
+        let has_tray = app_handle.tray_by_id(desktop_tray::MAIN_TRAY_ID).is_some();
+        let visible_normal_count = app_handle
+            .webview_windows()
+            .into_iter()
+            .filter(|(lbl, w)| {
+                lbl != desktop_tray::HOST_GUARD_WINDOW_LABEL && w.is_visible().unwrap_or(false)
+            })
+            .count();
+        let policy = if hide_dock_when_in_tray && has_tray && visible_normal_count == 0 {
+            tauri::ActivationPolicy::Accessory
+        } else {
+            tauri::ActivationPolicy::Regular
+        };
+        let _ = app_handle.set_activation_policy(policy);
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn ensure_macos_regular_and_activate(app: &AppHandle) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Regular);
+        let _ = app_handle.show();
+        kuku_remote_backend::desktop_host::activate_app_foreground();
+    });
 }
 
 #[cfg(not(mobile))]
@@ -662,11 +1172,57 @@ fn attach_window_uipi_file_drop(win: &tauri::WebviewWindow) {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct WindowNotchGeometry {
+    pub top_inset_px: f64,
+    pub notch_left_px: f64,
+    pub notch_right_px: f64,
+}
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn kuku_macos_set_borderless_fullscreen(ns_window_ptr: usize, enabled: i32) -> i32;
     fn kuku_macos_is_borderless_fullscreen(ns_window_ptr: usize) -> i32;
     fn kuku_macos_clear_borderless_fullscreen(ns_window_ptr: usize);
+    fn kuku_macos_get_window_notch_geometry(
+        ns_window_ptr: usize,
+        out_top_inset_px: *mut f64,
+        out_notch_left_px: *mut f64,
+        out_notch_right_px: *mut f64,
+    ) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_get_window_notch_geometry(win: &tauri::WebviewWindow) -> WindowNotchGeometry {
+    if cfg!(test) {
+        return WindowNotchGeometry::default();
+    }
+    let Ok(ns_win) = win.ns_window() else {
+        return WindowNotchGeometry::default();
+    };
+    let ptr = ns_win as usize;
+    if ptr == 0 {
+        return WindowNotchGeometry::default();
+    }
+    let mut top_inset_px = 0.0_f64;
+    let mut notch_left_px = 0.0_f64;
+    let mut notch_right_px = 0.0_f64;
+    let ok = unsafe {
+        kuku_macos_get_window_notch_geometry(
+            ptr,
+            &mut top_inset_px,
+            &mut notch_left_px,
+            &mut notch_right_px,
+        )
+    };
+    if ok == 0 {
+        return WindowNotchGeometry::default();
+    }
+    WindowNotchGeometry {
+        top_inset_px,
+        notch_left_px,
+        notch_right_px,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -716,11 +1272,34 @@ pub(crate) fn macos_clear_borderless_fullscreen(win: &tauri::Window) {
 }
 
 #[cfg(not(mobile))]
+static CLOSING_WINDOW_LABELS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(not(mobile))]
+fn clear_closing_window_label(label: &str) {
+    if let Some(set) = CLOSING_WINDOW_LABELS.get()
+        && let Ok(mut guard) = set.lock()
+    {
+        guard.remove(label);
+    }
+}
+
+#[cfg(not(mobile))]
 pub(crate) fn safely_close_webview_window(win: tauri::WebviewWindow) {
+    let label = win.label().to_owned();
+    let set = CLOSING_WINDOW_LABELS.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::HashSet::new())
+    });
+    if let Ok(mut guard) = set.lock()
+        && !guard.insert(label)
+    {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
         if macos_is_borderless_fullscreen(&win) {
-            let _ = macos_set_borderless_fullscreen(&win, false);
+            macos_clear_borderless_fullscreen(&win.as_ref().window());
         }
         if win.is_fullscreen().unwrap_or(false) {
             let _ = win.set_fullscreen(false);
@@ -819,6 +1398,7 @@ pub(crate) fn close_remote_windows_for_host(app: &AppHandle, host_id: &str) {
 
 #[cfg(not(mobile))]
 pub(crate) fn untrack_remote_vm_window(app: &AppHandle, label: &str) -> Vec<UntrackedWindowHost> {
+    flush_stage_window_bounds(app, label, true);
     let Some(st) = app.try_state::<RemoteAppState>() else {
         return Vec::new();
     };
@@ -895,6 +1475,8 @@ pub(crate) async fn teardown_remote_virtual_displays(
 fn on_standalone_remote_window_closed(app: &AppHandle, label: &str) {
     let tracked = untrack_remote_vm_window(app, label);
     if tracked.is_empty() {
+        #[cfg(target_os = "macos")]
+        sync_macos_dock_visibility(app);
         return;
     }
     let no_standalone_left = app
@@ -970,6 +1552,9 @@ fn on_standalone_remote_window_closed(app: &AppHandle, label: &str) {
     }
     if no_standalone_left && !desktop_tray::is_quitting() {
         desktop_tray::show_main_window(app, None);
+    } else {
+        #[cfg(target_os = "macos")]
+        sync_macos_dock_visibility(app);
     }
 }
 
@@ -1028,6 +1613,8 @@ pub(crate) fn spawn_standalone_remote_window(
                 }
                 if let Some(win) = app.get_webview_window(&existing_lbl) {
                     drop(map);
+                    #[cfg(target_os = "macos")]
+                    ensure_macos_regular_and_activate(app);
                     let _ = win.show();
                     let _ = win.unminimize();
                     let _ = win.set_focus();
@@ -1083,6 +1670,9 @@ pub(crate) fn spawn_standalone_remote_window(
             percent_encode(&launch.to_scheme_url())
         );
 
+        #[cfg(target_os = "macos")]
+        ensure_macos_regular_and_activate(app);
+
         let res = apply_windows_webview2_browser_args(
             WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
                 .title(title)
@@ -1135,6 +1725,7 @@ pub(crate) fn build_and_register_vm_remote_window(
     height: u32,
     dedicated_slot: bool,
     initial_position: Option<(i32, i32)>,
+    explicit_size: Option<(f64, f64)>,
 ) -> Result<String, String> {
     let clean_host: String = host_id
         .chars()
@@ -1152,6 +1743,7 @@ pub(crate) fn build_and_register_vm_remote_window(
     let slot_key = format!("vm::{host_id}::{target_id}");
     let seq = NEXT_DESKTOP_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let label = format!("remote-vm-{clean_host}-{clean_target}-{seq}");
+    clear_closing_window_label(&label);
     {
         let mut map = st
             .standalone_windows
@@ -1176,11 +1768,24 @@ pub(crate) fn build_and_register_vm_remote_window(
         );
     }
 
-    let is_landscape = width >= height;
-    let (w, h) = if is_landscape {
-        (1200.0, 713.0)
+    let portrait = height > width;
+    let (w, h, saved_pos, should_maximize) = if let Some((ew, eh)) = explicit_size {
+        let (cw, ch) = clamp_stage_window_size_to_monitors(app, ew, eh, initial_position);
+        (cw, ch, None, false)
+    } else if let Some(saved) = resolve_stage_window_bounds(app, Some(host_id), portrait) {
+        let saved_xy = saved.x.zip(saved.y);
+        let pos_hint = initial_position.or(saved_xy);
+        let (cw, ch) =
+            clamp_stage_window_size_to_monitors(app, saved.width, saved.height, pos_hint);
+        (cw, ch, saved_xy, saved.maximized)
     } else {
-        (432.0, 820.0)
+        let (def_w, def_h) = if portrait {
+            (432.0, 820.0)
+        } else {
+            (1200.0, 713.0)
+        };
+        let (cw, ch) = clamp_stage_window_size_to_monitors(app, def_w, def_h, initial_position);
+        (cw, ch, None, false)
     };
     let query = if dedicated_slot {
         format!(
@@ -1195,11 +1800,13 @@ pub(crate) fn build_and_register_vm_remote_window(
             percent_encode(target_id),
         )
     };
+    #[cfg(target_os = "macos")]
+    ensure_macos_regular_and_activate(app);
     let builder = apply_windows_webview2_browser_args(
         WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
             .title(resolved_title)
             .inner_size(w, h)
-            .min_inner_size(420.0, 360.0)
+            .min_inner_size(STAGE_WINDOW_MIN_WIDTH, STAGE_WINDOW_MIN_HEIGHT)
             .resizable(true),
     );
     #[cfg(target_os = "macos")]
@@ -1209,7 +1816,7 @@ pub(crate) fn build_and_register_vm_remote_window(
     let res = builder
         .build()
         .map(|win| {
-            if let Some((px, py)) = initial_position {
+            if let Some((px, py)) = initial_position.or(saved_pos) {
                 let outer = win.outer_size().ok();
                 let win_w = outer.map_or(w as i32, |s| s.width as i32);
                 let win_h = outer.map_or(h as i32, |s| s.height as i32);
@@ -1220,8 +1827,13 @@ pub(crate) fn build_and_register_vm_remote_window(
             }
             attach_window_uipi_file_drop(&win);
             let _ = win.show();
-            let _ = win.unminimize();
+            if should_maximize {
+                let _ = win.maximize();
+            } else {
+                let _ = win.unminimize();
+            }
             let _ = win.set_focus();
+            register_stage_window_runtime(&label, host_id, portrait);
             label.clone()
         })
         .map_err(|e| e.to_string());
@@ -1252,6 +1864,8 @@ pub(crate) fn focus_most_recent_stage_window(app: &AppHandle) {
     if let Some(lbl) = target_label
         && let Some(win) = app.get_webview_window(&lbl)
     {
+        #[cfg(target_os = "macos")]
+        ensure_macos_regular_and_activate(app);
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
@@ -1346,11 +1960,14 @@ pub(crate) fn spawn_vm_remote_window(
                             None
                         };
                         drop(map);
+                        update_stage_window_runtime_host(&lbl, host_id);
                         st.record_window_stream(&lbl, host_id);
                         let _ = win.set_title(resolved_title);
                         if let Some(ref p) = payload {
                             let _ = win.emit("stage-window-tabs-updated", p);
                         }
+                        #[cfg(target_os = "macos")]
+                        ensure_macos_regular_and_activate(app);
                         let _ = win.show();
                         let _ = win.unminimize();
                         let _ = win.set_focus();
@@ -1388,11 +2005,14 @@ pub(crate) fn spawn_vm_remote_window(
                             None
                         };
                         drop(map);
+                        update_stage_window_runtime_host(&lbl, host_id);
                         st.record_window_stream(&lbl, host_id);
                         let _ = win.set_title(resolved_title);
                         if let Some(ref p) = payload {
                             let _ = win.emit("stage-window-tabs-updated", p);
                         }
+                        #[cfg(target_os = "macos")]
+                        ensure_macos_regular_and_activate(app);
                         let _ = win.show();
                         let _ = win.unminimize();
                         let _ = win.set_focus();
@@ -1413,6 +2033,8 @@ pub(crate) fn spawn_vm_remote_window(
                 }
                 if let Some(win) = app.get_webview_window(&existing_lbl) {
                     drop(map);
+                    #[cfg(target_os = "macos")]
+                    ensure_macos_regular_and_activate(app);
                     let _ = win.set_title(resolved_title);
                     let _ = win.show();
                     let _ = win.unminimize();
@@ -1438,6 +2060,7 @@ pub(crate) fn spawn_vm_remote_window(
             height,
             dedicated_slot,
             initial_position,
+            None,
         )?;
         Ok(true)
     }
@@ -1460,7 +2083,7 @@ pub(crate) fn is_crash_dialog_mode() -> bool {
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const WINDOWS_WV2_DEFAULT_BROWSER_ARGS: &str =
-    "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-direct-composition-video-overlays";
+    "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition-video-overlays";
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_WV2_NO_DCOMP_BROWSER_ARGS: &str =
     "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition --disable-direct-composition-video-overlays";
@@ -1503,7 +2126,7 @@ pub(crate) fn apply_windows_webview2_browser_args<'a, R: tauri::Runtime, M: taur
 fn build_windows_webview2_browser_args(existing: Option<&str>, disable_dcomp: bool) -> String {
     const BASE_FLAGS: [&str; 3] = [
         "--autoplay-policy=no-user-gesture-required",
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter",
         "--disable-direct-composition-video-overlays",
     ];
     const NO_DCOMP_FLAGS: [&str; 4] = [
@@ -1923,9 +2546,23 @@ fn parse_startup_cli_from(args: &[String]) -> StartupCliArgs {
     parsed
 }
 
+#[cfg(target_os = "windows")]
+fn notify_windows_webview_position_changed(window: &tauri::Window) {
+    if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
+        let _ = wv.with_webview(|platform_wv| unsafe {
+            let _ = platform_wv.controller().NotifyParentWindowPositionChanged();
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+static PRELOGIN_TAKEOVER_ON_BOOT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
+    kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
 
     if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
         if code != 0 {
@@ -1993,6 +2630,7 @@ pub fn run() {
         mcp::run_mcp_stdio_bridge(&resolve_remote_data_dir());
         return;
     }
+
     let is_crash_dialog = cli_crash_dialog.is_some();
     if let Some(ref f) = cli_crash_dialog {
         let _ = EXPLICIT_CRASH_DIALOG_FILE.set(f.clone());
@@ -2035,14 +2673,6 @@ pub fn run() {
         // Give the non-elevated instance time to release its KRP socket and WebView2 profile lock.
         std::thread::sleep(std::time::Duration::from_millis(650));
     }
-    #[cfg(target_os = "windows")]
-    if !is_crash_dialog
-        && !kuku_remote::portable::is_portable_mode()
-        && (!is_fast_handoff_boot
-            || Path::new(r"C:\Users\Public\KuKuRemote\prelogin_listening.flag").exists())
-    {
-        win_service::notify_prelogin_agent_yield_on_windows();
-    }
     #[cfg(not(mobile))]
     {
         #[cfg(target_os = "linux")]
@@ -2071,21 +2701,156 @@ pub fn run() {
                     std::env::set_var("XDG_DATA_HOME", &ephemeral_data);
                 }
             }
+            // Recover missing user session D-Bus & CJK IME env vars when launched via sudo or
+            // stripped desktop shortcuts so GTK3/WebKitGTK tray (libayatana-appindicator) and
+            // Fcitx/IBus Chinese input remain functional (`fb_42b37fb7`).
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let uid_opt = std::env::var("SUDO_UID")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .or_else(|| {
+                        std::env::var("PKEXEC_UID")
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u32>().ok())
+                    })
+                    .or_else(|| fs::metadata("/proc/self").ok().map(|m| m.uid()));
+                if let Some(uid) = uid_opt {
+                    let candidate_runtime_dir = format!("/run/user/{uid}");
+                    let runtime_dir_exists = Path::new(&candidate_runtime_dir).is_dir();
+                    let cur_xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+                    let eff_runtime_dir = cur_xdg_runtime
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| candidate_runtime_dir.clone());
+                    let bus_socket_path = format!("{eff_runtime_dir}/bus");
+                    let bus_socket_exists = Path::new(&bus_socket_path).exists();
+                    let has_fcitx_socket = fs::read_dir(&eff_runtime_dir)
+                        .ok()
+                        .is_some_and(|entries| {
+                            entries.flatten().any(|entry| {
+                                entry
+                                    .file_name()
+                                    .to_string_lossy()
+                                    .to_ascii_lowercase()
+                                    .contains("fcitx")
+                            })
+                        });
+                    let has_ibus_bus = std::env::var_os("HOME").is_some_and(|home| {
+                        fs::read_dir(Path::new(&home).join(".config/ibus/bus"))
+                            .ok()
+                            .is_some_and(|mut entries| entries.next().is_some())
+                    });
+                    let cur_dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+                    let cur_gtk_im = std::env::var("GTK_IM_MODULE").ok();
+                    let cur_qt_im = std::env::var("QT_IM_MODULE").ok();
+                    let cur_xmodifiers = std::env::var("XMODIFIERS").ok();
+                    for (key, val) in resolve_linux_session_bus_and_ime_env(
+                        &candidate_runtime_dir,
+                        runtime_dir_exists,
+                        bus_socket_exists,
+                        cur_xdg_runtime.as_deref(),
+                        cur_dbus.as_deref(),
+                        cur_gtk_im.as_deref(),
+                        cur_qt_im.as_deref(),
+                        cur_xmodifiers.as_deref(),
+                        has_fcitx_socket,
+                        has_ibus_bus,
+                    ) {
+                        // SAFETY: Executed single-threaded before GTK / WebKitGTK / Tokio initialization.
+                        unsafe {
+                            std::env::set_var(key, val);
+                        }
+                    }
+                    let cur_display = std::env::var("DISPLAY").ok();
+                    let cur_xauthority = std::env::var("XAUTHORITY").ok();
+                    let x0_socket_exists = Path::new("/tmp/.X11-unix/X0").exists();
+                    let mut xauth_candidates: Vec<String> = Vec::new();
+                    let gdm_xauth = format!("{eff_runtime_dir}/gdm/Xauthority");
+                    xauth_candidates.push(gdm_xauth);
+                    if let Ok(entries) = fs::read_dir(&eff_runtime_dir) {
+                        for entry in entries.flatten() {
+                            let fname = entry.file_name().to_string_lossy().into_owned();
+                            if fname.starts_with("xauth_")
+                                || fname.starts_with(".mutter-Xwaylandauth.")
+                            {
+                                xauth_candidates.push(entry.path().to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+                        let u = sudo_user.trim();
+                        if !u.is_empty() && u != "root" {
+                            xauth_candidates.push(format!("/home/{u}/.Xauthority"));
+                        }
+                    }
+                    if let Ok(home) = std::env::var("HOME") {
+                        let h = home.trim();
+                        if !h.is_empty() {
+                            xauth_candidates.push(format!("{h}/.Xauthority"));
+                        }
+                    }
+                    xauth_candidates.push("/root/.Xauthority".to_owned());
+                    let xauth_checks: Vec<(&str, bool)> = xauth_candidates
+                        .iter()
+                        .map(|p| (p.as_str(), Path::new(p).is_file()))
+                        .collect();
+                    for (key, val) in resolve_linux_sudo_x11_env(
+                        cur_display.as_deref(),
+                        cur_xauthority.as_deref(),
+                        x0_socket_exists,
+                        &xauth_checks,
+                    ) {
+                        // SAFETY: Executed single-threaded before GTK / WebKitGTK / Tokio initialization.
+                        unsafe {
+                            std::env::set_var(key, val);
+                        }
+                    }
+                }
+            }
+            {
+                let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+                let has_wayland =
+                    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+                if !has_x11 && !has_wayland {
+                    eprintln!(
+                        "KuKu Remote GUI requires an active desktop session (DISPLAY or WAYLAND_DISPLAY). On headless Linux servers, run `kuku-remote-agent` (host daemon) or `kuku` (CLI)."
+                    );
+                    std::process::exit(1);
+                }
+                if let Err(msg) = probe_linux_gtk_display_ready() {
+                    eprintln!("{msg}");
+                    std::process::exit(1);
+                }
+            }
             let allow_dmabuf = std::env::var("KUKU_ALLOW_WEBKIT_DMABUF")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            if !allow_dmabuf && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-                let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
-                    || std::env::var("XDG_SESSION_TYPE")
-                        .map(|s| s.eq_ignore_ascii_case("wayland"))
-                        .unwrap_or(false);
-                let has_nvidia = Path::new("/sys/module/nvidia").exists()
-                    || Path::new("/proc/driver/nvidia/version").exists();
-                if is_wayland || has_nvidia {
-                    // SAFETY: Single-threaded before GTK / WebKitGTK / Tokio initialization.
-                    unsafe {
-                        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-                    }
+            let has_nvidia = Path::new("/sys/module/nvidia").exists()
+                || Path::new("/proc/driver/nvidia/version").exists();
+            let has_dmabuf_override = std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some();
+            if should_disable_linux_webkit_dmabuf(allow_dmabuf, has_dmabuf_override) {
+                // Disable WebKitGTK DMA-BUF renderer unconditionally on Linux (unless opted back
+                // in via `KUKU_ALLOW_WEBKIT_DMABUF=1` or explicit `WEBKIT_DISABLE_DMABUF_RENDERER`)
+                // to prevent blank white screens on Debian/Ubuntu x86_64 X11, Mesa/VM, and non-root
+                // desktop launches without `/dev/dri/renderD*` access (`fb_fef26d73`).
+                // SAFETY: Single-threaded before GTK / WebKitGTK / Tokio initialization.
+                unsafe {
+                    std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+                }
+            }
+            let allow_compositing = std::env::var("KUKU_ALLOW_WEBKIT_COMPOSITING")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if has_nvidia
+                && !allow_compositing
+                && std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none()
+            {
+                // SAFETY: Single-threaded before GTK / WebKitGTK / Tokio initialization.
+                unsafe {
+                    std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
                 }
             }
         }
@@ -2152,6 +2917,12 @@ pub fn run() {
                     &disp_ver,
                     &boot_data_dir,
                 );
+                #[cfg(target_os = "windows")]
+                if !allow_multi {
+                    desktop_host::platform::init_user_data_dir_and_recover_display_overrides(
+                        &boot_data_dir,
+                    );
+                }
                 let crash_dir = kuku_proto::init_in_process_crash_hooks(
                     "kuku-remote",
                     &disp_ver,
@@ -2193,6 +2964,15 @@ pub fn run() {
                 );
                 #[cfg(target_os = "windows")]
                 {
+                    // Yield the pre-login agent BEFORE spawning `win-uac-svc-ensure` or creating
+                    // `RemoteAppState` so refreshed cloud tokens / authority pubkeys / trusted
+                    // controllers sync back to user_data_dir before either reads disk.
+                    if !is_crash_dialog
+                        && !kuku_remote::portable::is_portable_mode()
+                        && win_service::notify_prelogin_agent_yield_on_windows()
+                    {
+                        PRELOGIN_TAKEOVER_ON_BOOT.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                     let svc_boot_dir = boot_data_dir.clone();
                     let _ = kuku_remote_backend::thread_guard::spawn_guarded_once(
                         "win-uac-svc-ensure",
@@ -2233,6 +3013,8 @@ pub fn run() {
                 tauri::WindowEvent::Focused(true) => {
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
                         crate::system_key_hook::on_window_focused(window.label());
+                        #[cfg(target_os = "windows")]
+                        notify_windows_webview_position_changed(window);
                     }
                     if is_stage_remote_window_label(window.label())
                         && let Some(st) = window.app_handle().try_state::<RemoteAppState>()
@@ -2243,15 +3025,37 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Focused(false) => {
-                    if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL
-                        && crate::pointer_lock::is_pointer_locked()
+                    if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
+                        crate::system_key_hook::on_window_blurred(window.label());
+                        if crate::pointer_lock::is_pointer_locked() {
+                            crate::pointer_lock::restore_pointer_lock_unconditional();
+                        }
+                    }
+                }
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                    #[cfg(target_os = "windows")]
+                    if matches!(event, tauri::WindowEvent::Resized(_))
+                        && window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL
                     {
-                        crate::pointer_lock::restore_pointer_lock_unconditional();
+                        notify_windows_webview_position_changed(window);
+                    }
+                    if is_stage_remote_window_label(window.label())
+                        && let Some(wv) = window.app_handle().get_webview_window(window.label())
+                    {
+                        capture_stage_window_bounds(window.app_handle(), &wv);
+                    }
+                }
+                tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                    #[cfg(target_os = "windows")]
+                    if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
+                        notify_windows_webview_position_changed(window);
                     }
                 }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
-                        crate::pointer_lock::restore_pointer_lock_unconditional();
+                        if crate::pointer_lock::is_pointer_locked() {
+                            crate::pointer_lock::restore_pointer_lock_unconditional();
+                        }
                         crate::system_key_hook::clear_window_capture(window.label());
                         #[cfg(target_os = "macos")]
                         macos_clear_borderless_fullscreen(window);
@@ -2305,6 +3109,8 @@ pub fn run() {
                                     "main-window-visibility-changed",
                                     serde_json::json!({ "visible": false }),
                                 );
+                                #[cfg(target_os = "macos")]
+                                sync_macos_dock_visibility(app_handle);
                                 if has_active_stage_windows {
                                     focus_most_recent_stage_window(app_handle);
                                 }
@@ -2324,6 +3130,12 @@ pub fn run() {
                             return;
                         }
                         if is_standalone_remote_window_label(window.label()) {
+                            if is_stage_remote_window_label(window.label())
+                                && let Some(wv) =
+                                    window.app_handle().get_webview_window(window.label())
+                            {
+                                capture_stage_window_bounds(window.app_handle(), &wv);
+                            }
                             #[cfg(target_os = "macos")]
                             if let Some(wv) = window.app_handle().get_webview_window(window.label())
                                 && wv.is_fullscreen().unwrap_or(false) {
@@ -2340,6 +3152,7 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
+                    clear_closing_window_label(window.label());
                     #[cfg(target_os = "windows")]
                     if let Ok(hwnd) = window.hwnd()
                         && let Ok(mut set) = WIRED_UIPI_HWNDS.lock()
@@ -2347,10 +3160,10 @@ pub fn run() {
                         set.remove(&(hwnd.0 as isize));
                     }
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
-                        crate::pointer_lock::restore_pointer_lock_unconditional();
+                        if crate::pointer_lock::is_pointer_locked() {
+                            crate::pointer_lock::restore_pointer_lock_unconditional();
+                        }
                         crate::system_key_hook::clear_window_capture(window.label());
-                        #[cfg(target_os = "macos")]
-                        macos_clear_borderless_fullscreen(window);
                     }
                     if window.label() == "crash-dialog" {
                         window.app_handle().exit(0);
@@ -2412,15 +3225,22 @@ pub fn run() {
         })
         .setup(move |app| {
             #[cfg(mobile)]
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| resolve_remote_data_dir());
+            let data_dir = {
+                let d = app
+                    .path()
+                    .app_data_dir()
+                    .unwrap_or_else(|_| resolve_remote_data_dir());
+                let _ = kuku_remote::portable::init_portable_runtime(Some(&d), false, false);
+                let _ = kuku_remote::session_pop::current_device_session_jkt();
+                d
+            };
             #[cfg(not(mobile))]
             let data_dir = resolve_remote_data_dir();
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             crate::desktop_host::startup_recover_host_cursor_cloak();
+            #[cfg(target_os = "linux")]
+            kuku_remote_backend::linux_service::install_linux_gui_privacy_signal_handlers();
 
             #[cfg(target_os = "ios")]
             {
@@ -2464,6 +3284,12 @@ pub fn run() {
             }
 
             let state = RemoteAppState::with_data_dir(data_dir);
+            #[cfg(target_os = "windows")]
+            if PRELOGIN_TAKEOVER_ON_BOOT.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                state
+                    .startup_handoff_armed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             mcp::sync_mcp_gateway_enabled_from_disk(&state.data_dir);
             let tauri_ui_port: Arc<dyn ui_port::UiPort> = Arc::new(TauriUiPort {
                 app: app.handle().clone(),
@@ -2561,31 +3387,60 @@ pub fn run() {
             let lan_only_boot = state.agent_backend.is_lan_only_mode();
             #[cfg(not(feature = "role-agent"))]
             let lan_only_boot = false;
-            if !lan_only_boot {
-                let boot_cloud_url = state
-                    .account
+            #[cfg(feature = "cloud")]
+            {
+                let has_cloud_token = state.account.read().ok().is_some_and(|a| {
+                    a.access_token
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty())
+                });
+                let private_cloud_enabled = state
+                    .standby_sh_config
                     .read()
                     .ok()
-                    .and_then(|a| a.cloud_url.clone())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
-                let ota_prefetch_dir = state.data_dir.clone();
-                let ota_prefetch_url = commands::official_update_cloud_base_url(&state);
-                ota_updater::spawn_background_ui_ota_prefetch(
-                    ota_prefetch_dir,
-                    ota_prefetch_url,
-                    commands::current_update_platform_slot(),
-                );
-                tauri::async_runtime::spawn(async move {
-                    let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+                    .is_some_and(|g| g.is_some());
+                let skip_official_network_profile_boot = !has_cloud_token && private_cloud_enabled;
+                if !lan_only_boot {
+                    let boot_cloud_url = state
+                        .account
+                        .read()
+                        .ok()
+                        .and_then(|a| a.cloud_url.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+                    let ota_prefetch_dir = state.data_dir.clone();
+                    let ota_prefetch_url = commands::official_update_cloud_base_url(&state);
+                    ota_updater::spawn_background_ui_ota_prefetch(
+                        ota_prefetch_dir,
+                        ota_prefetch_url,
+                        commands::current_update_platform_slot(),
+                    );
+                    tauri::async_runtime::spawn(async move {
+                        if !skip_official_network_profile_boot {
+                            let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url)
+                                .await;
+                        }
+                        #[cfg(target_os = "windows")]
+                        if !kuku_remote::portable::is_portable_mode()
+                            && crate::autostart::is_autostart_enabled()
+                        {
+                            let _ = crate::autostart::set_autostart_enabled(true);
+                        }
+                    });
+                } else {
                     #[cfg(target_os = "windows")]
-                    if !kuku_remote::portable::is_portable_mode()
-                        && crate::autostart::is_autostart_enabled()
-                    {
-                        let _ = crate::autostart::set_autostart_enabled(true);
-                    }
-                });
-            } else {
+                    tauri::async_runtime::spawn(async move {
+                        if !kuku_remote::portable::is_portable_mode()
+                            && crate::autostart::is_autostart_enabled()
+                        {
+                            let _ = crate::autostart::set_autostart_enabled(true);
+                        }
+                    });
+                }
+            }
+            #[cfg(not(feature = "cloud"))]
+            {
+                let _ = lan_only_boot;
                 #[cfg(target_os = "windows")]
                 tauri::async_runtime::spawn(async move {
                     if !kuku_remote::portable::is_portable_mode()
@@ -2725,6 +3580,10 @@ pub fn run() {
                         ));
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if hide_main_on_boot {
+                    sync_macos_dock_visibility(app.handle());
+                }
             }
             #[cfg(target_os = "ios")]
             {
@@ -2737,18 +3596,23 @@ pub fn run() {
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
+                let mut last_seen_clip_seq = desktop_host::poll_clipboard_seq_probe();
                 desktop_host::tick_clipboard_timestamp_watcher();
+                let clip_watcher_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        desktop_host::tick_clipboard_timestamp_watcher();
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        tick_local_clipboard_change_watcher(
+                            &clip_watcher_app,
+                            &mut last_seen_clip_seq,
+                        );
                     }
                 });
             }
             let watcher_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut tick: u32 = 0;
-                let mut cloud_nodes_cursor = commands::CloudNodesWatchCursor::default();
+                let mut cloud_nodes_cursor = cloud_commands::CloudNodesWatchCursor::default();
                 let mut last_feedback_rev: u64 = 0;
                 let mut client_name_revs: std::collections::HashMap<String, u64> =
                     std::collections::HashMap::new();
@@ -2757,25 +3621,14 @@ pub fn run() {
                     tick = tick.wrapping_add(1);
                     if let Some(st) = watcher_app.try_state::<RemoteAppState>() {
                         commands::evict_kicked_remote_hosts(&st, &watcher_app);
-                        if let Some(updated_acc) = commands::sync_account_from_cloud_handle(&st) {
-                            let _ = watcher_app.emit("account-profile-updated", &updated_acc);
-                        }
-                        if let Some(fb_ev) =
-                            commands::poll_feedback_update_from_cloud_handle(&st, &mut last_feedback_rev)
-                        {
-                            let _ = watcher_app.emit("feedback-updated", &fb_ev);
-                        }
-                        let (nodes_opt, hosts_changed) = commands::sync_remote_host_identities_tick(
+                        cloud_commands::tick_cloud_watchers(
                             &st,
+                            &watcher_app,
+                            tick,
                             &mut cloud_nodes_cursor,
+                            &mut last_feedback_rev,
                             &mut client_name_revs,
                         );
-                        if let Some(updated_nodes) = nodes_opt {
-                            let _ = watcher_app.emit("cloud-nodes-updated", &updated_nodes);
-                        }
-                        if hosts_changed {
-                            let _ = watcher_app.emit("connected-hosts-updated", ());
-                        }
                         let wake_file = st.data_dir.join("wake.signal");
                         if wake_file.exists() {
                             let _ = fs::remove_file(&wake_file);
@@ -2816,6 +3669,8 @@ pub fn run() {
                                     }
                                 }
                             }
+                            #[cfg(target_os = "macos")]
+                            ensure_macos_regular_and_activate(&watcher_app);
                             if boss_key::is_boss_hidden() {
                                 let app_for_main = watcher_app.clone();
                                 let _ = watcher_app.run_on_main_thread(move || {
@@ -2840,24 +3695,6 @@ pub fn run() {
                                 .unwrap_or(false);
                             desktop_host::sync_controller_app_nap_keepawake(has_live_controller);
                         }
-                        let expired = watcher_app
-                            .try_state::<RemoteAppState>()
-                            .and_then(|st| {
-                                st.cloud_handle
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.as_ref().map(|h| h.is_auth_expired()))
-                            })
-                            .unwrap_or(false);
-                        if expired {
-                            if let Some(st) = watcher_app.try_state::<RemoteAppState>() {
-                                commands::force_sign_out_state(&st, "cloud_remote_signout");
-                            }
-                            let _ = watcher_app.emit(
-                                "account-remotely-signed-out",
-                                serde_json::json!({ "by": "cloud" }),
-                            );
-                        }
                     }
                 }
             });
@@ -2874,33 +3711,41 @@ pub fn run() {
             commands::get_build_flavor_info,
             commands::set_local_device_name,
             commands::get_account_session,
-            commands::sign_in_pioneer_account,
-            commands::list_control_oauth_providers,
-            commands::start_control_app_sso_login,
-            commands::poll_control_app_sso_login,
-            commands::cancel_control_app_sso_login,
-            commands::list_my_oauth_identities,
-            commands::start_oauth_bind_flow,
-            commands::poll_oauth_bind_status,
-            commands::unbind_oauth_provider,
-            commands::start_desktop_qr_login,
-            commands::poll_desktop_qr_login,
-            commands::scan_qr_login_uri,
-            commands::confirm_qr_login_uri,
-            commands::create_device_enroll_token,
+            cloud_commands::sign_in_pioneer_account,
+            cloud_commands::totp_2fa_status,
+            cloud_commands::totp_2fa_setup,
+            cloud_commands::totp_2fa_confirm,
+            cloud_commands::totp_2fa_verify_step_up,
+            cloud_commands::totp_2fa_verify_login,
+            cloud_commands::totp_2fa_disable,
+            cloud_commands::totp_2fa_regenerate_recovery,
+            cloud_commands::totp_2fa_set_policy,
+            cloud_commands::list_control_oauth_providers,
+            cloud_commands::start_control_app_sso_login,
+            cloud_commands::poll_control_app_sso_login,
+            cloud_commands::cancel_control_app_sso_login,
+            cloud_commands::list_my_oauth_identities,
+            cloud_commands::start_oauth_bind_flow,
+            cloud_commands::poll_oauth_bind_status,
+            cloud_commands::unbind_oauth_provider,
+            cloud_commands::start_desktop_qr_login,
+            cloud_commands::poll_desktop_qr_login,
+            cloud_commands::scan_qr_login_uri,
+            cloud_commands::confirm_qr_login_uri,
+            cloud_commands::create_device_enroll_token,
             commands::expire_temporary_session,
-            commands::remote_sign_out_desktop_device,
-            commands::refresh_cloud_session,
-            commands::update_account_profile,
-            commands::change_cloud_password,
-            commands::request_cloud_password_reset,
-            commands::confirm_cloud_password_reset,
-            commands::fetch_app_changelogs,
-            commands::submit_app_feedback,
-            commands::lookup_app_feedback_tickets,
-            commands::followup_app_feedback,
+            cloud_commands::remote_sign_out_desktop_device,
+            cloud_commands::refresh_cloud_session,
+            cloud_commands::update_account_profile,
+            cloud_commands::change_cloud_password,
+            cloud_commands::request_cloud_password_reset,
+            cloud_commands::confirm_cloud_password_reset,
+            cloud_commands::fetch_app_changelogs,
+            cloud_commands::submit_app_feedback,
+            cloud_commands::lookup_app_feedback_tickets,
+            cloud_commands::followup_app_feedback,
             commands::get_pending_crash_report,
-            commands::submit_anonymous_crash_report,
+            cloud_commands::submit_anonymous_crash_report,
             commands::dismiss_pending_crash_report,
             commands::record_frontend_fatal_error,
             commands::get_diagnostic_log_snapshot,
@@ -2915,12 +3760,12 @@ pub fn run() {
             commands::get_network_proxy_settings,
             commands::set_network_proxy_settings,
             commands::test_network_proxy,
-            commands::delete_cloud_account,
+            cloud_commands::delete_cloud_account,
             commands::sign_out_account,
-            commands::list_cloud_mesh_nodes,
-            commands::refresh_cloud_policy,
-            commands::connect_cloud_relay_node,
-            commands::list_official_relay_nodes,
+            cloud_commands::list_cloud_mesh_nodes,
+            cloud_commands::refresh_cloud_policy,
+            cloud_commands::connect_cloud_relay_node,
+            cloud_commands::list_official_relay_nodes,
             commands::list_self_hosted_relays,
             commands::add_self_hosted_relay,
             commands::update_self_hosted_relay,
@@ -2931,6 +3776,7 @@ pub fn run() {
             commands::get_relay_sync_passphrase,
             commands::set_relay_sync_passphrase,
             commands::remove_self_hosted_relay,
+            commands::probe_self_hosted_relay,
             commands::connect_self_hosted_room_node,
             commands::get_private_cloud_config,
             commands::set_private_cloud_config,
@@ -2938,11 +3784,15 @@ pub fn run() {
             commands::list_private_cloud_peers,
             commands::connect_private_cloud_peer_id,
             commands::smart_connect_mesh_node,
+            commands::probe_direct_endpoints,
             commands::reset_remote_network_stack,
             commands::get_dynamic_network_profile,
-            commands::sync_dynamic_network_profile,
+            commands::get_local_network_profile_override,
+            commands::set_local_network_profile_override,
+            cloud_commands::sync_dynamic_network_profile,
             commands::list_saved_bookmarks,
             commands::remove_saved_bookmark,
+            commands::update_saved_host_endpoints,
             commands::reset_host_trust,
             commands::scan_lan_hosts,
             commands::connect_remote_host,
@@ -3010,6 +3860,9 @@ pub fn run() {
             commands::send_remote_trackpad_gesture,
             commands::send_remote_gamepad,
             commands::set_remote_stream_quality,
+            commands::set_remote_hybrid_gfx_mode,
+            commands::get_host_hybrid_gfx_policy,
+            commands::set_host_hybrid_gfx_policy,
             commands::list_remote_display_modes,
             commands::set_remote_display_resolution,
             commands::create_remote_virtual_display,
@@ -3018,14 +3871,24 @@ pub fn run() {
             commands::submit_pending_connect_auth,
             commands::cancel_pending_connect_auth,
             commands::set_native_pointer_lock,
+            commands::set_native_pointer_speed,
+            commands::is_native_relative_delta_active,
+            commands::wake_cloud_signal,
             commands::set_native_system_key_capture,
             commands::set_native_trackpad_capture,
             commands::set_window_fullscreen,
             commands::get_window_fullscreen,
+            commands::get_window_notch_geometry,
             commands::set_remote_cursor_capture,
             commands::set_remote_host_cursor_hidden,
             commands::release_remote_modifiers,
             commands::set_remote_auto_clipboard,
+            commands::set_remote_lock_on_disconnect,
+            commands::set_mic_uplink,
+            commands::send_mic_uplink_frame,
+            commands::get_host_mic_uplink_status,
+            commands::set_host_allow_mic_uplink,
+            commands::host_mute_mic_uplink,
             commands::poll_remote_live_meta,
             commands::send_remote_domain_event,
             commands::send_remote_nav,
@@ -3043,6 +3906,7 @@ pub fn run() {
             commands::start_native_file_drag,
             commands::reveal_local_path_in_folder,
             commands::capture_target_thumbnail,
+            commands::capture_target_thumbnail_if_changed,
             commands::list_remote_apps,
             commands::launch_remote_app,
             commands::ensure_remote_app_ready,
@@ -3065,6 +3929,7 @@ pub fn run() {
             commands::get_stage_window_tabs,
             commands::list_open_stage_windows,
             commands::activate_stage_window_tab,
+            commands::add_stage_window_tab,
             commands::update_stage_window_tab_target,
             commands::reorder_stage_window_tab,
             commands::close_stage_window_tab,
@@ -3082,8 +3947,18 @@ pub fn run() {
             commands::get_agent_host_status,
             commands::stop_all_agent_sessions,
             commands::disconnect_active_agent_sessions,
+            commands::begin_mobile_host_antifraud_challenge,
+            commands::advance_mobile_host_antifraud_step,
+            commands::submit_mobile_host_antifraud_quiz,
+            commands::cancel_mobile_host_antifraud_challenge,
             commands::resume_agent_hosting,
             commands::set_agent_host_preferences,
+            commands::get_host_totp_status,
+            commands::setup_host_totp,
+            commands::confirm_host_totp,
+            commands::disable_host_totp,
+            commands::regenerate_host_totp_recovery,
+            commands::set_host_totp_policy,
             commands::show_main_app_window,
             commands::hide_main_app_window,
             commands::toggle_main_app_window,
@@ -3092,6 +3967,7 @@ pub fn run() {
             commands::move_host_guard_window,
             commands::set_agent_security_pin,
             commands::set_agent_security_options,
+            commands::set_agent_only_mode,
             commands::rotate_agent_dynamic_token,
             commands::resolve_incoming_control_approval,
             commands::list_trusted_controllers,
@@ -3100,6 +3976,7 @@ pub fn run() {
             commands::list_security_audit_logs,
             commands::get_desktop_permissions,
             commands::request_desktop_permission,
+            commands::open_macos_files_privacy_settings,
             commands::get_macos_prelogin_status,
             commands::install_macos_prelogin_service,
             commands::uninstall_macos_prelogin_service,
@@ -3111,6 +3988,7 @@ pub fn run() {
             commands::install_linux_prelogin_service,
             commands::uninstall_linux_prelogin_service,
             commands::set_linux_prefer_drm_capture,
+            commands::set_linux_close_portal_on_idle,
             commands::reset_linux_wayland_portal_token,
             commands::get_virtual_display_host_status,
             commands::set_headless_virtual_display_pref,
@@ -3136,8 +4014,10 @@ pub fn run() {
             commands::enter_android_pip_mode,
             commands::set_mobile_screen_orientation,
             commands::set_mobile_immersive_system_bars,
-            commands::check_app_update,
-            commands::download_and_install_app_update,
+            cloud_commands::check_app_update,
+            cloud_commands::force_official_update_check,
+            commands::get_app_update_state,
+            cloud_commands::download_and_install_app_update,
             commands::check_remote_host_update,
             commands::trigger_remote_host_update,
             commands::get_hot_ui_boot_descriptor,
@@ -3146,17 +4026,33 @@ pub fn run() {
             commands::confirm_app_boot_healthy,
             commands::get_ota_rollback_status,
             commands::rollback_last_hot_update,
-            commands::flush_pending_rollback_feedback,
-            commands::submit_auto_rollback_feedback,
+            cloud_commands::flush_pending_rollback_feedback,
+            cloud_commands::submit_auto_rollback_feedback,
             commands::dismiss_auto_rollback_notice,
             commands::open_external_url,
-            commands::fetch_official_announcements,
+            cloud_commands::fetch_official_announcements,
             commands::get_piv_runtime_status,
             commands::detect_piv_card,
             commands::unlock_with_piv,
             commands::lock_piv_session,
-            commands::provision_portable_usb,
-            commands::trigger_two_plane_sync,
+            cloud_commands::provision_portable_usb,
+            cloud_commands::trigger_two_plane_sync,
+            commands::get_e2ee_sync_vault_status,
+            commands::unlock_or_init_e2ee_sync_vault,
+            commands::list_device_ssh_fallbacks,
+            commands::get_device_ssh_fallback,
+            commands::save_device_ssh_fallback,
+            commands::delete_device_ssh_fallback,
+            commands::test_device_ssh_fallback,
+            commands::open_ssh_fallback_terminal,
+            commands::list_ssh_fallback_terminals,
+            commands::attach_ssh_fallback_terminal,
+            commands::rename_ssh_fallback_terminal,
+            commands::close_ssh_fallback_terminal,
+            commands::write_ssh_fallback_terminal,
+            commands::resize_ssh_fallback_terminal,
+            commands::signal_ssh_fallback_terminal,
+            commands::poll_ssh_fallback_terminal_output,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build KuKu Remote Tauri application");
@@ -3165,6 +4061,7 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         match &event {
             tauri::RunEvent::Reopen { .. } => {
+                ensure_macos_regular_and_activate(app_handle);
                 if boss_key::is_boss_hidden() {
                     boss_key::exit_boss_mode(app_handle);
                 } else {
@@ -3181,6 +4078,10 @@ pub fn run() {
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { urls } = &event {
+            #[cfg(target_os = "macos")]
+            if !urls.is_empty() {
+                ensure_macos_regular_and_activate(app_handle);
+            }
             for url in urls {
                 let raw = url.as_str();
                 if raw.starts_with("kukuremote://sso-complete") {
@@ -3220,6 +4121,7 @@ pub fn run() {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let tauri::RunEvent::Exit = &event {
+            flush_all_dirty_stage_window_bounds(app_handle);
             desktop_tray::mark_quitting();
             desktop_host::shutdown_for_process_exit();
             crate::pointer_lock::restore_pointer_lock_unconditional();
@@ -3229,7 +4131,8 @@ pub fn run() {
                 }
                 kuku_remote_backend::piv_auth::lock_and_zeroize(&st, "process_exit");
             }
-            desktop_host::set_privacy_blackout(false);
+            #[cfg(not(target_os = "linux"))]
+            let _ = desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
             let _ = crate::desktop_host::set_host_cursor_hidden("all", false);
             #[cfg(target_os = "windows")]
@@ -3251,6 +4154,64 @@ pub fn run() {
     });
 }
 
+#[cfg(target_os = "linux")]
+fn probe_linux_gtk_display_ready() -> Result<(), String> {
+    use std::ffi::{c_char, c_int, c_void};
+    const RTLD_LAZY: c_int = 1;
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+    type GtkInitCheckFn = unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char) -> c_int;
+
+    unsafe {
+        let lib = dlopen(c"libgtk-3.so.0".as_ptr(), RTLD_LAZY);
+        if lib.is_null() {
+            return Ok(());
+        }
+        let sym = dlsym(lib, c"gtk_init_check".as_ptr());
+        if sym.is_null() {
+            let _ = dlclose(lib);
+            return Ok(());
+        }
+        let gtk_init_check: GtkInitCheckFn = std::mem::transmute(sym);
+        let ok = gtk_init_check(std::ptr::null_mut(), std::ptr::null_mut());
+        let _ = dlclose(lib);
+        if ok == 0 {
+            let display = std::env::var("DISPLAY").unwrap_or_default();
+            let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+            let xauth = std::env::var("XAUTHORITY").unwrap_or_default();
+            return Err(format!(
+                "KuKu Remote GUI could not initialize GTK / connect to the desktop display (DISPLAY={display:?}, WAYLAND_DISPLAY={wayland:?}, XAUTHORITY={xauth:?}). Verify your X11/Wayland session and XAUTHORITY permissions, or run `kuku-remote-agent` / `kuku` on headless Linux servers."
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn tick_local_clipboard_change_watcher(app: &AppHandle, last_seen_seq: &mut u64) {
+    desktop_host::tick_clipboard_timestamp_watcher();
+    if commands::is_remote_clipboard_write_in_flight() {
+        return;
+    }
+    let seq = desktop_host::poll_clipboard_seq_probe();
+    if seq != 0 && seq != *last_seen_seq {
+        *last_seen_seq = seq;
+        if !commands::is_last_remote_clipboard_write_seq(seq) {
+            let _ = app.emit(
+                "local-clipboard-changed",
+                commands::LocalClipboardChangedPayload {
+                    seq,
+                    source_host_id: None,
+                    kind: "local",
+                },
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn attach_parent_console_on_windows() {
     const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
@@ -3261,6 +4222,86 @@ fn attach_parent_console_on_windows() {
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn should_disable_linux_webkit_dmabuf(allow_dmabuf: bool, has_user_override: bool) -> bool {
+    !allow_dmabuf && !has_user_override
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_sudo_x11_env(
+    cur_display: Option<&str>,
+    cur_xauthority: Option<&str>,
+    x0_socket_exists: bool,
+    candidate_xauth_paths: &[(&str, bool)],
+) -> Vec<(&'static str, String)> {
+    let mut updates = Vec::new();
+    if cur_display.is_none_or(|s| s.trim().is_empty()) && x0_socket_exists {
+        updates.push(("DISPLAY", ":0".to_owned()));
+    }
+    if cur_xauthority.is_none_or(|s| s.trim().is_empty())
+        && let Some((path, _)) = candidate_xauth_paths.iter().find(|(_, exists)| *exists)
+    {
+        updates.push(("XAUTHORITY", (*path).to_owned()));
+    }
+    updates
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn resolve_linux_session_bus_and_ime_env(
+    candidate_runtime_dir: &str,
+    runtime_dir_exists: bool,
+    bus_socket_exists: bool,
+    xdg_runtime_dir: Option<&str>,
+    dbus_addr: Option<&str>,
+    gtk_im_module: Option<&str>,
+    qt_im_module: Option<&str>,
+    xmodifiers: Option<&str>,
+    has_fcitx_socket: bool,
+    has_ibus_bus: bool,
+) -> Vec<(&'static str, String)> {
+    let mut updates = Vec::new();
+    let xdg_present = xdg_runtime_dir.is_some_and(|s| !s.trim().is_empty());
+    let eff_runtime = if xdg_present {
+        xdg_runtime_dir.unwrap_or("").trim()
+    } else {
+        candidate_runtime_dir
+    };
+    if !xdg_present && runtime_dir_exists && !candidate_runtime_dir.is_empty() {
+        updates.push(("XDG_RUNTIME_DIR", candidate_runtime_dir.to_owned()));
+    }
+    if dbus_addr.is_none_or(|s| s.trim().is_empty()) && bus_socket_exists && !eff_runtime.is_empty()
+    {
+        updates.push((
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={eff_runtime}/bus"),
+        ));
+    }
+    let gtk_present = gtk_im_module.is_some_and(|s| !s.trim().is_empty());
+    if !gtk_present {
+        let xmod_lower = xmodifiers.unwrap_or("").to_ascii_lowercase();
+        let qt_lower = qt_im_module.unwrap_or("").to_ascii_lowercase();
+        let inferred_im = if xmod_lower.contains("fcitx")
+            || qt_lower.contains("fcitx")
+            || has_fcitx_socket
+        {
+            Some("fcitx")
+        } else if xmod_lower.contains("ibus") || qt_lower.contains("ibus") || has_ibus_bus {
+            Some("ibus")
+        } else {
+            None
+        };
+        if let Some(im) = inferred_im {
+            updates.push(("GTK_IM_MODULE", im.to_owned()));
+            if xmodifiers.is_none_or(|s| s.trim().is_empty()) {
+                updates.push(("XMODIFIERS", format!("@im={im}")));
+            }
+        }
+    }
+    updates
 }
 
 #[cfg(test)]
@@ -3508,9 +4549,9 @@ mod tests {
         assert_eq!(default_args, WINDOWS_WV2_DEFAULT_BROWSER_ARGS);
         assert_eq!(
             default_args,
-            "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-direct-composition-video-overlays"
+            "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition-video-overlays"
         );
-        assert!(!default_args.contains("DCompPresenter"));
+        assert!(default_args.contains("DCompPresenter"));
         assert!(!default_args.contains("--disable-direct-composition "));
         assert!(!default_args.ends_with("--disable-direct-composition"));
         assert!(default_args.contains("--disable-direct-composition-video-overlays"));
@@ -3521,7 +4562,7 @@ mod tests {
         );
         assert_eq!(
             deduped,
-            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-direct-composition-video-overlays --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
+            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-direct-composition-video-overlays --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter"
         );
 
         let without_dcomp = build_windows_webview2_browser_args(Some("--custom-flag=1"), true);
@@ -3851,5 +4892,286 @@ mod tests {
         assert!(wins.contains_key("remote-vm-4"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_window_bounds_resolution_priority_separates_host_and_orientation() {
+        let mut store = StageWindowBoundsStore::default();
+        assert_eq!(store.resolve(Some("host-a"), false), None);
+        assert_eq!(store.resolve(Some("host-a"), true), None);
+
+        assert!(store.record(
+            Some("host-a"),
+            false,
+            SavedStageWindowBounds {
+                width: 1440.0,
+                height: 860.0,
+                x: Some(120),
+                y: Some(80),
+                maximized: false,
+                updated_at_ms: 100,
+            },
+        ));
+        assert!(store.record(
+            Some("host-phone-1"),
+            true,
+            SavedStageWindowBounds {
+                width: 500.0,
+                height: 900.0,
+                x: Some(40),
+                y: Some(50),
+                maximized: false,
+                updated_at_ms: 200,
+            },
+        ));
+
+        // 1. Exact by_host match wins over global orientation fallback
+        let resolved_a = store
+            .resolve(Some("host-a"), false)
+            .expect("host-a bounds");
+        assert_eq!(resolved_a.width, 1440.0);
+        assert_eq!(resolved_a.height, 860.0);
+        assert_eq!(resolved_a.x, Some(120));
+        assert_eq!(resolved_a.y, Some(80));
+
+        // 2. Unseen landscape host falls back to global_landscape, not portrait
+        let resolved_unknown_land = store
+            .resolve(Some("host-new-pc"), false)
+            .expect("global landscape fallback");
+        assert_eq!(resolved_unknown_land.width, 1440.0);
+        assert_eq!(resolved_unknown_land.height, 860.0);
+
+        // 3. Unseen portrait host falls back to global_portrait, not landscape
+        let resolved_unknown_port = store
+            .resolve(Some("host-new-phone"), true)
+            .expect("global portrait fallback");
+        assert_eq!(resolved_unknown_port.width, 500.0);
+        assert_eq!(resolved_unknown_port.height, 900.0);
+
+        // 4. Empty host_id falls back to orientation slot
+        let resolved_none_port = store
+            .resolve(Some("   "), true)
+            .expect("blank host_id portrait fallback");
+        assert_eq!(resolved_none_port.width, 500.0);
+    }
+
+    #[test]
+    fn stage_window_bounds_enforces_lru_cap_min_size_work_area_and_json_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-stage-bounds-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let mut store = StageWindowBoundsStore::default();
+
+        // Degenerate / zero / NaN values are rejected without mutating store
+        assert!(!store.record(
+            Some("bad-zero"),
+            false,
+            SavedStageWindowBounds {
+                width: 0.0,
+                height: 700.0,
+                x: None,
+                y: None,
+                maximized: false,
+                updated_at_ms: 1,
+            },
+        ));
+        assert!(!store.record(
+            Some("bad-nan"),
+            false,
+            SavedStageWindowBounds {
+                width: f64::NAN,
+                height: 700.0,
+                x: None,
+                y: None,
+                maximized: false,
+                updated_at_ms: 2,
+            },
+        ));
+        assert!(!store.record(
+            Some("bad-tiny"),
+            false,
+            SavedStageWindowBounds {
+                width: 32.0,
+                height: 24.0,
+                x: None,
+                y: None,
+                maximized: false,
+                updated_at_ms: 3,
+            },
+        ));
+        assert!(store.by_host.is_empty());
+
+        // Sub-minimum valid bounds clamp up to (420.0, 360.0)
+        assert!(store.record(
+            Some("clamp-min"),
+            false,
+            SavedStageWindowBounds {
+                width: 250.0,
+                height: 200.0,
+                x: Some(10),
+                y: Some(20),
+                maximized: false,
+                updated_at_ms: 5,
+            },
+        ));
+        let clamped_min = store.resolve(Some("clamp-min"), false).expect("min clamped");
+        assert_eq!(clamped_min.width, 420.0);
+        assert_eq!(clamped_min.height, 360.0);
+
+        // Insert 135 entries; LRU cap <= 128 evicts oldest updated_at_ms entries
+        for i in 1..=135u64 {
+            assert!(store.record(
+                Some(&format!("host-{i:03}")),
+                false,
+                SavedStageWindowBounds {
+                    width: 1280.0,
+                    height: 720.0,
+                    x: Some(i as i32),
+                    y: Some(20),
+                    maximized: false,
+                    updated_at_ms: 100 + i,
+                },
+            ));
+        }
+        assert_eq!(store.by_host.len(), 128);
+        assert!(!store.by_host.contains_key("clamp-min"));
+        for evicted in 1..=7 {
+            assert!(!store.by_host.contains_key(&format!("host-{evicted:03}")));
+        }
+        assert!(store.by_host.contains_key("host-008"));
+        assert!(store.by_host.contains_key("host-135"));
+
+        // Work area clamping keeps within monitor logical size and >= (420.0, 360.0)
+        assert_eq!(
+            clamp_logical_size_to_work_area(3000.0, 2000.0, 1440.0, 900.0),
+            (1440.0, 900.0)
+        );
+        assert_eq!(
+            clamp_logical_size_to_work_area(100.0, 100.0, 1440.0, 900.0),
+            (420.0, 360.0)
+        );
+
+        // Atomic JSON save + reload round-trip
+        store.save_to_dir(&dir);
+        let reloaded = StageWindowBoundsStore::load_from_dir(&dir);
+        assert_eq!(reloaded.version, 1);
+        assert_eq!(reloaded.by_host.len(), 128);
+        assert_eq!(
+            reloaded.resolve(Some("host-135"), false),
+            store.resolve(Some("host-135"), false)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_session_bus_and_ime_env_recovers_missing_vars_without_overwriting() {
+        assert_eq!(
+            resolve_linux_session_bus_and_ime_env(
+                "/run/user/1000",
+                true,
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+            ),
+            vec![
+                ("XDG_RUNTIME_DIR", "/run/user/1000".to_owned()),
+                ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus".to_owned()),
+                ("GTK_IM_MODULE", "fcitx".to_owned()),
+                ("XMODIFIERS", "@im=fcitx".to_owned()),
+            ]
+        );
+
+        assert_eq!(
+            resolve_linux_session_bus_and_ime_env(
+                "/run/user/1000",
+                true,
+                true,
+                Some("/run/user/1000"),
+                Some("unix:path=/tmp/custom-dbus"),
+                None,
+                None,
+                Some("@im=fcitx5"),
+                false,
+                true,
+            ),
+            vec![("GTK_IM_MODULE", "fcitx".to_owned())]
+        );
+
+        assert_eq!(
+            resolve_linux_session_bus_and_ime_env(
+                "/run/user/1000",
+                true,
+                true,
+                Some("/run/user/1000"),
+                Some("unix:path=/run/user/1000/bus"),
+                None,
+                Some("ibus"),
+                None,
+                false,
+                false,
+            ),
+            vec![
+                ("GTK_IM_MODULE", "ibus".to_owned()),
+                ("XMODIFIERS", "@im=ibus".to_owned()),
+            ]
+        );
+
+        assert!(
+            resolve_linux_session_bus_and_ime_env(
+                "/run/user/1000",
+                true,
+                true,
+                Some("/run/user/1000"),
+                Some("unix:path=/run/user/1000/bus"),
+                Some("fcitx"),
+                Some("fcitx"),
+                Some("@im=fcitx"),
+                true,
+                true,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn linux_webkit_dmabuf_and_sudo_x11_env_helpers_behave_safely() {
+        assert!(should_disable_linux_webkit_dmabuf(false, false));
+        assert!(!should_disable_linux_webkit_dmabuf(true, false));
+        assert!(!should_disable_linux_webkit_dmabuf(false, true));
+        assert!(!should_disable_linux_webkit_dmabuf(true, true));
+
+        assert_eq!(
+            resolve_linux_sudo_x11_env(
+                None,
+                None,
+                true,
+                &[
+                    ("/run/user/1000/gdm/Xauthority", false),
+                    ("/home/alice/.Xauthority", true),
+                    ("/root/.Xauthority", true),
+                ],
+            ),
+            vec![
+                ("DISPLAY", ":0".to_owned()),
+                ("XAUTHORITY", "/home/alice/.Xauthority".to_owned()),
+            ]
+        );
+        assert!(
+            resolve_linux_sudo_x11_env(
+                Some(":1"),
+                Some("/tmp/custom-xauth"),
+                true,
+                &[("/home/alice/.Xauthority", true)],
+            )
+            .is_empty()
+        );
     }
 }

@@ -18,8 +18,12 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  compensateNativeRecenterWarpDelta,
   computeStageViewportMetrics,
+  isVisualMutatingDesktopPointerInput,
+  normalizeStageRotationDeg,
   projectClientToStageNorm,
+  rotateDeltaForStage,
   zoomStageAtAnchor,
 } from "./stageViewportEngine.ts";
 
@@ -255,5 +259,162 @@ void describe("stageViewportEngine physical device pixel snapping & stretch mode
     });
     assert.ok(Math.abs(topLeft.nx) < 1e-3);
     assert.equal(topLeft.ny, 0);
+  });
+
+  void it("supports 180deg upside-down stage rotation without swapping dimensions and inverts pointer/delta axes", () => {
+    assert.equal(normalizeStageRotationDeg(180), 180);
+    assert.equal(normalizeStageRotationDeg(270), -90);
+    assert.deepEqual(rotateDeltaForStage(12, -8, 180), { dx: -12, dy: 8 });
+    assert.deepEqual(rotateDeltaForStage(12, -8, 90), { dx: -8, dy: -12 });
+    assert.deepEqual(rotateDeltaForStage(12, -8, -90), { dx: 8, dy: 12 });
+
+    const metrics = computeStageViewportMetrics({
+      displayWidth: 1600,
+      displayHeight: 900,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      dpr: 1,
+      state: {
+        scaleMode: "adaptive",
+        customPhysicalScale: 1.0,
+        panOffset: { x: 0, y: 0 },
+      },
+      cssRotated90: 180,
+    });
+    assert.equal(metrics.renderedCssWidth, 1600);
+    assert.equal(metrics.renderedCssHeight, 900);
+
+    // Top-left of physical screen (0,0) maps to bottom-right (1,1) of 180deg rotated remote stage
+    const topLeft = projectClientToStageNorm({
+      clientX: 100,
+      clientY: 50,
+      viewportClientLeft: 100,
+      viewportClientTop: 50,
+      viewportClientWidth: 1600,
+      viewportClientHeight: 900,
+      metrics,
+      cssRotated90: 180,
+    });
+    assert.equal(topLeft.nx, 1);
+    assert.equal(topLeft.ny, 1);
+
+    const quarter = projectClientToStageNorm({
+      clientX: 100 + 400,
+      clientY: 50 + 225,
+      viewportClientLeft: 100,
+      viewportClientTop: 50,
+      viewportClientWidth: 1600,
+      viewportClientHeight: 900,
+      metrics,
+      cssRotated90: 180,
+    });
+    assert.ok(Math.abs(quarter.nx - 0.75) < 1e-9);
+    assert.ok(Math.abs(quarter.ny - 0.75) < 1e-9);
+  });
+
+  void it("cancels synthetic native recenter warp vector while keeping 500Hz user movement delta", () => {
+    const warp = { at: 1000, fromX: 1520, fromY: 540, targetX: 960, targetY: 540 };
+    // Exact center-snap vector (-560, 0) plus +18px real outward user movement -> (+18, -3)
+    const matched = compensateNativeRecenterWarpDelta({
+      rawMoveX: -542,
+      rawMoveY: -3,
+      clientX: 1005, // moved >28px past center during async IPC on a 500Hz mouse
+      clientY: 537,
+      nowMs: 1030,
+      warp,
+    });
+    assert.equal(matched.consumedWarp, true);
+    assert.equal(matched.expiredWarp, false);
+    assert.equal(matched.moveX, 18);
+    assert.equal(matched.moveY, -3);
+
+    // Small unrelated movement while IPC is still in flight does NOT consume warp
+    const small = compensateNativeRecenterWarpDelta({
+      rawMoveX: 12,
+      rawMoveY: 2,
+      clientX: 1532,
+      clientY: 542,
+      nowMs: 1008,
+      warp,
+    });
+    assert.equal(small.consumedWarp, false);
+    assert.equal(small.expiredWarp, false);
+    assert.equal(small.moveX, 12);
+    assert.equal(small.moveY, 2);
+
+    // Expired warp (>=240ms) is dropped cleanly
+    const expired = compensateNativeRecenterWarpDelta({
+      rawMoveX: -560,
+      rawMoveY: 0,
+      clientX: 960,
+      clientY: 540,
+      nowMs: 1250,
+      warp,
+    });
+    assert.equal(expired.consumedWarp, false);
+    assert.equal(expired.expiredWarp, true);
+  });
+
+  void it("excludes passive unlocked mouse hover from visual-mutating desktop input", () => {
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "move",
+        pointerType: "mouse",
+        buttons: 0,
+        heldButtons: 0,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+      }),
+      false
+    );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "down",
+        pointerType: "mouse",
+        buttons: 1,
+        heldButtons: 0,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+      }),
+      true
+    );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "move",
+        pointerType: "mouse",
+        buttons: 1,
+        heldButtons: 1,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+      }),
+      true
+    );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "move",
+        pointerType: "mouse",
+        buttons: 0,
+        heldButtons: 0,
+        relativeMouseLocked: true,
+        remoteCursorEmbedded: false,
+      }),
+      true
+    );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "move",
+        pointerType: "mouse",
+        buttons: 0,
+        heldButtons: 0,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: true,
+      }),
+      true
+    );
   });
 });

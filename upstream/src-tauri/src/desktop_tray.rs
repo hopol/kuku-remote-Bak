@@ -30,6 +30,189 @@ static LAST_TRAY_MENU_HASH: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(mobile))]
 static CUSTOM_GUARD_LOGICAL_POS: std::sync::Mutex<Option<(f64, f64)>> =
     std::sync::Mutex::new(None);
+#[cfg(target_os = "linux")]
+static LINUX_GUARD_VISIBLE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static LINUX_GUARD_DODGE_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static LINUX_GUARD_DODGE_LAST_HIT_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static LINUX_GUARD_RESTORE_RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static LINUX_GUARD_HOME_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32)>> =
+    std::sync::Mutex::new(None);
+#[cfg(target_os = "linux")]
+type LinuxGuardRect = (i32, i32, i32, i32, i32, i32, i32, i32);
+#[cfg(target_os = "linux")]
+static LINUX_GUARD_RECT: std::sync::Mutex<Option<LinuxGuardRect>> =
+    std::sync::Mutex::new(None);
+#[cfg(target_os = "linux")]
+static LINUX_GUARD_HOOK_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn linux_monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+#[cfg(target_os = "linux")]
+fn sync_linux_guard_rect(app: &AppHandle, win: &tauri::WebviewWindow) {
+    let Ok(pos) = win.outer_position() else {
+        if let Ok(mut g) = LINUX_GUARD_RECT.lock() {
+            *g = None;
+        }
+        return;
+    };
+    let Ok(sz) = win.outer_size() else {
+        if let Ok(mut g) = LINUX_GUARD_RECT.lock() {
+            *g = None;
+        }
+        return;
+    };
+    let Some(m) = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| resolve_target_monitor(app))
+    else {
+        return;
+    };
+    let work = m.work_area();
+    let wl = work.position.x;
+    let wt = work.position.y;
+    let wr = wl + (work.size.width as i32);
+    let wb = wt + (work.size.height as i32);
+    let w = (sz.width as i32).max(80);
+    let h = (sz.height as i32).max(24);
+    LINUX_GUARD_VISIBLE.store(true, Ordering::Release);
+    if let Ok(mut g) = LINUX_GUARD_RECT.lock() {
+        *g = Some((pos.x, pos.y, w, h, wl, wt, wr, wb));
+    }
+    if !LINUX_GUARD_DODGE_ACTIVE.load(Ordering::Acquire)
+        && let Ok(mut home) = LINUX_GUARD_HOME_RECT.lock()
+    {
+        *home = Some((pos.x, pos.y, w, h));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn clear_linux_guard_rect(hidden: bool) {
+    if hidden {
+        LINUX_GUARD_VISIBLE.store(false, Ordering::Release);
+        if let Ok(mut g) = LINUX_GUARD_RECT.lock() {
+            *g = None;
+        }
+    }
+    LINUX_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
+fn register_linux_guard_dodge_hook(app: &AppHandle) {
+    if LINUX_GUARD_HOOK_REGISTERED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app_for_hook = app.clone();
+    crate::desktop_host::register_linux_host_guard_dodge_hook(move |sx, sy| {
+        if !LINUX_GUARD_VISIBLE.load(Ordering::Acquire) {
+            return;
+        }
+        let now_ms = linux_monotonic_ms();
+        if LINUX_GUARD_DODGE_ACTIVE.load(Ordering::Acquire)
+            && let Ok(home_g) = LINUX_GUARD_HOME_RECT.lock()
+            && let Some((hx, hy, hw, hh)) = *home_g
+            && sx >= hx.saturating_sub(16)
+            && sx <= hx.saturating_add(hw).saturating_add(16)
+            && sy >= hy.saturating_sub(16)
+            && sy <= hy.saturating_add(hh).saturating_add(16)
+        {
+            LINUX_GUARD_DODGE_LAST_HIT_MS.store(now_ms, Ordering::Release);
+        }
+        let Some((x, y, w, h, wl, wt, wr, wb)) = LINUX_GUARD_RECT.lock().ok().and_then(|g| *g)
+        else {
+            return;
+        };
+        if sx < x.saturating_sub(10)
+            || sx > x.saturating_add(w).saturating_add(10)
+            || sy < y.saturating_sub(10)
+            || sy > y.saturating_add(h).saturating_add(10)
+        {
+            return;
+        }
+        if !LINUX_GUARD_DODGE_ACTIVE.swap(true, Ordering::AcqRel)
+            && let Ok(mut home) = LINUX_GUARD_HOME_RECT.lock()
+        {
+            *home = Some((x, y, w, h));
+        }
+        LINUX_GUARD_DODGE_LAST_HIT_MS.store(now_ms, Ordering::Release);
+        let (nx, ny) = crate::desktop_host::compute_host_guard_dodge_pos(
+            crate::desktop_host::HostGuardWorkRect {
+                left: wl,
+                top: wt,
+                right: wr,
+                bottom: wb,
+            },
+            (x, y),
+            (w, h),
+            (sx, sy),
+        );
+        if let Ok(mut g) = LINUX_GUARD_RECT.lock() {
+            *g = Some((nx, ny, w, h, wl, wt, wr, wb));
+        }
+        let app_move = app_for_hook.clone();
+        let _ = app_for_hook.run_on_main_thread(move || {
+            if let Some(win) = app_move.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
+                let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                    nx, ny,
+                )));
+            }
+        });
+        if !LINUX_GUARD_RESTORE_RUNNING.swap(true, Ordering::AcqRel) {
+            let app_restore = app_for_hook.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if !LINUX_GUARD_VISIBLE.load(Ordering::Acquire)
+                        || !LINUX_GUARD_DODGE_ACTIVE.load(Ordering::Acquire)
+                    {
+                        LINUX_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
+                        break;
+                    }
+                    let last_hit = LINUX_GUARD_DODGE_LAST_HIT_MS.load(Ordering::Acquire);
+                    if linux_monotonic_ms().saturating_sub(last_hit) < 900 {
+                        continue;
+                    }
+                    let Some((hx, hy, hw, hh)) =
+                        LINUX_GUARD_HOME_RECT.lock().ok().and_then(|g| *g)
+                    else {
+                        LINUX_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
+                        break;
+                    };
+                    if let Ok(mut g) = LINUX_GUARD_RECT.lock()
+                        && let Some((_, _, _, _, wl, wt, wr, wb)) = *g
+                    {
+                        *g = Some((hx, hy, hw, hh, wl, wt, wr, wb));
+                    }
+                    LINUX_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
+                    let app_back = app_restore.clone();
+                    let _ = app_restore.run_on_main_thread(move || {
+                        if let Some(win) = app_back.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
+                            let _ = win.set_position(tauri::Position::Physical(
+                                tauri::PhysicalPosition::new(hx, hy),
+                            ));
+                        }
+                    });
+                    break;
+                }
+                LINUX_GUARD_RESTORE_RUNNING.store(false, Ordering::Release);
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn kuku_macos_bump_exclusion_gen();
+}
 
 pub fn set_custom_guard_position(pos: Option<(f64, f64)>) {
     #[cfg(mobile)]
@@ -50,8 +233,9 @@ pub(crate) fn should_show_host_guard_banner(
     active_count: usize,
     all_lan: bool,
     guard_banner_mode: &str,
+    mic_uplink_active: bool,
 ) -> bool {
-    if has_pending_approval {
+    if has_pending_approval || mic_uplink_active {
         true
     } else if active_count == 0 {
         false
@@ -71,6 +255,23 @@ fn invalidate_tray_menu_cache() {
 
 pub const MAIN_TRAY_ID: &str = "kuku-main-tray";
 pub const HOST_GUARD_WINDOW_LABEL: &str = "host-guard-banner";
+#[cfg(not(mobile))]
+pub(crate) const MENU_ID_CUT_MIC_UPLINK: &str = "tray_cut_mic_uplink";
+#[cfg(target_os = "macos")]
+pub(crate) const MENU_ID_HIDE_DOCK_WHEN_IN_TRAY: &str = "tray_hide_dock_when_in_tray";
+#[cfg(target_os = "macos")]
+static HIDE_DOCK_MENU_ITEM: std::sync::Mutex<Option<tauri::menu::CheckMenuItem<tauri::Wry>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+pub fn set_hide_dock_when_in_tray_checked(checked: bool) {
+    if let Ok(guard) = HIDE_DOCK_MENU_ITEM.lock()
+        && let Some(ref item) = *guard
+    {
+        let _ = item.set_checked(checked);
+    }
+    invalidate_tray_menu_cache();
+}
 #[cfg(not(mobile))]
 pub(crate) const HOST_GUARD_COLLAPSED_EVENT: &str = "host-guard-collapsed-changed";
 
@@ -117,7 +318,7 @@ pub fn show_main_window(app: &AppHandle, navigate_section: Option<&str>) {
     {
         #[cfg(target_os = "macos")]
         {
-            let _ = app.show();
+            crate::ensure_macos_regular_and_activate(app);
         }
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.show();
@@ -167,6 +368,10 @@ pub fn hide_main_window(app: &AppHandle, refocus_stage: bool) {
             "main-window-visibility-changed",
             serde_json::json!({ "visible": false }),
         );
+        #[cfg(target_os = "macos")]
+        {
+            crate::sync_macos_dock_visibility(app);
+        }
         if refocus_stage {
             crate::focus_most_recent_stage_window(app);
         }
@@ -264,6 +469,33 @@ fn build_tray_menu(
     let disconnect_item = MenuItemBuilder::with_id("tray_disconnect", "立即断开当前远控连接")
         .enabled(active_count > 0 || pending_peer.is_some())
         .build(app)?;
+    let mic_status = app
+        .try_state::<crate::RemoteAppState>()
+        .map(|st| {
+            #[cfg(feature = "role-agent")]
+            {
+                st.agent_backend.mic_uplink_status_snapshot()
+            }
+            #[cfg(not(feature = "role-agent"))]
+            {
+                let _ = st;
+                kuku_remote_backend::mic_uplink::MicUplinkHostStatus::default()
+            }
+        })
+        .unwrap_or_default();
+    let mic_cut_label = if mic_status.active {
+        let who = mic_status
+            .controller_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("控制端");
+        format!("立即切断远程麦克风 · {who}")
+    } else {
+        "远程麦克风未启用".to_owned()
+    };
+    let mic_cut_item = MenuItemBuilder::with_id(MENU_ID_CUT_MIC_UPLINK, mic_cut_label)
+        .enabled(mic_status.active)
+        .build(app)?;
     let toggle_host_label = if listening {
         "关闭本机被控"
     } else {
@@ -286,22 +518,49 @@ fn build_tray_menu(
         CheckMenuItemBuilder::with_id("tray_close_to_tray", "关闭窗口时驻留后台托盘")
             .checked(close_to_tray)
             .build(app)?;
+    #[cfg(target_os = "macos")]
+    let hide_dock_item = {
+        let (hide_dock_on, is_en) = app
+            .try_state::<crate::RemoteAppState>()
+            .map(|st| {
+                let p = kuku_remote_backend::ops::get_ui_preferences(&st);
+                let en = p
+                    .language
+                    .as_deref()
+                    .is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("en"));
+                (p.hide_dock_when_in_tray, en)
+            })
+            .unwrap_or((false, false));
+        let hide_dock_label = if is_en {
+            "Hide Dock Icon When in Tray"
+        } else {
+            "驻留托盘时隐藏程序坞图标"
+        };
+        let item = CheckMenuItemBuilder::with_id(MENU_ID_HIDE_DOCK_WHEN_IN_TRAY, hide_dock_label)
+            .checked(hide_dock_on)
+            .build(app)?;
+        if let Ok(mut guard) = HIDE_DOCK_MENU_ITEM.lock() {
+            *guard = Some(item.clone());
+        }
+        item
+    };
     let quit_item = MenuItemBuilder::with_id("tray_quit", "完全退出 KuKu 远程").build(app)?;
 
-    let menu = MenuBuilder::new(app)
+    let menu_builder = MenuBuilder::new(app)
         .item(&status_item)
         .separator()
         .item(&open_item)
         .item(&boss_toggle_item)
         .item(&disconnect_item)
+        .item(&mic_cut_item)
         .item(&toggle_host_item)
         .item(&settings_item)
         .separator()
         .item(&autostart_item)
-        .item(&close_tray_item)
-        .separator()
-        .item(&quit_item)
-        .build()?;
+        .item(&close_tray_item);
+    #[cfg(target_os = "macos")]
+    let menu_builder = menu_builder.item(&hide_dock_item);
+    let menu = menu_builder.separator().item(&quit_item).build()?;
 
     Ok((menu, tooltip))
 }
@@ -336,6 +595,12 @@ fn linux_appindicator_available() -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_tray_template_icon() -> Option<tauri::image::Image<'static>> {
+    const TEMPLATE_PNG: &[u8] = include_bytes!("../icons/tray-icon-macos-template.png");
+    tauri::image::Image::from_bytes(TEMPLATE_PNG).ok()
+}
+
 pub fn setup_desktop_tray(app: &AppHandle) {
     #[cfg(mobile)]
     {
@@ -344,6 +609,9 @@ pub fn setup_desktop_tray(app: &AppHandle) {
     #[cfg(not(mobile))]
     {
         use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+        #[cfg(target_os = "linux")]
+        register_linux_guard_dodge_hook(app);
 
         #[cfg(target_os = "linux")]
         if !linux_appindicator_available() {
@@ -435,6 +703,36 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                     refresh_desktop_tray_and_guard(app_handle);
                     let _ = app_handle.emit("agent-host-guard-updated", ());
                 }
+                #[cfg(target_os = "macos")]
+                MENU_ID_HIDE_DOCK_WHEN_IN_TRAY => {
+                    if let Some(st) = app_handle.try_state::<crate::RemoteAppState>() {
+                        let next =
+                            !kuku_remote_backend::ops::get_ui_preferences(&st).hide_dock_when_in_tray;
+                        let saved = kuku_remote_backend::ops::sync_ui_preferences_patch(
+                            kuku_remote_backend::UiPreferencesPatch {
+                                hide_dock_when_in_tray: Some(next),
+                                ..Default::default()
+                            },
+                            &st,
+                        );
+                        set_hide_dock_when_in_tray_checked(saved.hide_dock_when_in_tray);
+                        crate::sync_macos_dock_visibility(app_handle);
+                    }
+                    invalidate_tray_menu_cache();
+                    refresh_desktop_tray_and_guard(app_handle);
+                }
+                MENU_ID_CUT_MIC_UPLINK => {
+                    if let Some(_st) = app_handle.try_state::<crate::RemoteAppState>() {
+                        #[cfg(feature = "role-agent")]
+                        {
+                            _st.agent_backend
+                                .host_mute_mic_uplink_now(Some("host_tray_mute"));
+                        }
+                    }
+                    invalidate_tray_menu_cache();
+                    refresh_desktop_tray_and_guard(app_handle);
+                    let _ = app_handle.emit("agent-host-guard-updated", ());
+                }
                 "tray_quit" => {
                     request_app_quit(app_handle);
                 }
@@ -456,8 +754,19 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                 }
             });
 
-        if let Some(icon) = app.default_window_icon().cloned() {
-            builder = builder.icon(icon);
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(icon) = macos_tray_template_icon() {
+                builder = builder.icon(icon).icon_as_template(true);
+            } else if let Some(icon) = app.default_window_icon().cloned() {
+                builder = builder.icon(icon);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(icon) = app.default_window_icon().cloned() {
+                builder = builder.icon(icon);
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -501,6 +810,8 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 close_to_tray,
                 all_lan,
                 guard_banner_mode,
+                mic_uplink_active,
+                mic_uplink_controller_name,
             ) = app_clone
                 .try_state::<crate::RemoteAppState>()
                 .map(|st| {
@@ -528,6 +839,8 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             view.close_to_tray,
                             every_lan,
                             view.guard_banner_mode,
+                            view.mic_uplink_active,
+                            view.mic_uplink_controller_name.unwrap_or_default(),
                         )
                     }
                     #[cfg(not(feature = "role-agent"))]
@@ -542,6 +855,8 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             true,
                             true,
                             "lan_silent".to_owned(),
+                            false,
+                            String::new(),
                         )
                     }
                 })
@@ -554,10 +869,24 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                     true,
                     true,
                     "lan_silent".to_owned(),
+                    false,
+                    String::new(),
                 ));
 
             let autostart_on = crate::autostart::is_autostart_enabled();
             let boss_hidden = crate::boss_key::is_boss_hidden();
+            #[cfg(target_os = "macos")]
+            let (hide_dock_on, lang_is_en) = app_clone
+                .try_state::<crate::RemoteAppState>()
+                .map(|st| {
+                    let p = kuku_remote_backend::ops::get_ui_preferences(&st);
+                    let en = p
+                        .language
+                        .as_deref()
+                        .is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("en"));
+                    (p.hide_dock_when_in_tray, en)
+                })
+                .unwrap_or((false, false));
 
             let tray_hash = {
                 use std::hash::{Hash, Hasher};
@@ -570,6 +899,13 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 close_to_tray.hash(&mut h);
                 autostart_on.hash(&mut h);
                 boss_hidden.hash(&mut h);
+                mic_uplink_active.hash(&mut h);
+                mic_uplink_controller_name.hash(&mut h);
+                #[cfg(target_os = "macos")]
+                {
+                    hide_dock_on.hash(&mut h);
+                    lang_is_en.hash(&mut h);
+                }
                 h.finish().max(1)
             };
             let prev_tray_hash = LAST_TRAY_MENU_HASH.swap(tray_hash, Ordering::SeqCst);
@@ -601,6 +937,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                     active_count,
                     all_lan,
                     &guard_banner_mode,
+                    mic_uplink_active,
                 );
             if should_show_guard {
                 if has_pending_approval && GUARD_COLLAPSED.swap(false, Ordering::SeqCst) {
@@ -629,6 +966,10 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         position_guard_window(&app_clone, &win, target_w, target_h);
                         let _ = win.set_always_on_top(true);
                         let _ = win.show();
+                        #[cfg(target_os = "macos")]
+                        unsafe {
+                            kuku_macos_bump_exclusion_gen();
+                        }
                         #[cfg(target_os = "windows")]
                         if let Ok(hwnd) = win.hwnd() {
                             let raw_hwnd = hwnd.0 as isize;
@@ -654,6 +995,10 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             position_guard_window(&spawn_app, &existing, target_w, target_h);
                             let _ = existing.set_always_on_top(true);
                             let _ = existing.show();
+                            #[cfg(target_os = "macos")]
+                            unsafe {
+                                kuku_macos_bump_exclusion_gen();
+                            }
                             #[cfg(target_os = "windows")]
                             if let Ok(hwnd) = existing.hwnd() {
                                 let raw_hwnd = hwnd.0 as isize;
@@ -700,6 +1045,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                             v.active_controllers.len(),
                                             every_lan,
                                             &v.guard_banner_mode,
+                                            v.mic_uplink_active,
                                         );
                                         (show, pend)
                                     }
@@ -714,9 +1060,16 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                 WAS_GUARD_VISIBLE.store(false, Ordering::SeqCst);
                                 WAS_PENDING_APPROVAL.store(false, Ordering::SeqCst);
                                 GUARD_COLLAPSED.store(false, Ordering::SeqCst);
+                                crate::desktop_host::clear_host_guard_dodge_state();
                                 #[cfg(target_os = "windows")]
                                 crate::desktop_host::platform::register_host_guard_hwnd(0);
-                                let _ = win.hide();
+                                #[cfg(target_os = "linux")]
+                                clear_linux_guard_rect(true);
+                                let _ = win.destroy();
+                                #[cfg(target_os = "macos")]
+                                unsafe {
+                                    kuku_macos_bump_exclusion_gen();
+                                }
                                 let _ = spawn_app.emit(HOST_GUARD_COLLAPSED_EVENT, false);
                                 return;
                             }
@@ -730,6 +1083,10 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             position_guard_window(&spawn_app, &win, live_w, live_h);
                             let _ = win.set_always_on_top(true);
                             let _ = win.show();
+                            #[cfg(target_os = "macos")]
+                            unsafe {
+                                kuku_macos_bump_exclusion_gen();
+                            }
                             #[cfg(target_os = "windows")]
                             if let Ok(hwnd) = win.hwnd() {
                                 let raw_hwnd = hwnd.0 as isize;
@@ -744,10 +1101,17 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 let was_visible = WAS_GUARD_VISIBLE.swap(false, Ordering::SeqCst);
                 WAS_PENDING_APPROVAL.store(false, Ordering::SeqCst);
                 let was_collapsed = GUARD_COLLAPSED.swap(false, Ordering::SeqCst);
+                crate::desktop_host::clear_host_guard_dodge_state();
                 #[cfg(target_os = "windows")]
                 crate::desktop_host::platform::register_host_guard_hwnd(0);
+                #[cfg(target_os = "linux")]
+                clear_linux_guard_rect(true);
                 if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
-                    let _ = win.hide();
+                    let _ = win.destroy();
+                    #[cfg(target_os = "macos")]
+                    unsafe {
+                        kuku_macos_bump_exclusion_gen();
+                    }
                 }
                 if was_visible || was_collapsed {
                     let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, false);
@@ -785,17 +1149,13 @@ pub(crate) fn compute_default_guard_top_right_position(
     (work_left, work_top, work_right, work_bottom): (i32, i32, i32, i32),
     (win_w, win_h): (i32, i32),
     scale: f64,
-    is_macos: bool,
+    _is_macos: bool,
 ) -> (i32, i32) {
     let scale = scale.max(0.5);
     let margin_x = (16.0 * scale).round() as i32;
-    let top_margin = if is_macos {
-        (12.0 * scale).round() as i32
-    } else {
-        // Leave top-right ~44dp below maximized windows' `— □ ×` titlebar buttons so normal
-        // close/maximize clicks never collide with the floating banner.
-        (44.0 * scale).round() as i32
-    };
+    // Leave top-right ~44pt/dp below maximized browser tab bars and window caption buttons across
+    // macOS, Windows, and Linux so routine tab/close clicks never collide with the floating banner.
+    let top_margin = (44.0 * scale).round() as i32;
     let min_x = work_left + (8.0 * scale).round() as i32;
     let min_y = work_top + (8.0 * scale).round() as i32;
     let max_y = (work_bottom - win_h - (8.0 * scale).round() as i32).max(min_y);
@@ -861,11 +1221,14 @@ fn position_guard_window(
             cfg!(target_os = "macos"),
         )
     };
-    #[cfg(target_os = "windows")]
-    crate::desktop_host::platform::clear_host_guard_dodge_state();
+    crate::desktop_host::clear_host_guard_dodge_state();
+    #[cfg(target_os = "linux")]
+    clear_linux_guard_rect(false);
     let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
         target_x, target_y,
     )));
+    #[cfg(target_os = "linux")]
+    sync_linux_guard_rect(app, win);
 }
 
 #[cfg(not(mobile))]
@@ -966,11 +1329,14 @@ pub fn move_guard_window_by_delta(app: &AppHandle, dx: f64, dy: f64) -> Result<(
             (cand_phys_x, cand_phys_y, next_lx, next_ly)
         };
 
-        #[cfg(target_os = "windows")]
-        crate::desktop_host::platform::clear_host_guard_dodge_state();
+        crate::desktop_host::clear_host_guard_dodge_state();
+        #[cfg(target_os = "linux")]
+        clear_linux_guard_rect(false);
         let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
             clamped_x, clamped_y,
         )));
+        #[cfg(target_os = "linux")]
+        sync_linux_guard_rect(app, &win);
         set_custom_guard_position(Some((final_lx, final_ly)));
         Ok(())
     }
@@ -1011,8 +1377,9 @@ pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
             let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) else {
                 return;
             };
-            #[cfg(target_os = "windows")]
-            crate::desktop_host::platform::clear_host_guard_dodge_state();
+            crate::desktop_host::clear_host_guard_dodge_state();
+            #[cfg(target_os = "linux")]
+            clear_linux_guard_rect(false);
             let monitor = win
                 .current_monitor()
                 .ok()
@@ -1075,6 +1442,8 @@ pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
                 crate::desktop_host::platform::register_host_guard_hwnd(raw_hwnd);
                 let _ = crate::desktop_host::exclude_hwnd_from_capture(raw_hwnd);
             }
+            #[cfg(target_os = "linux")]
+            sync_linux_guard_rect(&app_clone, &win);
         });
     }
 }
@@ -1086,22 +1455,27 @@ mod tests {
     #[test]
     fn guard_banner_visibility_respects_lan_silent_and_pending_approval() {
         // Pending manual approval MUST always show regardless of mode so `[同意 / 拒绝]` is clickable!
-        assert!(should_show_host_guard_banner(true, 0, true, "lan_silent"));
-        assert!(should_show_host_guard_banner(true, 0, true, "always_silent"));
-        assert!(should_show_host_guard_banner(true, 1, true, "always_silent"));
+        assert!(should_show_host_guard_banner(true, 0, true, "lan_silent", false));
+        assert!(should_show_host_guard_banner(true, 0, true, "always_silent", false));
+        assert!(should_show_host_guard_banner(true, 1, true, "always_silent", false));
+
+        // Active remote mic uplink MUST always show regardless of silent mode (docs/29).
+        assert!(should_show_host_guard_banner(false, 1, true, "lan_silent", true));
+        assert!(should_show_host_guard_banner(false, 1, true, "always_silent", true));
+        assert!(should_show_host_guard_banner(false, 1, false, "always_silent", true));
 
         // Zero active controllers and no pending approval -> hidden.
-        assert!(!should_show_host_guard_banner(false, 0, true, "lan_silent"));
-        assert!(!should_show_host_guard_banner(false, 0, false, "always_show"));
+        assert!(!should_show_host_guard_banner(false, 0, true, "lan_silent", false));
+        assert!(!should_show_host_guard_banner(false, 0, false, "always_show", false));
 
         // Default `"lan_silent"`: 100% silent when all controllers are LAN; visible when any WAN/Relay connects.
-        assert!(!should_show_host_guard_banner(false, 1, true, "lan_silent"));
-        assert!(!should_show_host_guard_banner(false, 2, true, ""));
-        assert!(should_show_host_guard_banner(false, 1, false, "lan_silent"));
+        assert!(!should_show_host_guard_banner(false, 1, true, "lan_silent", false));
+        assert!(!should_show_host_guard_banner(false, 2, true, "", false));
+        assert!(should_show_host_guard_banner(false, 1, false, "lan_silent", false));
 
         // Explicit `"always_show"` & `"always_silent"` overrides.
-        assert!(should_show_host_guard_banner(false, 1, true, "always_show"));
-        assert!(!should_show_host_guard_banner(false, 1, false, "always_silent"));
+        assert!(should_show_host_guard_banner(false, 1, true, "always_show", false));
+        assert!(!should_show_host_guard_banner(false, 1, false, "always_silent", false));
     }
 
     #[test]
@@ -1114,7 +1488,7 @@ mod tests {
 
     #[test]
     fn guard_banner_default_position_anchors_top_right_across_platforms() {
-        // macOS (work_top starts below menu bar, e.g. y = 25): anchors top-right near y = 25 + 12*scale
+        // macOS (work_top starts below menu bar, e.g. y = 25): anchors top-right at work_top + 44*scale
         let (mx, my) = super::compute_default_guard_top_right_position(
             (0, 25, 1728, 1080),
             (952, 116),
@@ -1122,7 +1496,7 @@ mod tests {
             true,
         );
         assert_eq!(mx, 1728 - 952 - 32);
-        assert_eq!(my, 25 + 24);
+        assert_eq!(my, 25 + 88);
         assert!(my < 25 + 1080 / 2);
 
         // Windows / Linux: anchors top-right at work_top + 44*scale (below window caption buttons, never bottom-right)
@@ -1146,5 +1520,40 @@ mod tests {
         assert_eq!(sx, 3840 - 714 - 24);
         assert_eq!(sy, -200 + 66);
         assert!(sy < -200 + 1040 / 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tray_template_icon_is_valid_monochrome_mask() {
+        let img = super::macos_tray_template_icon()
+            .expect("macOS monochrome template tray icon PNG must decode");
+        assert_eq!(img.width(), 64);
+        assert_eq!(img.height(), 64);
+        let rgba = img.rgba();
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        let mut visible = 0usize;
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let idx = (y * 64 + x) * 4;
+                let (r, g, b, a) = (rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]);
+                if a > 0 {
+                    visible += 1;
+                    assert_eq!(
+                        (r, g, b),
+                        (0, 0, 0),
+                        "non-black RGB pixel in template mask at ({x}, {y}): ({r}, {g}, {b}, {a})"
+                    );
+                    assert!(
+                        x > 0 && x < 63 && y > 0 && y < 63,
+                        "expected transparent 1px outer border at ({x}, {y}), got alpha={a}"
+                    );
+                }
+            }
+        }
+        assert!(
+            visible > 500 && visible < 3000,
+            "unexpected visible template pixel count: {visible}"
+        );
     }
 }

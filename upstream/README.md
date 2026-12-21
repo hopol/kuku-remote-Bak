@@ -293,6 +293,7 @@ Official desktop builds update on three tracks: **UI bundles** in under a second
 | Repository | Purpose |
 |---|---|
 | [`kukuvm/kuku-relay`](https://github.com/kukuvm/kuku-relay) | Self-hosted and community relay node |
+| [`kukuvm/kuku-gfx`](https://github.com/kukuvm/kuku-gfx) | Zero-allocation lossless screen tile codec, 4-phase dirty diff & SIMD/WASM microkernel |
 | [`kukuvm/kuku-proto`](https://github.com/kukuvm/kuku-proto) | `KRP v1` wire codecs and mesh DTOs |
 | [`kukuvm/kuku-core`](https://github.com/kukuvm/kuku-core) | Multi-touch, keymap, macro and input domain models |
 | [`kukuvm/kuku-apk`](https://github.com/kukuvm/kuku-apk) | Pure-Rust APK / APKS / AXML / ARSC inspector |
@@ -317,6 +318,18 @@ cargo build --release -p kuku-remote-agent
 ## Acknowledgements
 
 Thanks to **[LINUX DO](https://linux.do/)** and to everyone who contributes code, reports and ideas — including [@WilliamWang1721](https://github.com/WilliamWang1721), [@jtao1395](https://github.com/jtao1395) and [@ultraypy](https://github.com/ultraypy).
+
+---
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=kukuvm%2Fkuku-remote&type=date&legend=bottom-right">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&theme=dark&legend=bottom-right" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
+ </picture>
+</a>
 
 ---
 

@@ -19,523 +19,1092 @@ const assert: NodeAssertStrict = (
 
 import {
   HardwareH264StreamDecoder,
+  LIVE_H264_FLAG_HYBRID_MASK,
   LIVE_H264_PACKET_MAGIC,
-  parseDualYuv444Packet,
-  reconstructYuv444RgbaCpu,
+  rewriteH264SpsForZeroLatency,
+  rewriteHevcSpsForHybridColor,
 } from "./h264Decoder.ts";
 
-function buildAnnexBPacket(
-  seq: number,
-  isKey: boolean,
-  nalus: number[][]
-): ArrayBuffer {
-  const annexBParts: number[] = [];
-  for (const nalu of nalus) {
-    annexBParts.push(0x00, 0x00, 0x00, 0x01, ...nalu);
+class BitWriter {
+  private readonly bits: number[] = [];
+  writeBit(b: number): void {
+    this.bits.push(b & 1);
   }
-  const buf = new ArrayBuffer(20 + annexBParts.length);
-  const dv = new DataView(buf);
-  dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
-  dv.setUint32(4, 1920, true);
-  dv.setUint32(8, 1080, true);
-  dv.setUint32(12, seq, true);
-  dv.setUint32(16, isKey ? 1 : 0, true);
-  new Uint8Array(buf, 20).set(annexBParts);
-  return buf;
+  writeBits(val: number, count: number): void {
+    for (let i = count - 1; i >= 0; i--) {
+      this.bits.push((val >>> i) & 1);
+    }
+  }
+  writeUe(val: number): void {
+    const code = val + 1;
+    const len = 32 - Math.clz32(code);
+    for (let i = 0; i < len - 1; i++) this.bits.push(0);
+    this.writeBits(code, len);
+  }
+  toRbsp(): Uint8Array {
+    this.bits.push(1);
+    while (this.bits.length % 8 !== 0) this.bits.push(0);
+    const out = new Uint8Array(this.bits.length / 8);
+    for (let i = 0; i < this.bits.length; i++) {
+      out[i >> 3] |= this.bits[i] << (7 - (i & 7));
+    }
+    return out;
+  }
 }
 
-interface MockDecodedChunkRecord {
-  type: EncodedVideoChunkType;
-  timestamp: number;
-  bytes: Uint8Array;
+class BitReader {
+  private pos = 0;
+  private readonly data: Uint8Array;
+  constructor(data: Uint8Array) {
+    this.data = data;
+  }
+  readBit(): number {
+    const b = (this.data[this.pos >> 3] >>> (7 - (this.pos & 7))) & 1;
+    this.pos++;
+    return b;
+  }
+  readBits(n: number): number {
+    let v = 0;
+    for (let i = 0; i < n; i++) v = (v << 1) | this.readBit();
+    return v >>> 0;
+  }
+  readUe(): number {
+    let zeros = 0;
+    while (this.readBit() === 0) zeros++;
+    if (zeros === 0) return 0;
+    return ((1 << zeros) | this.readBits(zeros)) - 1;
+  }
 }
 
-function installWebCodecsMock() {
-  const prevDecoder = (globalThis as Record<string, unknown>).VideoDecoder;
-  const prevChunk = (globalThis as Record<string, unknown>).EncodedVideoChunk;
-  const instances: MockVideoDecoder[] = [];
+function addEpbAndHeader(nalHeader: number, rbsp: Uint8Array): Uint8Array {
+  const out: number[] = [nalHeader];
+  let zeros = 0;
+  for (let i = 0; i < rbsp.length; i++) {
+    const b = rbsp[i];
+    if (zeros >= 2 && b <= 3) {
+      out.push(0x03);
+      zeros = 0;
+    }
+    out.push(b);
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  return new Uint8Array(out);
+}
 
-  class MockEncodedVideoChunk {
-    public type: EncodedVideoChunkType;
-    public timestamp: number;
-    public data: Uint8Array;
+function stripEpb(nal: Uint8Array): Uint8Array {
+  const out: number[] = [];
+  let zeros = 0;
+  for (let i = 1; i < nal.length; i++) {
+    const b = nal[i];
+    if (zeros >= 2 && b === 3) {
+      zeros = 0;
+      continue;
+    }
+    out.push(b);
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  return new Uint8Array(out);
+}
 
-    constructor(init: EncodedVideoChunkInit) {
-      this.type = init.type;
-      this.timestamp = init.timestamp;
-      const src = init.data as Uint8Array;
-      this.data = new Uint8Array(src);
+function buildTestSps(opts: {
+  profileIdc: number;
+  vuiPresent: 0 | 1;
+  videoSignalPresent?: 0 | 1;
+  colourDescPresent?: 0 | 1;
+  fullRange?: 0 | 1;
+  primaries?: number;
+  transfer?: number;
+  matrix?: number;
+  maxNumReorderFrames?: number;
+}): Uint8Array {
+  const w = new BitWriter();
+  w.writeBits(opts.profileIdc, 8);
+  w.writeBits(0, 8); // constraint flags
+  w.writeBits(31, 8); // level 3.1
+  w.writeUe(0); // sps_id
+  if (opts.profileIdc === 100) {
+    w.writeUe(1); // chroma_format_idc = 4:2:0
+    w.writeUe(0); // bit_depth_luma_minus8
+    w.writeUe(0); // bit_depth_chroma_minus8
+    w.writeBit(0); // qpprime_y_zero_transform_bypass_flag
+    w.writeBit(0); // seq_scaling_matrix_present_flag
+  }
+  w.writeUe(0); // log2_max_frame_num_minus4
+  w.writeUe(0); // pic_order_cnt_type
+  w.writeUe(0); // log2_max_pic_order_cnt_lsb_minus4
+  w.writeUe(2); // max_num_ref_frames
+  w.writeBit(0); // gaps_in_frame_num_value_allowed_flag
+  w.writeUe(119); // 1920px
+  w.writeUe(67); // 1088px
+  w.writeBit(1); // frame_mbs_only_flag
+  w.writeBit(1); // direct_8x8_inference_flag
+  w.writeBit(0); // frame_cropping_flag
+  w.writeBit(opts.vuiPresent);
+  if (opts.vuiPresent === 1) {
+    w.writeBit(0); // aspect_ratio_info_present_flag
+    w.writeBit(0); // overscan_info_present_flag
+    const vst = opts.videoSignalPresent ?? 0;
+    w.writeBit(vst);
+    if (vst === 1) {
+      w.writeBits(5, 3); // video_format = unspecified
+      w.writeBit(opts.fullRange ?? 0); // video_full_range_flag
+      const cdp = opts.colourDescPresent ?? 0;
+      w.writeBit(cdp);
+      if (cdp === 1) {
+        w.writeBits(opts.primaries ?? 1, 8);
+        w.writeBits(opts.transfer ?? 1, 8);
+        w.writeBits(opts.matrix ?? 1, 8);
+      }
+    }
+    w.writeBit(0); // chroma_loc_info_present_flag
+    w.writeBit(0); // timing_info_present_flag
+    w.writeBit(0); // nal_hrd_parameters_present_flag
+    w.writeBit(0); // vcl_hrd_parameters_present_flag
+    w.writeBit(0); // pic_struct_present_flag
+    if (opts.maxNumReorderFrames !== undefined) {
+      w.writeBit(1); // bitstream_restriction_flag
+      w.writeBit(1); // motion_vectors_over_pic_boundaries_flag
+      w.writeUe(0);
+      w.writeUe(0);
+      w.writeUe(13);
+      w.writeUe(11);
+      w.writeUe(opts.maxNumReorderFrames);
+      w.writeUe(2);
+    } else {
+      w.writeBit(0); // bitstream_restriction_flag
     }
   }
+  return addEpbAndHeader(0x67, w.toRbsp());
+}
 
-  class MockVideoDecoder {
-    public state: CodecState = "unconfigured";
-    public decodeQueueSize = 0;
-    public fedChunks: MockDecodedChunkRecord[] = [];
-    private outputCb: (vf: VideoFrame) => void;
-    private queueTs: number[] = [];
-
-    constructor(init: VideoDecoderInit) {
-      this.outputCb = init.output;
-      instances.push(this);
+function buildTestHevcSps(opts: {
+  vuiPresent: 0 | 1;
+  videoSignalPresent?: 0 | 1;
+  colourDescPresent?: 0 | 1;
+  fullRange?: 0 | 1;
+  primaries?: number;
+  transfer?: number;
+  matrix?: number;
+  includeShortTermRps?: boolean;
+}): Uint8Array {
+  const w = new BitWriter();
+  w.writeBits(0, 4); // sps_video_parameter_set_id
+  w.writeBits(0, 3); // sps_max_sub_layers_minus1
+  w.writeBit(1); // sps_temporal_id_nesting_flag
+  // profile_tier_level(1, 0): 96 bits (1B profile + 4B compat + 6B constraint + 1B level)
+  w.writeBits(1, 8); // general_profile_idc = Main
+  w.writeBits(0x60, 8); // compat[0]
+  w.writeBits(0, 8); // compat[1]
+  w.writeBits(0, 16); // compat[2..3]
+  w.writeBits(0xb0, 8); // constraint[0]
+  w.writeBits(0, 16); // constraint[1..2]
+  w.writeBits(0, 16); // constraint[3..4]
+  w.writeBits(0, 8); // constraint[5]
+  w.writeBits(120, 8); // general_level_idc = 120 (L4.0)
+  w.writeUe(0); // sps_seq_parameter_set_id
+  w.writeUe(1); // chroma_format_idc = 4:2:0
+  w.writeUe(1920); // pic_width_in_luma_samples
+  w.writeUe(1088); // pic_height_in_luma_samples
+  w.writeBit(0); // conformance_window_flag
+  w.writeUe(0); // bit_depth_luma_minus8
+  w.writeUe(0); // bit_depth_chroma_minus8
+  w.writeUe(4); // log2_max_pic_order_cnt_lsb_minus4
+  w.writeBit(1); // sps_sub_layer_ordering_info_present_flag
+  w.writeUe(1); // max_dec_pic_buffering_minus1
+  w.writeUe(0); // max_num_reorder_pics
+  w.writeUe(0); // max_latency_increase_plus1
+  w.writeUe(0); // log2_min_luma_coding_block_size_minus3
+  w.writeUe(3); // log2_diff_max_min_luma_coding_block_size
+  w.writeUe(0); // log2_min_luma_transform_block_size_minus2
+  w.writeUe(3); // log2_diff_max_min_luma_transform_block_size
+  w.writeUe(0); // max_transform_hierarchy_depth_inter
+  w.writeUe(0); // max_transform_hierarchy_depth_intra
+  w.writeBit(0); // scaling_list_enabled_flag
+  w.writeBit(1); // amp_enabled_flag
+  w.writeBit(1); // sample_adaptive_offset_enabled_flag
+  w.writeBit(0); // pcm_enabled_flag
+  if (opts.includeShortTermRps) {
+    w.writeUe(2); // num_short_term_ref_pic_sets
+    // idx=0: 1 negative ref
+    w.writeUe(1); // num_negative_pics
+    w.writeUe(0); // num_positive_pics
+    w.writeUe(0); // delta_poc_s0_minus1
+    w.writeBit(1); // used_by_curr_pic_s0_flag
+    // idx=1: inter_ref_pic_set_prediction_flag = 1
+    w.writeBit(1);
+    w.writeBit(0); // delta_rps_sign
+    w.writeUe(0); // abs_delta_rps_minus1
+    w.writeBit(1); // used_by_curr_pic_flag[0]
+    w.writeBit(0); // used_by_curr_pic_flag[1]
+    w.writeBit(1); // use_delta_flag[1]
+  } else {
+    w.writeUe(0); // num_short_term_ref_pic_sets
+  }
+  w.writeBit(0); // long_term_ref_pics_present_flag
+  w.writeBit(1); // sps_temporal_mvp_enabled_flag
+  w.writeBit(1); // strong_intra_smoothing_enabled_flag
+  w.writeBit(opts.vuiPresent);
+  if (opts.vuiPresent === 1) {
+    w.writeBit(0); // aspect_ratio_info_present_flag
+    w.writeBit(0); // overscan_info_present_flag
+    const vst = opts.videoSignalPresent ?? 0;
+    w.writeBit(vst);
+    if (vst === 1) {
+      w.writeBits(5, 3);
+      w.writeBit(opts.fullRange ?? 0);
+      const cdp = opts.colourDescPresent ?? 0;
+      w.writeBit(cdp);
+      if (cdp === 1) {
+        w.writeBits(opts.primaries ?? 1, 8);
+        w.writeBits(opts.transfer ?? 1, 8);
+        w.writeBits(opts.matrix ?? 1, 8);
+      }
     }
-
-    configure(_config: VideoDecoderConfig): void {
-      this.state = "configured";
+    w.writeBit(0); // chroma_loc_info_present_flag
+    w.writeBit(0); // neutral_chroma_indication_flag
+    w.writeBit(0); // field_seq_flag
+    w.writeBit(0); // frame_field_info_present_flag
+    w.writeBit(0); // default_display_window_flag
+    w.writeBit(0); // vui_timing_info_present_flag
+    w.writeBit(0); // bitstream_restriction_flag
+  }
+  const rbsp = w.toRbsp();
+  // Prefix 2-byte HEVC SPS NAL header (type 33 -> (33 << 1) = 0x42, layer=0, tid=1 -> 0x01)
+  const out: number[] = [0x42, 0x01];
+  let zeros = 0;
+  for (let i = 0; i < rbsp.byteLength; i++) {
+    const b = rbsp[i];
+    if (zeros >= 2 && b <= 0x03) {
+      out.push(0x03);
+      zeros = 0;
     }
+    out.push(b);
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  return new Uint8Array(out);
+}
 
-    decode(chunk: MockEncodedVideoChunk): void {
-      this.decodeQueueSize += 1;
-      this.queueTs.push(chunk.timestamp);
-      this.fedChunks.push({
-        type: chunk.type,
-        timestamp: chunk.timestamp,
-        bytes: new Uint8Array(chunk.data),
-      });
+function parseHevcVuiColor(sps: Uint8Array): ParsedVuiColor {
+  const rbsp = new Uint8Array(sps.byteLength - 2);
+  let rbspLen = 0;
+  let zeros = 0;
+  for (let i = 2; i < sps.byteLength; i++) {
+    const b = sps[i];
+    if (zeros >= 2 && b === 0x03) {
+      zeros = 0;
+      continue;
     }
-
-    emitNextOutput(): void {
-      const ts = this.queueTs.shift();
-      assert.ok(ts !== undefined, "expected queued chunk to emit");
-      this.decodeQueueSize = Math.max(0, this.decodeQueueSize - 1);
-      const fakeFrame = {
-        timestamp: ts,
-        displayWidth: 1920,
-        displayHeight: 1080,
-        codedWidth: 1920,
-        codedHeight: 1080,
-        close: () => {},
-      } as unknown as VideoFrame;
-      this.outputCb(fakeFrame);
-    }
-
-    close(): void {
-      this.state = "closed";
+    rbsp[rbspLen++] = b;
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  const r = new BitReader(rbsp.subarray(0, rbspLen));
+  r.readBits(4);
+  const maxSub = r.readBits(3);
+  r.readBit();
+  for (let i = 0; i < 6; i++) r.readBits(16); // profile_tier_level(1, 0)
+  for (let i = 0; i < maxSub; i++) { r.readBit(); r.readBit(); }
+  if (maxSub > 0) for (let i = maxSub; i < 8; i++) r.readBits(2);
+  r.readUe(); // sps_id
+  const chroma = r.readUe();
+  if (chroma === 3) r.readBit();
+  r.readUe();
+  r.readUe();
+  if (r.readBit() === 1) { r.readUe(); r.readUe(); r.readUe(); r.readUe(); }
+  r.readUe();
+  r.readUe();
+  const log2Poc = r.readUe();
+  const ord = r.readBit();
+  for (let i = ord === 1 ? 0 : maxSub; i <= maxSub; i++) { r.readUe(); r.readUe(); r.readUe(); }
+  for (let i = 0; i < 6; i++) r.readUe();
+  if (r.readBit() === 1 && r.readBit() === 1) throw new Error("unexpected scaling list");
+  r.readBit();
+  r.readBit();
+  if (r.readBit() === 1) { r.readBits(4); r.readBits(4); r.readUe(); r.readUe(); r.readBit(); }
+  const numSt = r.readUe();
+  const counts: number[] = [];
+  for (let idx = 0; idx < numSt; idx++) {
+    const inter = idx !== 0 ? r.readBit() : 0;
+    if (inter === 1) {
+      r.readBit();
+      r.readUe();
+      let next = 0;
+      for (let j = 0; j <= counts[idx - 1]; j++) {
+        const used = r.readBit();
+        const useDelta = used === 1 ? 1 : r.readBit();
+        if (useDelta === 1) next++;
+      }
+      counts.push(next);
+    } else {
+      const neg = r.readUe();
+      const pos = r.readUe();
+      counts.push(neg + pos);
+      for (let j = 0; j < neg + pos; j++) { r.readUe(); r.readBit(); }
     }
   }
-
-  Object.defineProperty(globalThis, "EncodedVideoChunk", {
-    configurable: true,
-    writable: true,
-    value: MockEncodedVideoChunk,
-  });
-  Object.defineProperty(globalThis, "VideoDecoder", {
-    configurable: true,
-    writable: true,
-    value: MockVideoDecoder,
-  });
-
+  if (r.readBit() === 1) {
+    const nLt = r.readUe();
+    for (let i = 0; i < nLt; i++) { r.readBits(log2Poc + 4); r.readBit(); }
+  }
+  r.readBit();
+  r.readBit();
+  const vuiPresent = r.readBit();
+  if (!vuiPresent) {
+    return {
+      vuiPresent: 0,
+      videoSignalPresent: 0,
+      videoFullRange: 0,
+      colourDescPresent: 0,
+      colourPrimaries: 0,
+      transferCharacteristics: 0,
+      matrixCoefficients: 0,
+      bitstreamRestriction: 0,
+      maxNumReorderFrames: -1,
+    };
+  }
+  if (r.readBit() === 1) {
+    const ar = r.readBits(8);
+    if (ar === 255) { r.readBits(16); r.readBits(16); }
+  }
+  if (r.readBit() === 1) r.readBit();
+  const videoSignalPresent = r.readBit();
+  let videoFullRange = 0;
+  let colourDescPresent = 0;
+  let colourPrimaries = 0;
+  let transferCharacteristics = 0;
+  let matrixCoefficients = 0;
+  if (videoSignalPresent === 1) {
+    r.readBits(3);
+    videoFullRange = r.readBit();
+    colourDescPresent = r.readBit();
+    if (colourDescPresent === 1) {
+      colourPrimaries = r.readBits(8);
+      transferCharacteristics = r.readBits(8);
+      matrixCoefficients = r.readBits(8);
+    }
+  }
   return {
-    instances,
-    restore: () => {
-      if (prevDecoder === undefined) {
-        delete (globalThis as Record<string, unknown>).VideoDecoder;
-      } else {
-        Object.defineProperty(globalThis, "VideoDecoder", {
-          configurable: true,
-          writable: true,
-          value: prevDecoder,
-        });
-      }
-      if (prevChunk === undefined) {
-        delete (globalThis as Record<string, unknown>).EncodedVideoChunk;
-      } else {
-        Object.defineProperty(globalThis, "EncodedVideoChunk", {
-          configurable: true,
-          writable: true,
-          value: prevChunk,
-        });
-      }
-    },
+    vuiPresent,
+    videoSignalPresent,
+    videoFullRange,
+    colourDescPresent,
+    colourPrimaries,
+    transferCharacteristics,
+    matrixCoefficients,
+    bitstreamRestriction: 0,
+    maxNumReorderFrames: -1,
   };
 }
 
-await describe("HardwareH264StreamDecoder", async () => {
-  await it("clones pendingChunks bytes so consecutive parseAnnexBToAvc calls never overwrite queued chunks", () => {
-    const mock = installWebCodecsMock();
-    try {
-      const sps = [0x67, 0x42, 0xe0, 0x28];
-      const pps = [0x68, 0xce, 0x38, 0x80];
-      const idrSlice = [0x65, 0x88, 0x84, 0x21];
-      const p2 = [0x41, 0x21, 0x22];
-      const p3 = [0x41, 0x31, 0x32];
-      const p4 = [0x41, 0x41, 0x42];
-      const p5 = [0x41, 0xaa, 0xbb, 0xcc, 0xdd];
-      const p6 = [0x41, 0x11, 0x22, 0x33, 0x44, 0x55];
+interface ParsedVuiColor {
+  vuiPresent: number;
+  videoSignalPresent: number;
+  videoFullRange: number;
+  colourDescPresent: number;
+  colourPrimaries: number;
+  transferCharacteristics: number;
+  matrixCoefficients: number;
+  bitstreamRestriction: number;
+  maxNumReorderFrames: number;
+}
 
-      const decoder = new HardwareH264StreamDecoder(
-        "avc1.42e028",
-        (vf) => vf.close(),
+function parseVuiColor(sps: Uint8Array): ParsedVuiColor {
+  const r = new BitReader(stripEpb(sps));
+  const profileIdc = r.readBits(8);
+  r.readBits(8);
+  r.readBits(8);
+  r.readUe();
+  if (profileIdc === 100) {
+    r.readUe();
+    r.readUe();
+    r.readUe();
+    r.readBit();
+    r.readBit();
+  }
+  r.readUe();
+  r.readUe();
+  r.readUe();
+  r.readUe();
+  r.readBit();
+  r.readUe();
+  r.readUe();
+  r.readBit();
+  r.readBit();
+  r.readBit();
+
+  const vuiPresent = r.readBit();
+  if (!vuiPresent) {
+    return {
+      vuiPresent: 0,
+      videoSignalPresent: 0,
+      videoFullRange: 0,
+      colourDescPresent: 0,
+      colourPrimaries: 0,
+      transferCharacteristics: 0,
+      matrixCoefficients: 0,
+      bitstreamRestriction: 0,
+      maxNumReorderFrames: -1,
+    };
+  }
+  r.readBit(); // aspect_ratio
+  r.readBit(); // overscan
+  const videoSignalPresent = r.readBit();
+  let videoFullRange = 0;
+  let colourDescPresent = 0;
+  let colourPrimaries = 0;
+  let transferCharacteristics = 0;
+  let matrixCoefficients = 0;
+  if (videoSignalPresent) {
+    r.readBits(3);
+    videoFullRange = r.readBit();
+    colourDescPresent = r.readBit();
+    if (colourDescPresent) {
+      colourPrimaries = r.readBits(8);
+      transferCharacteristics = r.readBits(8);
+      matrixCoefficients = r.readBits(8);
+    }
+  }
+  r.readBit(); // chroma_loc
+  const timingPresent = r.readBit();
+  if (timingPresent) {
+    r.readBits(32);
+    r.readBits(32);
+    r.readBit();
+  }
+  r.readBit(); // nal_hrd
+  r.readBit(); // vcl_hrd
+  r.readBit(); // pic_struct
+  const bitstreamRestriction = r.readBit();
+  let maxNumReorderFrames = -1;
+  if (bitstreamRestriction) {
+    r.readBit(); // motion_vectors_over_pic_boundaries
+    r.readUe();
+    r.readUe();
+    r.readUe();
+    r.readUe();
+    maxNumReorderFrames = r.readUe();
+  }
+  return {
+    vuiPresent,
+    videoSignalPresent,
+    videoFullRange,
+    colourDescPresent,
+    colourPrimaries,
+    transferCharacteristics,
+    matrixCoefficients,
+    bitstreamRestriction,
+    maxNumReorderFrames,
+  };
+}
+
+void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
+  void it("injects BT.709 Limited with sRGB transfer (13) and zero-reorder on Baseline SPS with vuiPresent=0", () => {
+    const sps = buildTestSps({ profileIdc: 66, vuiPresent: 0 });
+    const rewritten = rewriteH264SpsForZeroLatency(sps, true, 0);
+    const parsed = parseVuiColor(rewritten);
+    assert.equal(parsed.vuiPresent, 1);
+    assert.equal(parsed.videoSignalPresent, 1);
+    assert.equal(parsed.videoFullRange, 0);
+    assert.equal(parsed.colourDescPresent, 1);
+    assert.equal(parsed.colourPrimaries, 1);
+    assert.equal(parsed.transferCharacteristics, 13);
+    assert.equal(parsed.matrixCoefficients, 1);
+    assert.equal(parsed.bitstreamRestriction, 1);
+    assert.equal(parsed.maxNumReorderFrames, 0);
+
+    // Idempotent on second pass
+    const twice = rewriteH264SpsForZeroLatency(rewritten, true, 0);
+    const parsedTwice = parseVuiColor(twice);
+    assert.equal(parsedTwice.colourPrimaries, 1);
+    assert.equal(parsedTwice.transferCharacteristics, 13);
+    assert.equal(parsedTwice.maxNumReorderFrames, 0);
+  });
+
+  void it("overrides existing hardware encoder BT.709 transfer (1) to sRGB (13) even when maxNumReorderFrames=0", () => {
+    const sps = buildTestSps({
+      profileIdc: 100,
+      vuiPresent: 1,
+      videoSignalPresent: 1,
+      colourDescPresent: 1,
+      fullRange: 0,
+      primaries: 1,
+      transfer: 1,
+      matrix: 1,
+      maxNumReorderFrames: 0,
+    });
+    const rewritten = rewriteH264SpsForZeroLatency(sps, false, 0);
+    const parsed = parseVuiColor(rewritten);
+    assert.equal(parsed.colourDescPresent, 1);
+    assert.equal(parsed.colourPrimaries, 1);
+    assert.equal(parsed.transferCharacteristics, 13);
+    assert.equal(parsed.matrixCoefficients, 1);
+    assert.equal(parsed.videoFullRange, 0);
+    assert.equal(parsed.maxNumReorderFrames, 0);
+  });
+
+  void it("injects BT.709 Full with sRGB transfer (13) on High Profile SPS with vuiPresent=1 and no video_signal_type", () => {
+    const sps = buildTestSps({ profileIdc: 100, vuiPresent: 1, videoSignalPresent: 0 });
+    const rewritten = rewriteH264SpsForZeroLatency(sps, true, 1);
+    const parsed = parseVuiColor(rewritten);
+    assert.equal(parsed.videoSignalPresent, 1);
+    assert.equal(parsed.videoFullRange, 1);
+    assert.equal(parsed.colourDescPresent, 1);
+    assert.equal(parsed.colourPrimaries, 1);
+    assert.equal(parsed.transferCharacteristics, 13);
+    assert.equal(parsed.matrixCoefficients, 1);
+    assert.equal(parsed.maxNumReorderFrames, 0);
+  });
+
+  void it("injects BT.601 Limited with sRGB transfer (13) on High Profile SPS with video_signal_type=1 and no colour_description", () => {
+    const sps = buildTestSps({
+      profileIdc: 100,
+      vuiPresent: 1,
+      videoSignalPresent: 1,
+      colourDescPresent: 0,
+    });
+    const rewritten = rewriteH264SpsForZeroLatency(sps, true, 2);
+    const parsed = parseVuiColor(rewritten);
+    assert.equal(parsed.videoSignalPresent, 1);
+    assert.equal(parsed.videoFullRange, 0);
+    assert.equal(parsed.colourDescPresent, 1);
+    assert.equal(parsed.colourPrimaries, 6);
+    assert.equal(parsed.transferCharacteristics, 13);
+    assert.equal(parsed.matrixCoefficients, 6);
+    assert.equal(parsed.maxNumReorderFrames, 0);
+  });
+
+  void it("rewrites HEVC SPS VUI to sRGB transfer (13) only in HybridGfxV1 mode", () => {
+    const rawNoVui = buildTestHevcSps({ vuiPresent: 0, includeShortTermRps: true });
+    assert.equal(rewriteHevcSpsForHybridColor(rawNoVui, undefined), rawNoVui);
+
+    const injected = rewriteHevcSpsForHybridColor(rawNoVui, 0);
+    const pInjected = parseHevcVuiColor(injected);
+    assert.equal(pInjected.vuiPresent, 1);
+    assert.equal(pInjected.videoSignalPresent, 1);
+    assert.equal(pInjected.videoFullRange, 0);
+    assert.equal(pInjected.colourDescPresent, 1);
+    assert.equal(pInjected.colourPrimaries, 1);
+    assert.equal(pInjected.transferCharacteristics, 13);
+    assert.equal(pInjected.matrixCoefficients, 1);
+
+    const rawBt709 = buildTestHevcSps({
+      vuiPresent: 1,
+      videoSignalPresent: 1,
+      colourDescPresent: 1,
+      fullRange: 0,
+      primaries: 1,
+      transfer: 1,
+      matrix: 1,
+      includeShortTermRps: true,
+    });
+    const overridden = rewriteHevcSpsForHybridColor(rawBt709, 0);
+    const pOver = parseHevcVuiColor(overridden);
+    assert.equal(pOver.colourPrimaries, 1);
+    assert.equal(pOver.transferCharacteristics, 13);
+    assert.equal(pOver.matrixCoefficients, 1);
+    assert.equal(pOver.videoFullRange, 0);
+  });
+
+  void it("feeds HEVC keyframe + P-frame with HybridVideoPrefix without mid-GOP reconfigure", () => {
+    const g = globalThis as unknown as {
+      VideoDecoder?: unknown;
+      EncodedVideoChunk?: unknown;
+    };
+    const origVideoDecoder = g.VideoDecoder;
+    const origEncodedChunk = g.EncodedVideoChunk;
+    const configureDescs: Uint8Array[] = [];
+    const fedChunks: Array<{ type: string }> = [];
+
+    class MockEncodedVideoChunk {
+      public readonly type: string;
+      public readonly timestamp: number;
+      public readonly data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = new Uint8Array(init.data);
+      }
+    }
+    class MockVideoDecoder {
+      public state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      public decodeQueueSize = 0;
+      public configure(cfg: { description?: Uint8Array }): void {
+        this.state = "configured";
+        if (cfg.description) configureDescs.push(new Uint8Array(cfg.description));
+      }
+      public decode(chunk: MockEncodedVideoChunk): void {
+        fedChunks.push({ type: chunk.type });
+      }
+      public close(): void {
+        this.state = "closed";
+      }
+    }
+    g.VideoDecoder = MockVideoDecoder;
+    g.EncodedVideoChunk = MockEncodedVideoChunk;
+
+    const extractHevcSpsFromHvcC = (hvcC: Uint8Array): Uint8Array => {
+      const numArrays = hvcC[22];
+      let p = 23;
+      for (let i = 0; i < numArrays; i++) {
+        const type = hvcC[p] & 0x3f;
+        const numNalus = (hvcC[p + 1] << 8) | hvcC[p + 2];
+        p += 3;
+        for (let j = 0; j < numNalus; j++) {
+          const nLen = (hvcC[p] << 8) | hvcC[p + 1];
+          p += 2;
+          if (type === 33) return hvcC.subarray(p, p + nLen);
+          p += nLen;
+        }
+      }
+      throw new Error("SPS not found in hvcC");
+    };
+    const makeHevcPkt = (
+      seq: number,
+      isKey: boolean,
+      hybridColorFlags: number | null,
+      nals: Uint8Array[]
+    ): ArrayBuffer => {
+      const prefix = hybridColorFlags === null ? [] : [1, 0, hybridColorFlags & 0xff, 1, 0x01];
+      let bodyLen = prefix.length;
+      for (const n of nals) bodyLen += 4 + n.byteLength;
+      const buf = new ArrayBuffer(20 + bodyLen);
+      const dv = new DataView(buf);
+      const bytes = new Uint8Array(buf);
+      dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+      dv.setUint32(4, 128, true);
+      dv.setUint32(8, 64, true);
+      dv.setUint32(12, seq, true);
+      dv.setUint32(
+        16,
+        (isKey ? 1 : 0) | 2 | (hybridColorFlags === null ? 0 : LIVE_H264_FLAG_HYBRID_MASK),
+        true
+      );
+      let off = 20;
+      if (prefix.length > 0) {
+        bytes.set(prefix, off);
+        off += prefix.length;
+      }
+      for (const n of nals) {
+        bytes.set([0, 0, 0, 1], off);
+        off += 4;
+        bytes.set(n, off);
+        off += n.byteLength;
+      }
+      return buf;
+    };
+
+    try {
+      const vps = new Uint8Array([0x40, 0x01, 0x0c, 0x01, 0xff]);
+      const sps = buildTestHevcSps({
+        vuiPresent: 1,
+        videoSignalPresent: 1,
+        colourDescPresent: 1,
+        fullRange: 0,
+        primaries: 1,
+        transfer: 1,
+        matrix: 1,
+      });
+      const pps = new Uint8Array([0x44, 0x01, 0xc1, 0x72]);
+      const idr = new Uint8Array([0x26, 0x01, 0xaf, 0x01]);
+      const trail = new Uint8Array([0x02, 0x01, 0x55, 0x01]);
+
+      const dec = new HardwareH264StreamDecoder("avc1.42e01e", () => {}, () => {}, () => {}, "prefer-hardware", "hvc1.1.6.L120.B0");
+      assert.equal(dec.decodePacket(makeHevcPkt(1, true, 0, [vps, sps, pps, idr])), true);
+      assert.equal(configureDescs.length, 1);
+      const spsColor = parseHevcVuiColor(extractHevcSpsFromHvcC(configureDescs[0]));
+      assert.equal(spsColor.transferCharacteristics, 13);
+      assert.equal(spsColor.colourPrimaries, 1);
+      assert.equal(spsColor.matrixCoefficients, 1);
+
+      // Mid-GOP P-frame with classic (null) prefix must NOT trigger reconfigure
+      assert.equal(dec.decodePacket(makeHevcPkt(2, false, null, [trail])), true);
+      assert.equal(configureDescs.length, 1);
+      assert.equal(fedChunks.length, 2);
+      dec.dispose();
+    } finally {
+      g.VideoDecoder = origVideoDecoder;
+      g.EncodedVideoChunk = origEncodedChunk;
+    }
+  });
+
+  void it("leaves colour description absent in ClassicVideo mode (colorFlags=undefined)", () => {
+    const sps = buildTestSps({ profileIdc: 66, vuiPresent: 0 });
+    const rewritten = rewriteH264SpsForZeroLatency(sps, true, undefined);
+    const parsed = parseVuiColor(rewritten);
+    assert.equal(parsed.vuiPresent, 1);
+    assert.equal(parsed.colourDescPresent, 0);
+    assert.equal(parsed.bitstreamRestriction, 1);
+    assert.equal(parsed.maxNumReorderFrames, 0);
+  });
+
+  void it("does not reconfigure VideoDecoder mid-GOP on hybrid/classic P-frames", () => {
+    const g = globalThis as unknown as {
+      VideoDecoder?: unknown;
+      EncodedVideoChunk?: unknown;
+    };
+    const origVideoDecoder = g.VideoDecoder;
+    const origEncodedChunk = g.EncodedVideoChunk;
+
+    const configureDescs: Uint8Array[] = [];
+    const fedChunks: Array<{ type: string; data: Uint8Array }> = [];
+
+    class MockEncodedVideoChunk {
+      public readonly type: string;
+      public readonly timestamp: number;
+      public readonly data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = new Uint8Array(init.data);
+      }
+    }
+
+    class MockVideoDecoder {
+      public state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      public decodeQueueSize = 0;
+      public configure(cfg: { description?: Uint8Array }): void {
+        this.state = "configured";
+        if (cfg.description) {
+          configureDescs.push(new Uint8Array(cfg.description));
+        }
+      }
+      public decode(chunk: MockEncodedVideoChunk): void {
+        fedChunks.push({ type: chunk.type, data: chunk.data });
+      }
+      public close(): void {
+        this.state = "closed";
+      }
+    }
+
+    g.VideoDecoder = MockVideoDecoder;
+    g.EncodedVideoChunk = MockEncodedVideoChunk;
+
+    const extractSpsFromAvcC = (avcC: Uint8Array): Uint8Array => {
+      const spsLen = (avcC[6] << 8) | avcC[7];
+      return avcC.subarray(8, 8 + spsLen);
+    };
+    const makePkt = (seq: number, isKey: boolean, hybridColorFlags: number | null, nals: Uint8Array[]): ArrayBuffer => {
+      const prefix =
+        hybridColorFlags === null
+          ? []
+          : [1, 0, hybridColorFlags & 0xff, 1, 0x01];
+      let bodyLen = prefix.length;
+      for (const n of nals) bodyLen += 4 + n.byteLength;
+      const buf = new ArrayBuffer(20 + bodyLen);
+      const dv = new DataView(buf);
+      const bytes = new Uint8Array(buf);
+      dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+      dv.setUint32(4, 128, true);
+      dv.setUint32(8, 64, true);
+      dv.setUint32(12, seq, true);
+      dv.setUint32(16, (isKey ? 1 : 0) | (hybridColorFlags === null ? 0 : LIVE_H264_FLAG_HYBRID_MASK), true);
+      let off = 20;
+      if (prefix.length > 0) {
+        bytes.set(prefix, off);
+        off += prefix.length;
+      }
+      for (const n of nals) {
+        bytes.set([0, 0, 0, 1], off);
+        off += 4;
+        bytes.set(n, off);
+        off += n.byteLength;
+      }
+      return buf;
+    };
+
+    try {
+      const sps = buildTestSps({ profileIdc: 66, vuiPresent: 0 });
+      const pps = new Uint8Array([0x68, 0xce, 0x3c, 0x80]);
+      const idr = new Uint8Array([0x65, 0x88, 0x84, 0x21]);
+      const pSlice = new Uint8Array([0x41, 0x9a, 0x22, 0x11]);
+
+      const dec = new HardwareH264StreamDecoder(
+        "avc1.42e01e",
+        () => {},
         () => {},
         () => {}
       );
 
-      // Fill in-flight hardware decode queue up to MAX_IN_FLIGHT_HW_DECODES (4)
-      decoder.decodePacket(buildAnnexBPacket(1, true, [sps, pps, idrSlice]));
-      decoder.decodePacket(buildAnnexBPacket(2, false, [p2]));
-      decoder.decodePacket(buildAnnexBPacket(3, false, [p3]));
-      decoder.decodePacket(buildAnnexBPacket(4, false, [p4]));
+      // 1. Masked Keyframe (seq=1) configures once with BT.709 VUI injected into avcC.
+      assert.equal(dec.decodePacket(makePkt(1, true, 0, [sps, pps, idr])), true);
+      assert.equal(configureDescs.length, 1);
+      assert.equal(fedChunks.length, 1);
+      assert.equal(fedChunks[0].type, "key");
+      const kfColor = parseVuiColor(extractSpsFromAvcC(configureDescs[0]));
+      assert.equal(kfColor.colourDescPresent, 1);
+      assert.equal(kfColor.colourPrimaries, 1);
+      assert.equal(kfColor.transferCharacteristics, 13);
+      const kfMask = dec.consumeHybridMaskForSeq(1);
+      assert.ok(kfMask, "reconfigure must preserve the current keyframe's hybrid mask");
+      assert.equal(kfMask.colorFlags, 0);
 
-      // Now qSize === 4: seq 5 and seq 6 enter pendingChunks.
-      // Parsing seq 6 overwrites sharedAvccScratch; seq 5 must retain its own cloned bytes.
-      decoder.decodePacket(buildAnnexBPacket(5, false, [p5]));
-      decoder.decodePacket(buildAnnexBPacket(6, false, [p6]));
+      // 2. Masked P-frame (seq=2) feeds cleanly with zero extra configure().
+      assert.equal(dec.decodePacket(makePkt(2, false, 0, [pSlice])), true);
+      assert.equal(configureDescs.length, 1);
+      assert.equal(fedChunks.length, 2);
+      assert.equal(fedChunks[1].type, "delta");
 
-      assert.equal(mock.instances.length, 1);
-      const dec = mock.instances[0];
-      assert.equal(dec.fedChunks.length, 4);
+      // 3. Unmasked P-frame (seq=3, mid-GOP disable) feeds cleanly with zero configure() reset.
+      assert.equal(dec.decodePacket(makePkt(3, false, null, [pSlice])), true);
+      assert.equal(configureDescs.length, 1);
+      assert.equal(fedChunks.length, 3);
+      assert.equal(fedChunks[2].type, "delta");
 
-      // Drain outputs 1..4 so pendingChunks 5 and 6 are submitted to VideoDecoder.decode()
-      for (let i = 0; i < 4; i++) {
-        dec.emitNextOutput();
-      }
-      assert.equal(dec.fedChunks.length, 6);
+      // 4. Unmasked Keyframe (seq=4) reconfigures cleanly back to classic VUI (colourDescPresent=0).
+      assert.equal(dec.decodePacket(makePkt(4, true, null, [sps, pps, idr])), true);
+      assert.equal(configureDescs.length, 2);
+      assert.equal(fedChunks.length, 4);
+      assert.equal(fedChunks[3].type, "key");
+      const classicColor = parseVuiColor(extractSpsFromAvcC(configureDescs[1]));
+      assert.equal(classicColor.colourDescPresent, 0);
 
-      assert.deepEqual(
-        Array.from(dec.fedChunks[4].bytes),
-        [0x00, 0x00, 0x00, p5.length, ...p5],
-        "queued pending chunk 5 must keep its original AVCC bytes after seq 6 parsed"
-      );
-      assert.deepEqual(
-        Array.from(dec.fedChunks[5].bytes),
-        [0x00, 0x00, 0x00, p6.length, ...p6],
-        "queued pending chunk 6 must carry its own AVCC bytes"
-      );
+      // 5. Masked Keyframe (seq=5) with HYBRID_COLOR_FLAG_BYPASS_BRIDGE (0x08) strips bit 0x08
+      // from colorFlags so it still configures cleanly as BT.709 Limited (0) and never reconfigures on seq=8.
+      assert.equal(dec.decodePacket(makePkt(5, true, 0x08 | 0, [sps, pps, idr])), true);
+      assert.equal(configureDescs.length, 3);
+      assert.equal(fedChunks.length, 5);
+      const bridgeKfColor = parseVuiColor(extractSpsFromAvcC(configureDescs[2]));
+      assert.equal(bridgeKfColor.colourDescPresent, 1);
+      assert.equal(bridgeKfColor.colourPrimaries, 1);
+      assert.equal(bridgeKfColor.videoFullRange, 0);
+      const bridgeKfMask = dec.consumeHybridMaskForSeq(5);
+      assert.ok(bridgeKfMask);
+      assert.equal(bridgeKfMask.colorFlags, 0);
 
-      decoder.dispose();
+      // 6. Bridged P-frame jumping seq=5 -> seq=8 with bypass-bridge bit 0x08 feeds without gap rejection.
+      assert.equal(dec.decodePacket(makePkt(8, false, 0x08 | 0, [pSlice])), true);
+      assert.equal(configureDescs.length, 3);
+      assert.equal(fedChunks.length, 6);
+      assert.equal(fedChunks[5].type, "delta");
+
+      dec.dispose();
     } finally {
-      mock.restore();
+      g.VideoDecoder = origVideoDecoder;
+      g.EncodedVideoChunk = origEncodedChunk;
     }
   });
 
-  await it("caps decodeMs on sparse frames with interFeedGapMs >= 150 while preserving real latency on steady cadence", () => {
-    const mock = installWebCodecsMock();
-    const origNow = performance.now.bind(performance);
-    let nowMs = 1_000;
-    performance.now = () => nowMs;
+  void it("measures marginal per-frame service time when Android AMediaCodec pipelines with decodeQueueSize=0", () => {
+    const g = globalThis as unknown as {
+      VideoDecoder?: unknown;
+      EncodedVideoChunk?: unknown;
+      VideoFrame?: unknown;
+      performance?: { now: () => number };
+    };
+    const origVideoDecoder = g.VideoDecoder;
+    const origEncodedChunk = g.EncodedVideoChunk;
+    const origVideoFrame = g.VideoFrame;
+    const origPerfNow = performance.now;
+
+    let fakeNowMs = 1000;
+    const recordedDecodeMs: number[] = [];
+    let outputCb: ((vf: { timestamp: number; displayWidth: number; displayHeight: number; codedWidth: number; codedHeight: number; close: () => void }) => void) | null = null;
+    const inFlightTs: number[] = [];
+
+    class MockEncodedVideoChunk {
+      public readonly type: string;
+      public readonly timestamp: number;
+      public readonly data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = new Uint8Array(init.data);
+      }
+    }
+
+    class MockVideoDecoder {
+      public state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      // Android AMediaCodec drains decodeQueueSize to 0 as soon as NDK input slots accept the chunk.
+      public decodeQueueSize = 0;
+      constructor(init: { output: typeof outputCb }) {
+        outputCb = init.output;
+      }
+      public configure(): void {
+        this.state = "configured";
+      }
+      public decode(chunk: MockEncodedVideoChunk): void {
+        inFlightTs.push(chunk.timestamp);
+      }
+      public close(): void {
+        this.state = "closed";
+      }
+    }
+
+    const emitFrame = (ts: number) => {
+      outputCb?.({
+        timestamp: ts,
+        displayWidth: 2880,
+        displayHeight: 1800,
+        codedWidth: 2880,
+        codedHeight: 1800,
+        close: () => {},
+      });
+    };
+
+    const makeH264Pkt = (seq: number, isKey: boolean, nals: Uint8Array[]): ArrayBuffer => {
+      let bodyLen = 0;
+      for (const n of nals) bodyLen += 4 + n.byteLength;
+      const buf = new ArrayBuffer(20 + bodyLen);
+      const dv = new DataView(buf);
+      const bytes = new Uint8Array(buf);
+      dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+      dv.setUint32(4, 2880, true);
+      dv.setUint32(8, 1800, true);
+      dv.setUint32(12, seq, true);
+      dv.setUint32(16, isKey ? 1 : 0, true);
+      let off = 20;
+      for (const n of nals) {
+        bytes.set([0, 0, 0, 1], off);
+        off += 4;
+        bytes.set(n, off);
+        off += n.byteLength;
+      }
+      return buf;
+    };
+
+    g.VideoDecoder = MockVideoDecoder;
+    g.EncodedVideoChunk = MockEncodedVideoChunk;
+    performance.now = () => fakeNowMs;
 
     try {
-      const sps = [0x67, 0x42, 0xe0, 0x28];
-      const pps = [0x68, 0xce, 0x38, 0x80];
-      const idrSlice = [0x65, 0x88, 0x84, 0x21];
-      const pFrame = [0x41, 0x9a, 0x01, 0x02];
-      const reportedDecodeMs: Array<{ seq: number; decodeMs: number }> = [];
+      const sps = buildTestSps({ profileIdc: 66, vuiPresent: 0 });
+      const pps = new Uint8Array([0x68, 0xce, 0x3c, 0x80]);
+      const idr = new Uint8Array([0x65, 0x88, 0x84, 0x21]);
+      const pSlice = new Uint8Array([0x41, 0x9a, 0x22, 0x11]);
 
-      const decoder = new HardwareH264StreamDecoder(
-        "avc1.42e028",
-        (vf, _w, _h, seq, decodeMs) => {
-          reportedDecodeMs.push({ seq, decodeMs });
-          vf.close();
+      const dec = new HardwareH264StreamDecoder(
+        "avc1.42e01e",
+        (_vf, _w, _h, _seq, decodeMs) => {
+          recordedDecodeMs.push(decodeMs);
         },
         () => {},
         () => {}
       );
 
-      // Initial IDR frame decoded in 3ms
-      decoder.decodePacket(buildAnnexBPacket(1, true, [sps, pps, idrSlice]));
-      const dec = mock.instances[0];
-      nowMs = 1_003;
-      dec.emitNextOutput();
-
-      // Sparse frame after 200ms idle (interFeedGapMs = 200 >= 150, queueAtFeed = 0),
-      // held in 1-frame DPB for 120ms (> 80ms) before output
-      nowMs = 1_200;
-      decoder.decodePacket(buildAnnexBPacket(2, false, [pFrame]));
-      nowMs = 1_320;
-      dec.emitNextOutput();
-
-      // Steady frame (interFeedGapMs = 16ms < 150) taking 95ms should NOT be capped
-      nowMs = 1_336;
-      // Wait: lastFeedAtMs was 1_200, so 1_336 - 1_200 = 136ms (< 150ms)
-      decoder.decodePacket(buildAnnexBPacket(3, false, [pFrame]));
-      nowMs = 1_431;
-      dec.emitNextOutput();
-
-      assert.deepEqual(reportedDecodeMs, [
-        { seq: 1, decodeMs: 3 },
-        { seq: 2, decodeMs: 32 },
-        { seq: 3, decodeMs: 95 },
-      ]);
-
-      decoder.dispose();
-    } finally {
-      performance.now = origNow;
-      mock.restore();
-    }
-  });
-
-  await it("parseDualYuv444Packet unpacks [main_len: u32 LE][main_annex_b][aux_annex_b] and rejects malformed inputs", () => {
-    assert.equal(parseDualYuv444Packet(new Uint8Array(0)), null);
-    assert.equal(parseDualYuv444Packet(new Uint8Array(5)), null);
-
-    // Zero main length or overflowing main length must be rejected
-    const zeroMain = new Uint8Array([0, 0, 0, 0, 0xaa, 0xbb]);
-    assert.equal(parseDualYuv444Packet(zeroMain), null);
-
-    const noAux = new Uint8Array(8);
-    new DataView(noAux.buffer).setUint32(0, 4, true);
-    assert.equal(parseDualYuv444Packet(noAux), null);
-
-    const mainBytes = [0x00, 0x00, 0x00, 0x01, 0x65, 0x11];
-    const auxBytes = [0x00, 0x00, 0x00, 0x01, 0x65, 0x22, 0x33];
-    const pkt = new Uint8Array(4 + mainBytes.length + auxBytes.length);
-    new DataView(pkt.buffer).setUint32(0, mainBytes.length, true);
-    pkt.set(mainBytes, 4);
-    pkt.set(auxBytes, 4 + mainBytes.length);
-
-    const parsed = parseDualYuv444Packet(pkt);
-    assert.ok(parsed !== null);
-    assert.deepEqual(Array.from(parsed.mainAnnexB), mainBytes);
-    assert.deepEqual(Array.from(parsed.auxAnnexB), auxBytes);
-  });
-
-  await it("reconstructYuv444RgbaCpu roundtrips 1px red-on-dark-green BT.709 Video Range with maxDiff <= 2", () => {
-    const w = 4;
-    const h = 4;
-    // Background dark green (0, 128, 0) with a 1px pure red pixel (255, 0, 0) at (1, 0)
-    const srcRgba = new Uint8Array(w * h * 4);
-    for (let p = 0; p < w * h; p++) {
-      srcRgba[p * 4] = 0;
-      srcRgba[p * 4 + 1] = 128;
-      srcRgba[p * 4 + 2] = 0;
-      srcRgba[p * 4 + 3] = 255;
-    }
-    const redIdx = (0 * w + 1) * 4;
-    srcRgba[redIdx] = 255;
-    srcRgba[redIdx + 1] = 0;
-    srcRgba[redIdx + 2] = 0;
-
-    // Encode exact BT.709 Video-Range into dual NV12 matching h264_vt::rgba_to_dual_nv12
-    const rgbToBt709 = (r: number, g: number, b: number): [number, number, number] => {
-      const y = Math.min(235, Math.max(16, ((11966 * r + 40254 * g + 4064 * b + 32768) >> 16) + 16));
-      const u = Math.min(240, Math.max(16, ((-6595 * r - 22189 * g + 28784 * b + 32768) >> 16) + 128));
-      const v = Math.min(240, Math.max(16, ((28784 * r - 26145 * g - 2639 * b + 32768) >> 16) + 128));
-      return [y, u, v];
-    };
-
-    const ySize = w * h;
-    const hw = w / 2;
-    const hh = h / 2;
-    const mainY = new Uint8Array(ySize);
-    const mainUv = new Uint8Array(ySize / 2);
-    const auxY = new Uint8Array(ySize);
-    const auxUv = new Uint8Array(ySize / 2);
-
-    for (let j = 0; j < hh; j++) {
-      for (let i = 0; i < hw; i++) {
-        const px00 = (2 * j * w + 2 * i) * 4;
-        const px01 = (2 * j * w + 2 * i + 1) * 4;
-        const px10 = ((2 * j + 1) * w + 2 * i) * 4;
-        const px11 = ((2 * j + 1) * w + 2 * i + 1) * 4;
-        const [y00, u00, v00] = rgbToBt709(srcRgba[px00], srcRgba[px00 + 1], srcRgba[px00 + 2]);
-        const [y01, u01, v01] = rgbToBt709(srcRgba[px01], srcRgba[px01 + 1], srcRgba[px01 + 2]);
-        const [y10, u10, v10] = rgbToBt709(srcRgba[px10], srcRgba[px10 + 1], srcRgba[px10 + 2]);
-        const [y11, u11, v11] = rgbToBt709(srcRgba[px11], srcRgba[px11 + 1], srcRgba[px11 + 2]);
-
-        mainY[2 * j * w + 2 * i] = y00;
-        mainY[2 * j * w + 2 * i + 1] = y01;
-        mainY[(2 * j + 1) * w + 2 * i] = y10;
-        mainY[(2 * j + 1) * w + 2 * i + 1] = y11;
-
-        mainUv[j * w + 2 * i] = u00;
-        mainUv[j * w + 2 * i + 1] = v00;
-
-        auxY[2 * j * w + i] = u01;
-        auxY[2 * j * w + hw + i] = v01;
-        auxY[(2 * j + 1) * w + i] = u11;
-        auxY[(2 * j + 1) * w + hw + i] = v11;
-
-        auxUv[j * w + 2 * i] = u10;
-        auxUv[j * w + 2 * i + 1] = v10;
+      // Simulate 3-frame hardware pipeline: fed every 16ms, each exits 55ms after feed (62.5 FPS throughput).
+      for (let i = 0; i < 6; i++) {
+        fakeNowMs = 1000 + i * 16;
+        dec.decodePacket(makeH264Pkt(i + 1, i === 0, i === 0 ? [sps, pps, idr] : [pSlice]));
+        if (i >= 3) {
+          fakeNowMs = 1000 + (i - 3) * 16 + 55;
+          emitFrame(inFlightTs.shift()!);
+        }
       }
-    }
+      while (inFlightTs.length > 0) {
+        const idx = 6 - inFlightTs.length;
+        fakeNowMs = 1000 + idx * 16 + 55;
+        emitFrame(inFlightTs.shift()!);
+      }
 
-    const outRgba = reconstructYuv444RgbaCpu(
-      w,
-      h,
-      { y: mainY, yStride: w, u: mainUv, uStride: w, v: new Uint8Array(0), vStride: 0, uvInterleaved: true },
-      { y: auxY, yStride: w, u: auxUv, uStride: w, v: new Uint8Array(0), vStride: 0, uvInterleaved: true }
+      assert.equal(recordedDecodeMs.length, 6);
+      assert.ok(recordedDecodeMs[0] <= 32, `cold Frame 0 decodeMs should be clamped <= 32, got ${recordedDecodeMs[0]}`);
+      for (let i = 1; i < recordedDecodeMs.length; i++) {
+        assert.ok(
+          recordedDecodeMs[i] < 20,
+          `pipelined Frame ${i} marginal decodeMs should be < 20ms (not 55ms pipeline depth), got ${recordedDecodeMs[i]}`
+        );
+      }
+      dec.dispose();
+    } finally {
+      performance.now = origPerfNow;
+      g.VideoDecoder = origVideoDecoder;
+      g.EncodedVideoChunk = origEncodedChunk;
+      g.VideoFrame = origVideoFrame;
+    }
+  });
+
+  it("consumeAccumulatedHybridMaskUpToSeq sorts oldest-to-newest across normal and u32 wrap sequences", () => {
+    const dec = new HardwareH264StreamDecoder(
+      "avc1.42e01e",
+      () => {},
+      () => {},
+      () => {}
     );
-
-    let maxDiff = 0;
-    for (let idx = 0; idx < srcRgba.length; idx++) {
-      const diff = Math.abs(outRgba[idx] - srcRgba[idx]);
-      if (diff > maxDiff) maxDiff = diff;
-    }
-    assert.ok(maxDiff <= 2, `expected BT.709 4:4:4 roundtrip maxDiff <= 2, got ${maxDiff}`);
-    // Specifically verify the 1px red pixel at (1, 0) did NOT bleed chroma from green neighbors
-    assert.ok(outRgba[redIdx] >= 253, `expected crisp red R >= 253, got ${outRgba[redIdx]}`);
-    assert.ok(outRgba[redIdx + 1] <= 2, `expected crisp red G <= 2, got ${outRgba[redIdx + 1]}`);
-    assert.ok(outRgba[redIdx + 2] <= 2, `expected crisp red B <= 2, got ${outRgba[redIdx + 2]}`);
-  });
-
-  await it("pairs main and aux VideoDecoders by timestamp, closes both VideoFrames, and updates isLiveYuv444", async () => {
-    const prevDecoder = (globalThis as Record<string, unknown>).VideoDecoder;
-    const prevChunk = (globalThis as Record<string, unknown>).EncodedVideoChunk;
-    const instances: Array<{
-      emitNv12: (yFill: number, uvFill: number) => { closed: () => boolean };
-    }> = [];
-
-    class MockEncodedVideoChunk {
-      public type: EncodedVideoChunkType;
-      public timestamp: number;
-      public data: Uint8Array;
-      constructor(init: EncodedVideoChunkInit) {
-        this.type = init.type;
-        this.timestamp = init.timestamp;
-        this.data = new Uint8Array(init.data as Uint8Array);
+    const map = (
+      dec as unknown as {
+        pendingHybridMasksBySeq: Map<
+          number,
+          { colorFlags: number; gridCols: number; dirtyTileBitmap: Uint8Array; isKeyframe: boolean }
+        >;
       }
-    }
+    ).pendingHybridMasksBySeq;
 
-    class PairedMockVideoDecoder {
-      public state: CodecState = "unconfigured";
-      public decodeQueueSize = 0;
-      private outputCb: (vf: VideoFrame) => void;
-      private queueTs: number[] = [];
-
-      constructor(init: VideoDecoderInit) {
-        this.outputCb = init.output;
-        instances.push(this);
-      }
-
-      configure(_config: VideoDecoderConfig): void {
-        this.state = "configured";
-      }
-
-      decode(chunk: MockEncodedVideoChunk): void {
-        this.decodeQueueSize += 1;
-        this.queueTs.push(chunk.timestamp);
-      }
-
-      emitNv12(yFill: number, uvFill: number): { closed: () => boolean } {
-        const ts = this.queueTs.shift();
-        assert.ok(ts !== undefined, "expected queued chunk");
-        this.decodeQueueSize = Math.max(0, this.decodeQueueSize - 1);
-        let closed = false;
-        const nv12 = new Uint8Array(4 * 4 + (4 * 4) / 2);
-        nv12.fill(yFill, 0, 16);
-        nv12.fill(uvFill, 16);
-        const vf = {
-          timestamp: ts,
-          format: "NV12",
-          displayWidth: 4,
-          displayHeight: 4,
-          codedWidth: 4,
-          codedHeight: 4,
-          visibleRect: { x: 0, y: 0, width: 4, height: 4 },
-          allocationSize: () => nv12.byteLength,
-          copyTo: async (dest: Uint8Array) => {
-            dest.set(nv12, 0);
-            return [
-              { offset: 0, stride: 4 },
-              { offset: 16, stride: 4 },
-            ];
-          },
-          close: () => {
-            closed = true;
-          },
-        } as unknown as VideoFrame;
-        this.outputCb(vf);
-        return { closed: () => closed };
-      }
-
-      close(): void {
-        this.state = "closed";
-      }
-    }
-
-    Object.defineProperty(globalThis, "EncodedVideoChunk", {
-      configurable: true,
-      writable: true,
-      value: MockEncodedVideoChunk,
+    // Normal order inserted shuffled: keyframe at 98 followed by partial dirty masks at 99 & 100.
+    // Because 98 is oldest, sorting oldest->newest selects seq=100 as `latest` (`colorFlags=3`)
+    // and preserves `isKeyframe=true` (full-frame reset).
+    map.set(100, {
+      colorFlags: 3,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0100]),
+      isKeyframe: false,
     });
-    Object.defineProperty(globalThis, "VideoDecoder", {
-      configurable: true,
-      writable: true,
-      value: PairedMockVideoDecoder,
+    map.set(98, {
+      colorFlags: 1,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0001]),
+      isKeyframe: true,
     });
+    map.set(99, {
+      colorFlags: 2,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0010]),
+      isKeyframe: false,
+    });
+    const mergedNormal = dec.consumeAccumulatedHybridMaskUpToSeq(100);
+    assert.ok(mergedNormal);
+    assert.equal(mergedNormal.isKeyframe, true);
+    assert.equal(mergedNormal.colorFlags, 3);
+    assert.equal(mergedNormal.dirtyTileBitmap[0], 0b0100);
 
-    try {
-      const sps = [0x67, 0x42, 0xe0, 0x28];
-      const pps = [0x68, 0xce, 0x38, 0x80];
-      const idrMain = [0x65, 0x88, 0x84, 0x21];
-      const idrAux = [0x65, 0x99, 0x01, 0x02];
-      const buildUnit = (nalus: number[][]): number[] => {
-        const out: number[] = [];
-        for (const n of nalus) out.push(0, 0, 0, 1, ...n);
-        return out;
-      };
-      const mainAnnexB = buildUnit([sps, pps, idrMain]);
-      const auxAnnexB = buildUnit([sps, pps, idrAux]);
-      const pktBuf = new ArrayBuffer(20 + 4 + mainAnnexB.length + auxAnnexB.length);
-      const dv = new DataView(pktBuf);
-      dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
-      dv.setUint32(4, 4, true);
-      dv.setUint32(8, 4, true);
-      dv.setUint32(12, 1, true);
-      dv.setUint32(16, 1 | 4, true); // keyframe + yuv444 (0x04)
-      dv.setUint32(20, mainAnnexB.length, true);
-      const u8 = new Uint8Array(pktBuf);
-      u8.set(mainAnnexB, 24);
-      u8.set(auxAnnexB, 24 + mainAnnexB.length);
+    // Pure non-keyframe masks union all dirty bits while retaining newest `colorFlags`.
+    map.set(100, {
+      colorFlags: 7,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0100]),
+      isKeyframe: false,
+    });
+    map.set(98, {
+      colorFlags: 5,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0001]),
+      isKeyframe: false,
+    });
+    map.set(99, {
+      colorFlags: 6,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0010]),
+      isKeyframe: false,
+    });
+    const mergedUnion = dec.consumeAccumulatedHybridMaskUpToSeq(100);
+    assert.ok(mergedUnion);
+    assert.equal(mergedUnion.isKeyframe, false);
+    assert.equal(mergedUnion.colorFlags, 7);
+    assert.equal(mergedUnion.dirtyTileBitmap[0], 0b0111);
 
-      const states: boolean[] = [];
-      let receivedPlanes: { hasAux: boolean; mainY0: number; auxY0: number } | null = null;
-      const decoder = new HardwareH264StreamDecoder(
-        "avc1.42e028",
-        (vf) => vf.close(),
-        () => {},
-        () => {}
-      );
-      decoder.onYuv444StateChange = (active) => states.push(active);
-      decoder.onYuv444Frame = (planes) => {
-        receivedPlanes = {
-          hasAux: planes.aux !== null,
-          mainY0: planes.main.y[0],
-          auxY0: planes.aux ? planes.aux.y[0] : -1,
-        };
-      };
+    // Wrap-around u32 sequence: 0xffffffff (dirty) -> 0 (dirty) -> 1 (keyframe).
+    map.set(1, {
+      colorFlags: 9,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0100]),
+      isKeyframe: true,
+    });
+    map.set(0xffffffff, {
+      colorFlags: 7,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0001]),
+      isKeyframe: false,
+    });
+    map.set(0, {
+      colorFlags: 8,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0010]),
+      isKeyframe: false,
+    });
+    const mergedWrap = dec.consumeAccumulatedHybridMaskUpToSeq(1);
+    assert.ok(mergedWrap);
+    assert.equal(mergedWrap.isKeyframe, true);
+    assert.equal(mergedWrap.colorFlags, 9);
+    assert.equal(mergedWrap.dirtyTileBitmap[0], 0b0100);
 
-      assert.equal(decoder.isLiveYuv444(), false);
-      decoder.decodePacket(pktBuf);
-      assert.equal(instances.length, 2, "expected paired main + aux VideoDecoders");
-
-      // Emit aux slightly before main (out-of-order async completion)
-      const auxHandle = instances[1].emitNv12(200, 111);
-      const mainHandle = instances[0].emitNv12(80, 128);
-      await new Promise((r) => setTimeout(r, 15));
-
-      assert.equal(auxHandle.closed(), true, "aux VideoFrame must be closed immediately");
-      assert.equal(mainHandle.closed(), true, "main VideoFrame must be closed immediately");
-      assert.equal(decoder.isLiveYuv444(), true);
-      assert.deepEqual(states, [true]);
-      assert.deepEqual(receivedPlanes, { hasAux: true, mainY0: 80, auxY0: 200 });
-
-      // Transitioning back to non-444 packet must turn off live YUV444 state
-      decoder.decodePacket(buildAnnexBPacket(2, false, [[0x41, 0x21, 0x22]]));
-      assert.equal(decoder.isLiveYuv444(), false);
-      assert.deepEqual(states, [true, false]);
-
-      decoder.dispose();
-    } finally {
-      if (prevDecoder === undefined) {
-        delete (globalThis as Record<string, unknown>).VideoDecoder;
-      } else {
-        Object.defineProperty(globalThis, "VideoDecoder", {
-          configurable: true,
-          writable: true,
-          value: prevDecoder,
-        });
-      }
-      if (prevChunk === undefined) {
-        delete (globalThis as Record<string, unknown>).EncodedVideoChunk;
-      } else {
-        Object.defineProperty(globalThis, "EncodedVideoChunk", {
-          configurable: true,
-          writable: true,
-          value: prevChunk,
-        });
-      }
-    }
+    dec.dispose();
   });
 });

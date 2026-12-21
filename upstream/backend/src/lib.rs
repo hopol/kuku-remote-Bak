@@ -13,32 +13,56 @@
 
 #[cfg(feature = "role-agent")]
 pub mod agent_host;
+#[cfg(feature = "cloud")]
 pub mod app_sso;
 pub mod autostart;
+pub mod cloud_account;
 pub mod desktop_host;
 pub mod frame_ws;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux;
 pub mod linux_service;
+pub mod mic_uplink;
+pub mod mobile_policy;
 pub mod ops;
 pub mod ota_rollback;
 pub mod ota_updater;
 pub mod pin_vault;
 pub mod piv_auth;
 pub mod port_mapping;
+#[cfg(feature = "cloud")]
 pub mod qr_login;
+pub mod ssh_fallback;
 pub mod thread_guard;
+pub mod totp_ops;
 pub mod ui_port;
 pub mod win_service;
 pub mod win_vdd;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 static GLOBAL_BACKEND_RT_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 static FALLBACK_BACKEND_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) static TEST_CLOUD_LEASE_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+static CLIPBOARD_FILE_SYNC_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns whether explicit clipboard file-URL synchronization is enabled (default `false` so
+/// macOS never triggers Desktop/Documents/Downloads TCC prompts unless the user opts in).
+pub fn is_clipboard_file_sync_enabled() -> bool {
+    CLIPBOARD_FILE_SYNC_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Updates the process-wide opt-in toggle for clipboard file-URL synchronization.
+pub fn set_clipboard_file_sync_enabled(enabled: bool) {
+    CLIPBOARD_FILE_SYNC_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Registers the host application's Tokio runtime handle (Tauri async runtime or `cpui` runtime)
 /// so synchronous or main-thread callbacks in `kuku-remote-backend` can spawn async tasks safely.
@@ -82,12 +106,12 @@ use kuku_proto::{
     AndroidApkFlavor, DeviceMeshLease, EntitlementPolicy, RemoteAppLaunchUri,
     RemoteTargetSummary, TransportPathKind,
 };
-use kuku_remote::{
-    CloudMeshHandle, KrpRemoteClient, load_cloud_session, now_epoch_ms, spawn_cloud_mesh_agent,
-};
+#[cfg(feature = "cloud")]
+use kuku_remote::CloudMeshHandle;
+use kuku_remote::{KrpRemoteClient, now_epoch_ms};
 use serde::{Deserialize, Serialize};
 
-pub use kuku_remote::SavedHostBookmark;
+pub use kuku_remote::{SavedHostBookmark, SavedHostEndpoint, SavedHostEndpointScope};
 
 pub const AUTHORIZED_SESSION_LEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -180,6 +204,8 @@ pub struct BuildFlavorInfo {
     pub policy: EntitlementPolicy,
     #[serde(default)]
     pub is_community_build: bool,
+    #[serde(default)]
+    pub supports_cloud: bool,
     #[serde(default)]
     pub supports_trackpad_gestures: bool,
 }
@@ -297,6 +323,8 @@ pub struct AgentHostStatusView {
     pub headless_virtual_display: bool,
     #[serde(default)]
     pub linux_prefer_drm_capture: bool,
+    #[serde(default = "default_linux_close_portal_on_idle_false")]
+    pub linux_close_portal_on_idle: bool,
     #[serde(default)]
     pub active_controllers: Vec<ActiveControllerSessionView>,
     #[serde(default)]
@@ -340,6 +368,10 @@ pub struct AgentHostStatusView {
     #[serde(default)]
     pub allow_guest_power_control: bool,
     #[serde(default)]
+    pub filesystem_scope: String,
+    #[serde(default)]
+    pub all_files_access_granted: bool,
+    #[serde(default)]
     pub mcp_allowed: bool,
     #[serde(default)]
     pub mcp_allow_terminal_exec: bool,
@@ -359,8 +391,24 @@ pub struct AgentHostStatusView {
     pub trusted_controller_count: usize,
     #[serde(default)]
     pub lan_only_mode: bool,
+    #[serde(default = "ui_pref_default_true")]
+    pub lan_allow_overlay_mesh: bool,
     #[serde(default)]
     pub guard_banner_mode: String,
+    #[serde(default)]
+    pub mobile_guard_overlay_mode: String,
+    #[serde(default = "ui_pref_default_true")]
+    pub sensitive_app_privacy_shield: bool,
+    #[serde(default)]
+    pub allow_mic_uplink: bool,
+    #[serde(default)]
+    pub mic_uplink_supported: bool,
+    #[serde(default)]
+    pub mic_uplink_active: bool,
+    #[serde(default)]
+    pub mic_uplink_muted_by_host: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_uplink_controller_name: Option<String>,
     #[serde(default)]
     pub local_lan_ips: Vec<String>,
     #[serde(default)]
@@ -395,6 +443,61 @@ pub struct AgentHostStatusView {
     pub wol_verified_os_ready: bool,
     #[serde(default)]
     pub require_piv_hardware_controller: bool,
+    #[serde(default)]
+    pub agent_only_mode_enabled: bool,
+    #[serde(default)]
+    pub mobile_self_account_only: bool,
+    #[serde(default)]
+    pub mobile_antifraud_acked: bool,
+    #[serde(default)]
+    pub mobile_antifraud_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_client_country: Option<String>,
+    #[serde(default)]
+    pub host_totp_enabled: bool,
+    #[serde(default)]
+    pub host_totp_mode: kuku_proto::HostTotpMode,
+    #[serde(default)]
+    pub host_totp_pending_setup: bool,
+    #[serde(default)]
+    pub host_totp_recovery_codes_remaining: usize,
+    #[serde(default)]
+    pub require_totp_for_trusted: bool,
+    #[serde(default)]
+    pub require_totp_even_with_piv: bool,
+    #[serde(default = "ui_pref_default_true")]
+    pub allow_host_hybrid_gfx: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostTotpStatusView {
+    pub enabled: bool,
+    pub mode: kuku_proto::HostTotpMode,
+    pub pending_setup: bool,
+    pub recovery_codes_remaining: usize,
+    pub require_totp_for_trusted: bool,
+    pub require_totp_even_with_piv: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostTotpSetupView {
+    pub secret_base32: String,
+    pub otpauth_uri: String,
+    pub digits: u8,
+    pub period: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostTotpConfirmView {
+    pub enabled: bool,
+    pub mode: kuku_proto::HostTotpMode,
+    pub recovery_codes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostTotpRecoveryCodesView {
+    pub recovery_codes: Vec<String>,
+    pub recovery_codes_remaining: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -603,6 +706,12 @@ pub struct SilentUpgradeBackoffState {
     pub udp_rebind_failures: u32,
 }
 
+pub use kuku_remote::mobile_antifraud::{
+    MobileAntiFraudQuizOptionView, MobileAntiFraudQuizSubmitView, MobileAntiFraudQuizView,
+    MobileAntiFraudStepAdvanceView, MobileAntiFraudWarningView,
+    MobileHostAntiFraudChallengeState, MobileHostAntiFraudChallengeView,
+};
+
 pub struct RemoteAppState {
     pub data_dir: PathBuf,
     pub device_id: String,
@@ -614,6 +723,8 @@ pub struct RemoteAppState {
     pub active_window_streams: Mutex<HashMap<String, String>>,
     pub window_display_slots: Mutex<HashMap<(String, String), WindowDisplaySlotBinding>>,
     pub created_virtual_displays: Mutex<HashMap<String, Vec<String>>>,
+    pub device_route_overrides:
+        RwLock<HashMap<String, kuku_remote::p2p_config::ConnectionRouteMode>>,
     pub last_net_reset_nic_hash: std::sync::atomic::AtomicU64,
     pub frame_ws_port: std::sync::atomic::AtomicU16,
     pub frame_ws_tickets: frame_ws::FrameWsTicketStore,
@@ -621,27 +732,29 @@ pub struct RemoteAppState {
     pub mcp_http_port: std::sync::atomic::AtomicU16,
     pub mcp_engine: Mutex<Option<Arc<kuku_remote::McpAdapterEngine>>>,
     pub bookmarks: RwLock<Vec<SavedHostBookmark>>,
+    pub discovered_lan_hosts: RwLock<HashMap<String, String>>,
     pub authorized_leases: RwLock<HashMap<String, AuthorizedSessionLease>>,
     pub pending_auth_sealed_pins: Mutex<HashMap<String, (String, u64)>>,
     pub handoff_grace: Mutex<HashMap<String, HostHandoffGraceEntry>>,
     pub recently_kicked_hosts: Mutex<HashMap<String, (std::time::Instant, String)>>,
     pub startup_handoff_armed: std::sync::atomic::AtomicBool,
     pub account: RwLock<AccountSessionView>,
-    pub cloud_handle: Mutex<Option<CloudMeshHandle>>,
-    pub cloud_handle_gen: std::sync::atomic::AtomicU64,
-    pub qr_challenge: Arc<Mutex<Option<qr_login::ActiveDesktopQrChallenge>>>,
+    pub cloud: cloud_account::CloudRuntimeState,
     pub standby_sh_config: RwLock<Option<kuku_remote::StandbySelfHostedConfig>>,
     pub standby_sh_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    pub standby_sh_telemetry: Arc<RwLock<kuku_remote::SelfHostedStandbyLiveState>>,
     pub self_hosted_relays: RwLock<Vec<kuku_proto::SelfHostedRelayNode>>,
     pub network_proxy: RwLock<kuku_remote::system_proxy::NetworkProxySettings>,
     pub ui_preferences: RwLock<UiPreferencesView>,
     pub pending_launch: Mutex<Option<RemoteAppLaunchUri>>,
     pub pending_packages: Mutex<Vec<String>>,
-    #[allow(clippy::type_complexity)]
-    pub cached_update_check:
-        RwLock<Option<(String, String, kuku_remote::AppUpdateCheckView, std::time::Instant)>>,
+    pub mobile_host_antifraud_challenge: Mutex<Option<MobileHostAntiFraudChallengeState>>,
     pub port_mapping: Arc<port_mapping::PortMappingCoordinator>,
     pub piv: Arc<piv_auth::PivSessionController>,
+    pub local_ssh_fallbacks: RwLock<BTreeMap<String, kuku_remote::DeviceSshFallbackConfig>>,
+    pub cloud_ssh_fallbacks: RwLock<BTreeMap<String, kuku_remote::DeviceSshFallbackConfig>>,
+    #[cfg(feature = "ssh-fallback")]
+    pub ssh_sessions: Arc<kuku_remote::SshFallbackSessionManager>,
     pub ui_port: RwLock<Arc<dyn ui_port::UiPort>>,
     #[cfg(feature = "role-agent")]
     pub agent_backend: Arc<agent_host::LocalAgentHostBackend>,
@@ -660,15 +773,70 @@ impl RemoteAppState {
             *g = port;
         }
     }
-    pub fn replace_cloud_handle(&self, next: Option<CloudMeshHandle>) {
-        if let Ok(mut ch) = self.cloud_handle.lock() {
-            if let Some(prev) = ch.take() {
-                prev.shutdown();
-            }
-            *ch = next;
-            self.cloud_handle_gen
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+    pub fn set_device_route_override(
+        &self,
+        host_id: &str,
+        mode: Option<kuku_remote::p2p_config::ConnectionRouteMode>,
+    ) {
+        let clean = host_id.trim();
+        if clean.is_empty() {
+            return;
         }
+        if let Ok(mut g) = self.device_route_overrides.write() {
+            match mode {
+                Some(m) => {
+                    g.insert(clean.to_owned(), m);
+                }
+                None => {
+                    g.remove(clean);
+                }
+            }
+        }
+    }
+
+    pub fn device_route_override(
+        &self,
+        host_id: &str,
+    ) -> Option<kuku_remote::p2p_config::ConnectionRouteMode> {
+        let clean = host_id.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        self.device_route_overrides
+            .read()
+            .ok()
+            .and_then(|g| g.get(clean).copied())
+    }
+
+    pub fn is_lan_only_mode(&self) -> bool {
+        #[cfg(feature = "role-agent")]
+        {
+            self.agent_backend.is_lan_only_mode()
+        }
+        #[cfg(not(feature = "role-agent"))]
+        {
+            false
+        }
+    }
+
+    pub fn is_lan_allow_overlay_mesh(&self) -> bool {
+        #[cfg(feature = "role-agent")]
+        {
+            self.agent_backend.is_lan_allow_overlay_mesh()
+        }
+        #[cfg(not(feature = "role-agent"))]
+        {
+            true
+        }
+    }
+    pub fn shutdown_cloud(&self) {
+        self.cloud.shutdown();
+    }
+
+    #[cfg(feature = "cloud")]
+    pub fn replace_cloud_handle(&self, next: Option<CloudMeshHandle>) {
+        self.cloud.replace_handle(next);
     }
 
     pub fn connect_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1250,7 +1418,7 @@ impl RemoteAppState {
         host_id: &str,
         client: &KrpRemoteClient,
     ) -> bool {
-        if !client.list_local_port_forwards().is_empty() {
+        if client.has_disruptive_live_workloads() || !client.list_local_port_forwards().is_empty() {
             return true;
         }
         self.mcp_engine
@@ -1466,6 +1634,52 @@ impl RemoteAppState {
         Ok((payload, active_title, active_host_id))
     }
 
+    pub fn add_stage_tab_in_state(
+        &self,
+        window_label: &str,
+        host_id: &str,
+        target_id: &str,
+        title: Option<&str>,
+        focus_seq: u64,
+    ) -> Result<(StageWindowTabsPayload, String), String> {
+        let mut wins = self
+            .standalone_windows
+            .lock()
+            .map_err(|_| "standalone window lock poisoned".to_owned())?;
+        let entry = wins
+            .get_mut(window_label)
+            .ok_or_else(|| format!("stage window '{window_label}' not found"))?;
+        let clean_tid = target_id.trim();
+        let clean_title = title.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(existing_idx) = entry
+            .tabs
+            .iter()
+            .position(|t| t.host_id == host_id && t.target_id == clean_tid)
+        {
+            if let Some(next_t) = clean_title {
+                entry.tabs[existing_idx].title = next_t.to_owned();
+            }
+            entry.active_index = existing_idx;
+        } else {
+            entry.tabs.push(StageTabEntry {
+                host_id: host_id.to_owned(),
+                target_id: clean_tid.to_owned(),
+                title: clean_title.unwrap_or(host_id).to_owned(),
+            });
+            entry.active_index = entry.tabs.len() - 1;
+        }
+        entry.sync_active_fields();
+        if focus_seq > 0 {
+            entry.last_focused_seq = focus_seq;
+        }
+        let payload = entry.to_tabs_payload(window_label);
+        let active_title = entry
+            .active_tab()
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        Ok((payload, active_title))
+    }
+
     pub fn update_stage_tab_target_in_state(
         &self,
         window_label: &str,
@@ -1498,11 +1712,25 @@ impl RemoteAppState {
                 .ok_or_else(|| {
                     format!("tab for host '{host_id}' not found in '{window_label}'")
                 })?;
-            if !clean_tid.is_empty() {
-                entry.tabs[idx].target_id = clean_tid.to_owned();
-            }
-            if let Some(next_t) = clean_title {
-                entry.tabs[idx].title = next_t.to_owned();
+            // Avoid duplicate `(host_id, target_id)` tabs in the same window (#66).
+            if !clean_tid.is_empty()
+                && let Some(dup_idx) = entry
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .position(|(i, t)| i != idx && t.host_id == host_id && t.target_id == clean_tid)
+            {
+                entry.active_index = dup_idx;
+                if let Some(next_t) = clean_title {
+                    entry.tabs[dup_idx].title = next_t.to_owned();
+                }
+            } else {
+                if !clean_tid.is_empty() {
+                    entry.tabs[idx].target_id = clean_tid.to_owned();
+                }
+                if let Some(next_t) = clean_title {
+                    entry.tabs[idx].title = next_t.to_owned();
+                }
             }
         }
         entry.sync_active_fields();
@@ -1868,12 +2096,16 @@ impl RemoteAppState {
         } else {
             load_bookmarks(&data_dir)
         };
+        let local_ssh_fallbacks = if portable_mode || piv_locked_boot {
+            BTreeMap::new()
+        } else {
+            kuku_remote::load_local_ssh_fallbacks(&data_dir)
+        };
         let mut account = if portable_mode || piv_locked_boot {
             AccountSessionView::default()
         } else {
             load_account(&data_dir)
         };
-        let mut cloud_handle = None;
 
         #[cfg(feature = "role-agent")]
         let agent_backend = Arc::new(agent_host::LocalAgentHostBackend::new(
@@ -1887,6 +2119,8 @@ impl RemoteAppState {
             data_dir.join("staging"),
             account.lease.as_ref().map(|l| l.user_id.clone()),
         ));
+        #[cfg(feature = "role-agent")]
+        agent_host::register_desktop_host_backend(&agent_backend);
         #[cfg(feature = "role-agent")]
         let startup_handoff_armed = if portable_mode || piv_locked_boot {
             false
@@ -1911,138 +2145,97 @@ impl RemoteAppState {
             }
         };
 
-        let ui_prefs_boot = load_ui_preferences(&data_dir);
+        let mut ui_prefs_boot = load_ui_preferences(&data_dir);
         apply_ui_preferences_runtime(&ui_prefs_boot);
-        let self_hosted_relays = if portable_mode || piv_locked_boot {
+        let mut self_hosted_relays = if portable_mode || piv_locked_boot {
             Vec::new()
         } else {
             kuku_remote::load_self_hosted_relays(&data_dir)
         };
-        let standby_sh_config = if portable_mode || piv_locked_boot {
+        let legacy_standby = if portable_mode || piv_locked_boot {
             None
         } else {
             kuku_remote::load_standby_self_hosted(&data_dir)
+        };
+        if let Some(legacy) = legacy_standby {
+            if let Ok(clean_ws) = kuku_proto::normalize_private_node_ws_url(&legacy.ws_url) {
+                let now_ms = kuku_remote::now_epoch_ms();
+                let matched_id = if let Some(existing) = self_hosted_relays
+                    .iter_mut()
+                    .find(|n| n.ws_url.trim_end_matches('/') == clean_ws.trim_end_matches('/'))
+                {
+                    if existing
+                        .access_token
+                        .as_deref()
+                        .is_none_or(|t| t.trim().is_empty())
+                        && legacy
+                            .access_token
+                            .as_deref()
+                            .is_some_and(|t| !t.trim().is_empty())
+                    {
+                        existing.access_token = legacy.access_token.clone();
+                        existing.updated_at_ms = existing.updated_at_ms.max(now_ms);
+                    }
+                    existing.id.clone()
+                } else {
+                    let new_id = format!("sh-{}", uuid::Uuid::new_v4().simple());
+                    self_hosted_relays.push(kuku_proto::SelfHostedRelayNode {
+                        id: new_id.clone(),
+                        name: "Self-Hosted Relay".to_owned(),
+                        ws_url: clean_ws,
+                        access_token: legacy.access_token.clone(),
+                        server_pubkey_hex: legacy.server_pubkey_hex.clone(),
+                        connection_mode: legacy.connection_mode.clone(),
+                        link_mode: None,
+                        updated_at_ms: now_ms,
+                    });
+                    new_id
+                };
+                let _ = kuku_remote::save_self_hosted_relays(&data_dir, &self_hosted_relays);
+                if ui_prefs_boot.preferred_self_hosted_relay_id.is_none()
+                    || ui_prefs_boot.preferred_self_hosted_relay_id.as_deref()
+                        == Some("private-cloud")
+                {
+                    ui_prefs_boot.preferred_self_hosted_relay_id = Some(matched_id.clone());
+                    let _ = save_ui_preferences_patch(
+                        &data_dir,
+                        &UiPreferencesPatch {
+                            preferred_self_hosted_relay_id: Some(&matched_id),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            kuku_remote::clear_standby_self_hosted(&data_dir);
+        }
+        let standby_sh_config = if portable_mode || piv_locked_boot {
+            None
+        } else {
+            crate::ops::resolve_preferred_self_hosted_relay_from_parts(
+                &self_hosted_relays,
+                None,
+                ui_prefs_boot.preferred_self_hosted_relay_id.as_deref(),
+                None,
+            )
+            .and_then(|n| crate::ops::relay_node_to_standby_cfg(&n, &device_id))
         };
         let _has_self_hosted = standby_sh_config.is_some() || !self_hosted_relays.is_empty();
         #[cfg(feature = "role-agent")]
         agent_backend.set_self_hosted_enforced(_has_self_hosted);
         let standby_sh_shutdown = None;
 
-        // Temporary & PivPortable device sessions MUST never survive an app close / restart in plaintext!
-        if account.trust_mode == "temporary"
-            || account.trust_mode == "piv_portable"
-            || piv_locked_boot
-            || portable_mode
-        {
-            kuku_remote::clear_cloud_session(&data_dir);
-            account = AccountSessionView::default();
-            if !portable_mode {
-                save_account(&data_dir, &account);
-            }
-        }
-
-        if !piv_locked_boot
-            && !portable_mode
-            && let Some(persisted) = load_cloud_session(&data_dir)
-        {
-            let refresh_opt = Some(persisted.refresh_token.clone()).filter(|s| !s.is_empty());
-            if persisted.lease.is_valid_at(now_epoch_ms()) {
-                account.signed_in = true;
-                account.email = Some(persisted.lease.email.clone());
-                account.cloud_url = Some(persisted.cloud_base_url.clone());
-                account.device_id = device_id.clone();
-                account.access_token = Some(persisted.access_token.clone());
-                account.refresh_token = refresh_opt;
-                account.policy = persisted.lease.policy.clone();
-                if account.policy.plan_id == "pioneer_free" {
-                    let latest = EntitlementPolicy::pioneer_free();
-                    account.policy.max_wan_fps = account.policy.max_wan_fps.max(latest.max_wan_fps);
-                    account.policy.max_stream_bitrate_kbps = account
-                        .policy
-                        .max_stream_bitrate_kbps
-                        .max(latest.max_stream_bitrate_kbps);
-                    account.policy.relay_rate_limit_kbps = account
-                        .policy
-                        .relay_rate_limit_kbps
-                        .max(latest.relay_rate_limit_kbps);
-                }
-                account.lease = Some(persisted.lease.clone());
-
-                #[cfg(feature = "role-agent")]
-                agent_backend.set_bound_user_id(Some(persisted.lease.user_id.clone()));
-
-                // Local host mode is OFF by default on startup (anti-spy safety): register in
-                // controller-only mode until the user completes required OS permissions and
-                // explicitly enables local host mode in Security Center.
-                let (wol_enabled, wol_macs, wol_broadcast_addrs) = {
-                    #[cfg(feature = "role-agent")]
-                    {
-                        agent_backend.wol_registration_tuple()
-                    }
-                    #[cfg(not(feature = "role-agent"))]
-                    {
-                        (false, Vec::new(), Vec::new())
-                    }
-                };
-                let reg = kuku_proto::MeshDeviceRegistration {
-                    device_id: device_id.clone(),
-                    display_name: resolve_local_device_name(&data_dir),
-                    os_platform: current_os_label().to_owned(),
-                    node_kind: crate::ops::current_node_kind(),
-                    apk_flavor: Some(active_apk_flavor()),
-                    public_key_hex: device_pubkey_hex.clone(),
-                    krp_port: 0,
-                    lan_addrs: Vec::new(),
-                    wan_addrs: Vec::new(),
-                    wol_enabled,
-                    wol_macs,
-                    wol_broadcast_addrs,
-                    requires_pin: {
-                        #[cfg(feature = "role-agent")]
-                        {
-                            agent_backend.requires_pin()
-                        }
-                        #[cfg(not(feature = "role-agent"))]
-                        {
-                            false
-                        }
-                    },
-                    targets: Vec::new(),
-                    ext: kuku_proto::KrpExtBag::new(),
-                };
-                #[cfg(feature = "role-agent")]
-                let lan_only_boot = agent_backend.is_lan_only_mode();
-                #[cfg(not(feature = "role-agent"))]
-                let lan_only_boot = false;
-                if publish_cloud_mesh && !defer_controller_cloud_mesh && !lan_only_boot {
-                    cloud_handle = Some(spawn_cloud_mesh_agent(
-                        persisted.cloud_base_url,
-                        persisted.access_token,
-                        reg,
-                        account.policy.clone(),
-                        None,
-                    ));
-                }
-            } else if refresh_opt.is_some() {
-                // Keep URL + refresh_token so client can refresh expired lease automatically.
-                account.signed_in = false;
-                account.email = Some(persisted.lease.email.clone());
-                account.cloud_url = Some(persisted.cloud_base_url.clone());
-                account.device_id = device_id.clone();
-                account.refresh_token = refresh_opt;
-            }
-        }
-
-        #[cfg(feature = "role-agent")]
-        if account.lease.is_none()
-            && let Some(ref sh_cfg) = standby_sh_config {
-                let key = sh_cfg.access_token.as_deref().map(str::trim).unwrap_or("");
-                if !key.is_empty() {
-                    agent_backend.set_bound_user_id(Some(kuku_proto::private_node_scope_id(Some(key))));
-                }
-            }
-
-        let initial_cloud_handle_gen = u64::from(cloud_handle.is_some());
+        let cloud = cloud_account::boot_cloud_runtime(
+            &data_dir,
+            &device_id,
+            &device_pubkey_hex,
+            portable_mode,
+            piv_locked_boot,
+            publish_cloud_mesh,
+            defer_controller_cloud_mesh,
+            &mut account,
+            #[cfg(feature = "role-agent")]
+            &agent_backend,
+        );
         let clients = Arc::new(Mutex::new(HashMap::new()));
         let port_mapping = Arc::new(port_mapping::PortMappingCoordinator::load_with_clients(
             &data_dir,
@@ -2059,6 +2252,7 @@ impl RemoteAppState {
             active_window_streams: Mutex::new(HashMap::new()),
             window_display_slots: Mutex::new(HashMap::new()),
             created_virtual_displays: Mutex::new(HashMap::new()),
+            device_route_overrides: RwLock::new(HashMap::new()),
             last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(
                 crate::ops::compute_local_nic_hash_uncached(),
             ),
@@ -2068,25 +2262,31 @@ impl RemoteAppState {
             mcp_http_port: std::sync::atomic::AtomicU16::new(0),
             mcp_engine: Mutex::new(None),
             bookmarks: RwLock::new(bookmarks),
+            discovered_lan_hosts: RwLock::new(HashMap::new()),
             authorized_leases: RwLock::new(HashMap::new()),
             pending_auth_sealed_pins: Mutex::new(HashMap::new()),
             handoff_grace: Mutex::new(HashMap::new()),
             recently_kicked_hosts: Mutex::new(HashMap::new()),
             startup_handoff_armed: std::sync::atomic::AtomicBool::new(startup_handoff_armed),
             account: RwLock::new(account),
-            cloud_handle: Mutex::new(cloud_handle),
-            cloud_handle_gen: std::sync::atomic::AtomicU64::new(initial_cloud_handle_gen),
-            qr_challenge: Arc::new(Mutex::new(None)),
+            cloud,
             standby_sh_config: RwLock::new(standby_sh_config),
             standby_sh_shutdown: Mutex::new(standby_sh_shutdown),
+            standby_sh_telemetry: Arc::new(RwLock::new(
+                kuku_remote::SelfHostedStandbyLiveState::default(),
+            )),
             self_hosted_relays: RwLock::new(self_hosted_relays),
             network_proxy: RwLock::new(boot_proxy_settings),
             ui_preferences: RwLock::new(ui_prefs_boot),
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
-            cached_update_check: RwLock::new(None),
+            mobile_host_antifraud_challenge: Mutex::new(None),
             port_mapping,
             piv,
+            local_ssh_fallbacks: RwLock::new(local_ssh_fallbacks),
+            cloud_ssh_fallbacks: RwLock::new(BTreeMap::new()),
+            #[cfg(feature = "ssh-fallback")]
+            ssh_sessions: Arc::new(kuku_remote::SshFallbackSessionManager::new()),
             ui_port: RwLock::new(Arc::new(ui_port::NoopUiPort)),
             #[cfg(feature = "role-agent")]
             agent_backend,
@@ -2290,28 +2490,19 @@ pub fn persist_bookmarks_in_state(state: &RemoteAppState) -> Result<(), String> 
 }
 
 pub fn load_account(data_dir: &Path) -> AccountSessionView {
-    kuku_remote::init_cloud_authority_cache_dir(data_dir);
-    let acc: AccountSessionView = fs::read_to_string(data_dir.join("account.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    kuku_remote::set_active_cloud_lease(acc.lease.clone());
-    acc
+    cloud_account::load_persisted_account(data_dir)
 }
 
 pub fn save_account(data_dir: &Path, acc: &AccountSessionView) {
-    kuku_remote::init_cloud_authority_cache_dir(data_dir);
-    kuku_remote::set_active_cloud_lease(acc.lease.clone());
-    if kuku_remote::portable::is_portable_mode() || acc.trust_mode == "piv_portable" {
-        return;
-    }
-    if let Ok(json) = serde_json::to_string_pretty(acc) {
-        let _ = fs::write(data_dir.join("account.json"), json);
-    }
+    cloud_account::save_persisted_account(data_dir, acc);
 }
 
 fn ui_pref_default_true() -> bool {
     true
+}
+
+fn default_linux_close_portal_on_idle_false() -> bool {
+    false
 }
 
 fn ui_pref_default_boss_shortcut() -> String {
@@ -2338,6 +2529,16 @@ fn ui_pref_default_host_min_direct_encryption_mode() -> String {
     "none".to_owned()
 }
 
+pub const DEFAULT_HYBRID_GFX_MAX_PATCH_KBPS: u32 = 12_000;
+
+fn ui_pref_default_hybrid_max_patch_kbps() -> u32 {
+    DEFAULT_HYBRID_GFX_MAX_PATCH_KBPS
+}
+
+fn sanitize_hybrid_max_patch_kbps(raw: u32) -> u32 {
+    raw.clamp(512, 80_000)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiPreferencesView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2346,7 +2547,7 @@ pub struct UiPreferencesView {
     pub theme: Option<String>,
     #[serde(default)]
     pub prefer_official_relay_only: bool,
-    #[serde(default = "ui_pref_default_true")]
+    #[serde(default)]
     pub keep_connection_on_stage_exit: bool,
     #[serde(default = "ui_pref_default_true")]
     pub mobile_auto_pip_on_background: bool,
@@ -2380,6 +2581,14 @@ pub struct UiPreferencesView {
     pub host_min_direct_encryption_mode: String,
     #[serde(default)]
     pub lite_hide_to_tray: bool,
+    #[serde(default)]
+    pub hide_dock_when_in_tray: bool,
+    #[serde(default)]
+    pub clipboard_file_sync_enabled: bool,
+    #[serde(default)]
+    pub experimental_hybrid_gfx: bool,
+    #[serde(default = "ui_pref_default_hybrid_max_patch_kbps")]
+    pub hybrid_gfx_max_patch_kbps: u32,
 }
 
 impl Default for UiPreferencesView {
@@ -2388,7 +2597,7 @@ impl Default for UiPreferencesView {
             language: None,
             theme: None,
             prefer_official_relay_only: false,
-            keep_connection_on_stage_exit: true,
+            keep_connection_on_stage_exit: false,
             mobile_auto_pip_on_background: true,
             preferred_self_hosted_relay_id: None,
             preferred_official_relay_id: None,
@@ -2405,6 +2614,10 @@ impl Default for UiPreferencesView {
             allow_wan_p2p_unencrypted: false,
             host_min_direct_encryption_mode: ui_pref_default_host_min_direct_encryption_mode(),
             lite_hide_to_tray: false,
+            hide_dock_when_in_tray: false,
+            clipboard_file_sync_enabled: false,
+            experimental_hybrid_gfx: false,
+            hybrid_gfx_max_patch_kbps: DEFAULT_HYBRID_GFX_MAX_PATCH_KBPS,
         }
     }
 }
@@ -2431,6 +2644,10 @@ pub struct UiPreferencesPatch<'a> {
     pub allow_wan_p2p_unencrypted: Option<bool>,
     pub host_min_direct_encryption_mode: Option<&'a str>,
     pub lite_hide_to_tray: Option<bool>,
+    pub hide_dock_when_in_tray: Option<bool>,
+    pub clipboard_file_sync_enabled: Option<bool>,
+    pub experimental_hybrid_gfx: Option<bool>,
+    pub hybrid_gfx_max_patch_kbps: Option<u32>,
 }
 
 pub fn sanitize_pref_token(raw: &str) -> Option<String> {
@@ -2491,7 +2708,43 @@ pub fn persist_portable_public_ui_prefs(data_dir: &Path, prefs: &UiPreferencesVi
     }
 }
 
+#[cfg(test)]
+static UI_PREF_RUNTIME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+std::thread_local! {
+    static HOLDING_UI_PREF_RUNTIME_TEST_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct UiPrefRuntimeTestGuard {
+    guard: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[cfg(test)]
+impl Drop for UiPrefRuntimeTestGuard {
+    fn drop(&mut self) {
+        HOLDING_UI_PREF_RUNTIME_TEST_LOCK.with(|c| c.set(false));
+        drop(self.guard.take());
+    }
+}
+
+#[cfg(test)]
+fn lock_ui_pref_runtime_for_test() -> UiPrefRuntimeTestGuard {
+    let g = UI_PREF_RUNTIME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    HOLDING_UI_PREF_RUNTIME_TEST_LOCK.with(|c| c.set(true));
+    UiPrefRuntimeTestGuard { guard: Some(g) }
+}
+
 pub fn apply_ui_preferences_runtime(prefs: &UiPreferencesView) {
+    #[cfg(test)]
+    let _test_guard = (!HOLDING_UI_PREF_RUNTIME_TEST_LOCK.with(|c| c.get())).then(|| {
+        UI_PREF_RUNTIME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    });
     kuku_remote::set_prefer_official_relay_only(prefs.prefer_official_relay_only);
     kuku_remote::p2p_config::apply_transport_prefs(
         Some(&prefs.connection_route_mode),
@@ -2503,6 +2756,7 @@ pub fn apply_ui_preferences_runtime(prefs: &UiPreferencesView) {
         Some(prefs.allow_wan_p2p_unencrypted),
         Some(&prefs.host_min_direct_encryption_mode),
     );
+    set_clipboard_file_sync_enabled(prefs.clipboard_file_sync_enabled);
 }
 
 pub fn apply_prefs_v2_to_ui_prefs(
@@ -2593,6 +2847,27 @@ pub fn apply_prefs_v2_to_ui_prefs(
     if let Some(v) = f.get("lite_hide_to_tray").and_then(|x| x.value.as_bool()) {
         prefs.lite_hide_to_tray = v;
     }
+    if let Some(v) = f.get("hide_dock_when_in_tray").and_then(|x| x.value.as_bool()) {
+        prefs.hide_dock_when_in_tray = v;
+    }
+    if let Some(v) = f
+        .get("clipboard_file_sync_enabled")
+        .and_then(|x| x.value.as_bool())
+    {
+        prefs.clipboard_file_sync_enabled = v;
+    }
+    if let Some(v) = f
+        .get("experimental_hybrid_gfx")
+        .and_then(|x| x.value.as_bool())
+    {
+        prefs.experimental_hybrid_gfx = v;
+    }
+    if let Some(v) = f
+        .get("hybrid_gfx_max_patch_kbps")
+        .and_then(|x| x.value.as_u64())
+    {
+        prefs.hybrid_gfx_max_patch_kbps = sanitize_hybrid_max_patch_kbps(v.min(u32::MAX as u64) as u32);
+    }
     apply_ui_preferences_runtime(prefs);
 }
 
@@ -2679,6 +2954,18 @@ pub fn apply_ui_preferences_patch(
     }
     if let Some(hide_to_tray) = patch.lite_hide_to_tray {
         prefs.lite_hide_to_tray = hide_to_tray;
+    }
+    if let Some(hide_dock) = patch.hide_dock_when_in_tray {
+        prefs.hide_dock_when_in_tray = hide_dock;
+    }
+    if let Some(clip_files) = patch.clipboard_file_sync_enabled {
+        prefs.clipboard_file_sync_enabled = clip_files;
+    }
+    if let Some(exp_hybrid) = patch.experimental_hybrid_gfx {
+        prefs.experimental_hybrid_gfx = exp_hybrid;
+    }
+    if let Some(max_kbps) = patch.hybrid_gfx_max_patch_kbps {
+        prefs.hybrid_gfx_max_patch_kbps = sanitize_hybrid_max_patch_kbps(max_kbps);
     }
     apply_ui_preferences_runtime(prefs);
 }
@@ -2782,6 +3069,7 @@ pub fn is_stage_remote_window_label(label: &str) -> bool {
 /// process was launched as a headless helper and should exit immediately.
 pub fn run_early_headless_cli_if_needed() -> Option<i32> {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
+    kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -2887,7 +3175,6 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
             return Some(code);
         }
         if raw_args.iter().any(|a| a == "--loginwindow-agent") {
-            desktop_host::init_process_dpi_awareness();
             win_service::run_headless_loginwindow_agent();
             return Some(0);
         }
@@ -2965,6 +3252,7 @@ mod tests {
 
     #[test]
     fn preferred_official_relay_id_persists_clears_and_deserializes_legacy_json() {
+        let _guard = super::lock_ui_pref_runtime_for_test();
         let dir = std::env::temp_dir().join(format!(
             "kuku-backend-official-relay-pref-{}",
             uuid::Uuid::new_v4().simple()
@@ -3035,6 +3323,276 @@ mod tests {
             },
         );
         assert_eq!(cleared_auto.preferred_official_relay_id, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hide_dock_when_in_tray_defaults_false_and_round_trips_via_patch_and_prefs_v2() {
+        let _guard = super::lock_ui_pref_runtime_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-hide-dock-pref-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let default_prefs = UiPreferencesView::default();
+        assert!(!default_prefs.hide_dock_when_in_tray);
+
+        // Legacy JSON omitting `hide_dock_when_in_tray` defaults to `false`
+        fs::write(
+            dir.join("ui_preferences.json"),
+            serde_json::json!({ "language": "zh" }).to_string(),
+        )
+        .expect("write legacy ui_preferences.json");
+        let loaded_legacy = load_ui_preferences(&dir);
+        assert!(!loaded_legacy.hide_dock_when_in_tray);
+
+        // Persist `true` via patch and reload from disk
+        let saved_on = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                hide_dock_when_in_tray: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(saved_on.hide_dock_when_in_tray);
+        assert!(load_ui_preferences(&dir).hide_dock_when_in_tray);
+
+        // Persist `false` via patch and verify PrefsV2 round-trip
+        let saved_off = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                hide_dock_when_in_tray: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!saved_off.hide_dock_when_in_tray);
+        assert!(!load_ui_preferences(&dir).hide_dock_when_in_tray);
+
+        let mut prefs_v2 = kuku_proto::SyncPrefsV2Payload::default();
+        prefs_v2.fields.insert(
+            "hide_dock_when_in_tray".to_owned(),
+            kuku_proto::SyncPrefField {
+                value: serde_json::json!(true),
+                updated_at_ms: 100,
+                rev: 1,
+            },
+        );
+        let mut from_v2 = UiPreferencesView::default();
+        apply_prefs_v2_to_ui_prefs(&mut from_v2, &prefs_v2);
+        assert!(from_v2.hide_dock_when_in_tray);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_file_sync_enabled_defaults_false_and_toggles_runtime_flag() {
+        let _guard = super::lock_ui_pref_runtime_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-clip-file-sync-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let default_prefs = UiPreferencesView::default();
+        assert!(!default_prefs.clipboard_file_sync_enabled);
+        apply_ui_preferences_runtime(&default_prefs);
+        assert!(!is_clipboard_file_sync_enabled());
+
+        // Legacy JSON omitting `clipboard_file_sync_enabled` defaults to `false`
+        fs::write(
+            dir.join("ui_preferences.json"),
+            serde_json::json!({ "language": "en" }).to_string(),
+        )
+        .expect("write legacy ui_preferences.json");
+        let loaded_legacy = load_ui_preferences(&dir);
+        assert!(!loaded_legacy.clipboard_file_sync_enabled);
+
+        let saved_on = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                clipboard_file_sync_enabled: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(saved_on.clipboard_file_sync_enabled);
+        assert!(load_ui_preferences(&dir).clipboard_file_sync_enabled);
+        assert!(is_clipboard_file_sync_enabled());
+
+        let saved_off = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                clipboard_file_sync_enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!saved_off.clipboard_file_sync_enabled);
+        assert!(!load_ui_preferences(&dir).clipboard_file_sync_enabled);
+        assert!(!is_clipboard_file_sync_enabled());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_connection_on_stage_exit_defaults_false_and_persists_explicit_toggle() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-keep-conn-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        assert!(!UiPreferencesView::default().keep_connection_on_stage_exit);
+
+        fs::write(
+            dir.join("ui_preferences.json"),
+            serde_json::json!({ "language": "zh-CN" }).to_string(),
+        )
+        .expect("write legacy ui_preferences.json");
+        assert!(!load_ui_preferences(&dir).keep_connection_on_stage_exit);
+
+        let saved_on = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                keep_connection_on_stage_exit: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(saved_on.keep_connection_on_stage_exit);
+        assert!(load_ui_preferences(&dir).keep_connection_on_stage_exit);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_stage_tab_supports_same_host_multi_display_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-stage-tab-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let state = RemoteAppState::with_data_dir(dir.clone());
+        {
+            let mut wins = state.standalone_windows.lock().unwrap();
+            wins.insert(
+                "remote-1".to_owned(),
+                StandaloneWindowBinding {
+                    slot_key: "remote-1".to_owned(),
+                    host_id: "host-a".to_owned(),
+                    target_id: "display-0".to_owned(),
+                    tabs: vec![StageTabEntry {
+                        host_id: "host-a".to_owned(),
+                        target_id: "display-0".to_owned(),
+                        title: "Host A · Display 1".to_owned(),
+                    }],
+                    active_index: 0,
+                    building: false,
+                    dedicated_slot: false,
+                    last_focused_seq: 1,
+                },
+            );
+        }
+
+        // Add Display 2 of same host -> 2 tabs, active_index = 1
+        let (p1, _) = state
+            .add_stage_tab_in_state("remote-1", "host-a", "display-1", Some("Host A · Display 2"), 2)
+            .expect("add display-1");
+        assert_eq!(p1.tabs.len(), 2);
+        assert_eq!(p1.active_index, 1);
+        assert_eq!(p1.tabs[p1.active_index].target_id, "display-1");
+
+        // Re-adding existing (host-a, display-0) activates tab 0 without duplicating
+        let (p2, _) = state
+            .add_stage_tab_in_state("remote-1", "host-a", "display-0", None, 3)
+            .expect("focus existing display-0");
+        assert_eq!(p2.tabs.len(), 2);
+        assert_eq!(p2.active_index, 0);
+
+        // Switching active tab 0 to display-1 (already open in tab 1) activates tab 1 instead of duplicating
+        let (p3, _) = state
+            .update_stage_tab_target_in_state("remote-1", "host-a", "display-1", None)
+            .expect("switch to existing display-1");
+        assert_eq!(p3.tabs.len(), 2);
+        assert_eq!(p3.active_index, 1);
+
+        // Removing Display 2 keeps Display 1 open with remaining_has_same_host == true
+        let removed = state
+            .remove_stage_tab_in_state("remote-1", "host-a", Some("display-1"))
+            .expect("remove display-1")
+            .expect("removed outcome");
+        assert_eq!(removed.remaining_count, 1);
+        assert!(removed.remaining_has_same_host);
+        let (next_payload, next_title, next_host) =
+            removed.next_payload.expect("next payload");
+        assert_eq!(next_title, "Host A · Display 1");
+        assert_eq!(next_host, "host-a");
+        assert_eq!(next_payload.tabs.len(), 1);
+        assert_eq!(next_payload.tabs[0].target_id, "display-0");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_gfx_ui_prefs_default_off_persist_and_round_trip_prefs_v2() {
+        let _guard = super::lock_ui_pref_runtime_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-hybrid-gfx-pref-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let defaults = UiPreferencesView::default();
+        assert!(!defaults.experimental_hybrid_gfx);
+        assert_eq!(defaults.hybrid_gfx_max_patch_kbps, DEFAULT_HYBRID_GFX_MAX_PATCH_KBPS);
+
+        // Legacy JSON omitting KuKu-GFX fields must default experimental_hybrid_gfx to false.
+        fs::write(
+            dir.join("ui_preferences.json"),
+            serde_json::json!({ "language": "zh" }).to_string(),
+        )
+        .expect("write legacy ui_preferences.json");
+        let loaded_legacy = load_ui_preferences(&dir);
+        assert!(!loaded_legacy.experimental_hybrid_gfx);
+        assert_eq!(
+            loaded_legacy.hybrid_gfx_max_patch_kbps,
+            DEFAULT_HYBRID_GFX_MAX_PATCH_KBPS
+        );
+
+        let saved_on = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                experimental_hybrid_gfx: Some(true),
+                hybrid_gfx_max_patch_kbps: Some(20_000),
+                ..Default::default()
+            },
+        );
+        assert!(saved_on.experimental_hybrid_gfx);
+        assert_eq!(saved_on.hybrid_gfx_max_patch_kbps, 20_000);
+        let reloaded = load_ui_preferences(&dir);
+        assert!(reloaded.experimental_hybrid_gfx);
+        assert_eq!(reloaded.hybrid_gfx_max_patch_kbps, 20_000);
+
+        let mut prefs_v2 = kuku_proto::SyncPrefsV2Payload::default();
+        prefs_v2.fields.insert(
+            "experimental_hybrid_gfx".to_owned(),
+            kuku_proto::SyncPrefField {
+                value: serde_json::json!(true),
+                updated_at_ms: 101,
+                rev: 1,
+            },
+        );
+        prefs_v2.fields.insert(
+            "hybrid_gfx_max_patch_kbps".to_owned(),
+            kuku_proto::SyncPrefField {
+                value: serde_json::json!(8000),
+                updated_at_ms: 102,
+                rev: 2,
+            },
+        );
+        let mut from_v2 = UiPreferencesView::default();
+        apply_prefs_v2_to_ui_prefs(&mut from_v2, &prefs_v2);
+        assert!(from_v2.experimental_hybrid_gfx);
+        assert_eq!(from_v2.hybrid_gfx_max_patch_kbps, 8000);
 
         let _ = fs::remove_dir_all(&dir);
     }

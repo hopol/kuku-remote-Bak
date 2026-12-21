@@ -46,7 +46,13 @@ const OP_INPUT_RELEASE_ALL = 0x0a;
 const OP_VIDEO_FRAME = 0x10;
 const OP_VIDEO_ACK = 0x11;
 const OP_QOS_TELEMETRY = 0x12;
+const OP_EXT_ENVELOPE = 0x70;
+const EXT_ID_GFX_TILE_PATCH_BATCH_V1 = 0x0102;
+const EXT_ID_GFX_TILE_PATCH_BATCH_V2 = 0x0104;
+const EXT_ID_GFX_CURSOR_BITMAP_V1 = 0x0103;
+const LIVE_TILE_PATCH_MAGIC = 0x454c4954;
 const OP_AUDIO_FRAME = 0x13;
+const OP_AUDIO_UPLINK_FRAME = 0x14;
 const OP_TERM_DATA = 0x20;
 const OP_TERM_RESIZE = 0x21;
 const OP_TERM_ACK = 0x22;
@@ -134,6 +140,7 @@ interface WorkerHostSession {
   hostPlatform: string;
   addr: string;
   viaRelay: boolean;
+  isSelfHostedRelay: boolean;
   transportKind: TransportPathKind;
   rttMs: number;
   policy: EntitlementPolicy;
@@ -186,7 +193,7 @@ interface PendingAuthSession {
   wasmSid: number;
   transcriptId: Uint8Array;
   ws: KrpWireSocket;
-  submit: (pin: string, trustDevice: boolean) => Promise<void>;
+  submit: (pin: string, trustDevice: boolean, totpCode?: string | null) => Promise<void>;
   onWelcome?: () => void;
   onError?: (err: Error, fatal: boolean) => void;
   cancel: () => void;
@@ -592,11 +599,20 @@ function handleDecryptedBinaryPacket(
     if (plain.byteLength < 24 + payloadLen) return;
     const body = plain.subarray(24, 24 + payloadLen);
 
-    if (codec === 3 || codec === 4 || codec === 8) {
-      // H264AnnexB (3), HevcAnnexB (4), or H264Yuv444Dual (8) -> wrap 20B LIVE_H264_PACKET_MAGIC
+    if (codec === 3 || codec === 4 || codec === 8 || codec === 9 || codec === 10) {
+      // H264AnnexB (3), HevcAnnexB (4), H264Yuv444Dual (8), Av1 (9), or Vp9 (10) -> wrap 20B LIVE_H264_PACKET_MAGIC
       const isHevc = codec === 4;
       const isYuv444 = (flags & 0x02) !== 0 || codec === 8;
-      const pktFlags = (keyframe ? 1 : 0) | (isHevc ? 2 : 0) | (isYuv444 ? 4 : 0);
+      const isAv1 = codec === 9;
+      const isVp9 = codec === 10;
+      const hasHybridMask = (flags & 0x04) !== 0;
+      const pktFlags =
+        (keyframe ? 1 : 0) |
+        (isHevc ? 2 : 0) |
+        (isYuv444 ? 4 : 0) |
+        (isAv1 ? 8 : 0) |
+        (isVp9 ? 16 : 0) |
+        (hasHybridMask ? 32 : 0);
       const outBuf = new ArrayBuffer(20 + body.byteLength);
       const outDv = new DataView(outBuf);
       outDv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
@@ -701,6 +717,31 @@ function handleDecryptedBinaryPacket(
     sess.qosFecActive = (flags & 0x01) !== 0;
     sess.qosSessionState =
       (flags & 0x04) !== 0 ? "still" : (flags & 0x02) !== 0 ? "degraded" : "connected";
+    return;
+  }
+
+  if (op === OP_EXT_ENVELOPE && plain.byteLength >= 8) {
+    const dv = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
+    const extId = dv.getUint16(2, true);
+    const payloadLen = dv.getUint32(4, true);
+    if (payloadLen > 8 * 1024 * 1024) return;
+    const isTilePatch =
+      ((extId === EXT_ID_GFX_TILE_PATCH_BATCH_V1 && payloadLen >= 14) ||
+        (extId === EXT_ID_GFX_TILE_PATCH_BATCH_V2 && payloadLen >= 20)) &&
+      plain.byteLength >= 8 + payloadLen;
+    const isCursorBmp =
+      extId === EXT_ID_GFX_CURSOR_BITMAP_V1 &&
+      plain.byteLength >= 8 + payloadLen &&
+      payloadLen >= 20;
+    if (isTilePatch || isCursorBmp) {
+      const tileBuf = new ArrayBuffer(8 + payloadLen);
+      const tdv = new DataView(tileBuf);
+      tdv.setUint32(0, LIVE_TILE_PATCH_MAGIC, true);
+      tdv.setUint16(4, extId, true);
+      tdv.setUint16(6, 0, true);
+      new Uint8Array(tileBuf, 8).set(plain.subarray(8, 8 + payloadLen));
+      broadcastToFramePorts(sess, tileBuf);
+    }
     return;
   }
 
@@ -825,6 +866,27 @@ function handleDecryptedRpcMessage(sess: WorkerHostSession, rawJson: string): vo
     if (ring) {
       ring.exitCode = typeof data.exit_code === "number" ? data.exit_code : 0;
       ring.exitReason = typeof data.reason === "string" ? data.reason : "exited";
+    }
+  } else if (ev === "hybrid_gfx_mode_ack") {
+    if (respId === null) {
+      postWorkerEvent("remote-hybrid-gfx-ack", {
+        host_id: sess.hostId,
+        target_id: typeof data.target_id === "string" ? data.target_id : "",
+        stream_slot: typeof data.stream_slot === "number" ? data.stream_slot : 0,
+        active_pipeline:
+          typeof data.active_pipeline === "string" ? data.active_pipeline : "classic_video",
+        fallback_reason: typeof data.fallback_reason === "string" ? data.fallback_reason : null,
+      });
+    }
+  } else if (ev === "mic_uplink_state_changed") {
+    if (respId === null) {
+      postWorkerEvent("remote-mic-uplink-state-changed", {
+        host_id: sess.hostId,
+        target_id: typeof data.target_id === "string" ? data.target_id : "",
+        active: Boolean(data.active),
+        muted_by_host: Boolean(data.muted_by_host),
+        reason: typeof data.reason === "string" ? data.reason : null,
+      });
     }
   } else if (ev === "session_kicked") {
     const reason = typeof data.message === "string" ? data.message : "session_kicked_by_host";
@@ -1291,7 +1353,7 @@ async function connectKrpSessionOverWire(
             wasmSid: sid,
             transcriptId: tidRef,
             ws,
-            submit: (pin: string, trustDevice: boolean) => {
+            submit: (pin: string, trustDevice: boolean, totpCode?: string | null) => {
               settlePendingSubmit(new Error("Superseded by newer auth submit"));
               return new Promise<void>((resolveSubmit, rejectSubmit) => {
                 const timer = setTimeout(() => {
@@ -1302,16 +1364,28 @@ async function connectKrpSessionOverWire(
                 }, 12_000);
                 pendingSubmitReply = { resolve: resolveSubmit, reject: rejectSubmit, timer };
                 try {
-                  const boundPin = wasm.computePinBinding(tidRef, pin.trim());
+                  const trimmedPin = pin.trim();
+                  const boundPin = trimmedPin ? wasm.computePinBinding(tidRef, trimmedPin) : "";
+                  const normTotp = (totpCode ?? "")
+                    .trim()
+                    .toUpperCase()
+                    .replace(/[^A-Z0-9]/g, "");
+                  const authParams: Record<string, unknown> = {
+                    pin_channel_binding_hex: boundPin,
+                    trust_this_device: trustDevice,
+                  };
+                  if (normTotp) {
+                    authParams.totp_channel_binding_hex = wasm.computePinBinding(
+                      tidRef,
+                      `kuku-host-totp-v1:${normTotp}`
+                    );
+                  }
                   sendSealedJson(
                     wasm,
                     { wasmSid: sid, ws },
                     {
                       method: "submit_auth",
-                      params: {
-                        pin_channel_binding_hex: boundPin,
-                        trust_this_device: trustDevice,
-                      },
+                      params: authParams,
                     }
                   );
                 } catch (err) {
@@ -1326,6 +1400,12 @@ async function connectKrpSessionOverWire(
               failHandshake("auth_cancelled");
             },
           });
+          const rawHostTotpMode =
+            typeof d.host_totp_mode === "string" ? d.host_totp_mode : undefined;
+          const hostTotpMode =
+            rawHostTotpMode === "totp_only" || rawHostTotpMode === "password_and_totp"
+              ? rawHostTotpMode
+              : "off";
           postWorkerEvent("remote-auth-pending", {
             attempt_id: opts.attemptId,
             host_id: pendingHostId,
@@ -1334,6 +1414,7 @@ async function connectKrpSessionOverWire(
             timeout_secs: timeoutSecs,
             credential_accepted: Boolean(d.credential_accepted),
             manual_approval_active: Boolean(d.manual_approval_active),
+            host_totp_mode: hostTotpMode,
           });
           return;
         }
@@ -1403,12 +1484,17 @@ async function connectKrpSessionOverWire(
                 ? "http_poll"
                 : wireTransportMode;
 
+          const isSelfHostedRelay =
+            opts.transportKind === "self_hosted_relay" ||
+            /\/v1\/self-relay(?:\b|\/|\?|$)/i.test(opts.wsUrl);
+
           const sess: WorkerHostSession = {
             hostId,
             hostName,
             hostPlatform,
             addr: opts.wsUrl,
             viaRelay: opts.viaRelay,
+            isSelfHostedRelay,
             transportKind: opts.transportKind,
             rttMs,
             policy: d.policy as EntitlementPolicy,
@@ -1547,6 +1633,12 @@ async function dispatchWorkerRpc(
       const attemptId = typeof params.attemptId === "string" ? params.attemptId : "";
       const hostId = typeof params.hostId === "string" ? params.hostId : "";
       const pin = String(params.securityPin ?? "");
+      const totpCode =
+        typeof params.totpCode === "string"
+          ? params.totpCode
+          : typeof params.totp_code === "string"
+            ? params.totp_code
+            : null;
       const trustDevice = params.trustDevice !== false;
       let entry = attemptId ? pendingAuthByAttempt.get(attemptId) : undefined;
       if (!entry && hostId) {
@@ -1560,7 +1652,7 @@ async function dispatchWorkerRpc(
       if (!entry) {
         throw new Error("PIN_OR_TOKEN_REQUIRED: auth session expired");
       }
-      await entry.submit(pin, trustDevice);
+      await entry.submit(pin, trustDevice, totpCode);
       return null;
     }
 
@@ -1697,29 +1789,43 @@ async function dispatchWorkerRpc(
       const sess = requireSession(String(params.hostId ?? ""));
       const targetId = String(params.targetId ?? "");
       const rawMaxFps = Number(params.maxFps ?? 60);
-      const maxFps = sess.viaRelay
-        ? sess.wireTransportMode === "http_poll"
+      const isSelfHostedRelay =
+        sess.isSelfHostedRelay || /\/v1\/self-relay(?:\b|\/|\?|$)/i.test(sess.addr);
+      const isMeteredRelay = sess.viaRelay && !isSelfHostedRelay;
+      const maxFps =
+        sess.wireTransportMode === "http_poll"
           ? Math.min(rawMaxFps, 24)
-          : sess.rttMs >= 160 || sess.wireTransportMode !== "wss"
-            ? Math.min(rawMaxFps, 30)
-            : Math.min(rawMaxFps, 60)
-        : rawMaxFps;
+          : isMeteredRelay
+            ? sess.rttMs >= 160 || sess.wireTransportMode !== "wss"
+              ? Math.min(rawMaxFps, 30)
+              : Math.min(rawMaxFps, 60)
+            : rawMaxFps;
       const preferH264 = Boolean(params.preferH264);
       const preferHevc = Boolean(params.preferHevc);
+      const preferAv1 = Boolean(params.preferAv1);
+      const preferVp9 = Boolean(params.preferVp9);
+      const preferredCodec =
+        typeof params.preferredCodec === "string" &&
+        ["auto", "h264", "hevc", "av1", "vp9"].includes(params.preferredCodec)
+          ? params.preferredCodec
+          : null;
       const acceptedCodecs: string[] = [];
+      if (preferAv1) acceptedCodecs.push("Av1");
+      if (preferVp9) acceptedCodecs.push("Vp9");
       if (preferHevc) acceptedCodecs.push("HevcAnnexB");
       if (preferH264) {
         acceptedCodecs.push("H264AnnexB", "H264Yuv444Dual");
       }
       acceptedCodecs.push("ZlibRgb565Delta", "ZlibRgb565", "ZlibRgba", "RawRgba");
       sess.streamSubscribed = true;
-      // Pre-tune fallback HTTP long-poll or severely degraded relay links BEFORE `subscribe_stream`
-      // emits a huge IDR, without clobbering viewer-screen-aware 2K/4K `set_stream_quality` on healthy WSS/H2 relays.
+      // Pre-tune fallback HTTP long-poll or severely degraded metered relay links BEFORE `subscribe_stream`
+      // emits a huge IDR, without clobbering Private Cloud (`self_hosted_relay`) or healthy 2K/4K WSS relays.
       const subSeverelyDegraded =
         sess.wireTransportMode === "http_poll" ||
-        (sess.qosSessionState === "degraded" &&
+        (isMeteredRelay &&
+          sess.qosSessionState === "degraded" &&
           (sess.qosQualityTier >= 2 || sess.qosPacerMs >= 120));
-      if (sess.viaRelay && !sess.hasExplicitQuality && subSeverelyDegraded) {
+      if ((isMeteredRelay || sess.wireTransportMode === "http_poll") && !sess.hasExplicitQuality && subSeverelyDegraded) {
         const isPoll = sess.wireTransportMode === "http_poll";
         sendSealedJson(wasm, sess, {
           method: "set_stream_quality",
@@ -1739,6 +1845,7 @@ async function dispatchWorkerRpc(
           target_id: targetId,
           max_fps: maxFps,
           accepted_codecs: acceptedCodecs,
+          ...(preferredCodec ? { preferred_codec: preferredCodec } : {}),
         },
       });
       return null;
@@ -1759,6 +1866,41 @@ async function dispatchWorkerRpc(
         sendSealedBinary(wasm, sess, new Uint8Array(params.packet));
       }
       return null;
+    }
+
+    case "send_mic_uplink_frame": {
+      const sess = activeSessions.get(String(params.hostId ?? ""));
+      if (sess && !sess.closed && params.packet instanceof ArrayBuffer) {
+        const bytes = new Uint8Array(params.packet);
+        if (bytes.byteLength >= 16 && bytes[0] === OP_AUDIO_UPLINK_FRAME) {
+          // Always Full AEAD (0x7F) per docs/29 §2.5.
+          sendSealedBinary(wasm, sess, bytes);
+        }
+      }
+      return null;
+    }
+
+    case "set_mic_uplink": {
+      const sess = requireSession(String(params.hostId ?? ""));
+      const targetId = String(params.targetId ?? "primary");
+      const enabled = Boolean(params.enabled);
+      const sampleRateHz = Number(params.sampleRateHz ?? 16000) === 48000 ? 48000 : 16000;
+      const mode = params.mode === "push_to_talk" ? "push_to_talk" : "continuous";
+      return await callSessionRpc(
+        wasm,
+        sess,
+        {
+          method: "set_mic_uplink",
+          params: {
+            target_id: targetId,
+            enabled,
+            sample_rate_hz: sampleRateHz,
+            channels: 1,
+            mode,
+          },
+        },
+        (ev) => ev === "mic_uplink_state_changed" || ev === "action_ok"
+      );
     }
 
     case "release_modifiers": {
@@ -1791,6 +1933,8 @@ async function dispatchWorkerRpc(
         preset === "original" ||
         preset === "ultra" ||
         preset === "4k" ||
+        preset === "3k" ||
+        preset === "p3k" ||
         preset === "2k" ||
         preset === "qhd" ||
         preset === "uhd";
@@ -1803,21 +1947,37 @@ async function dispatchWorkerRpc(
       let effDynamicFps =
         typeof params.dynamicFps === "boolean" ? params.dynamicFps : undefined;
       const yuv444 = typeof params.yuv444 === "boolean" ? params.yuv444 : null;
+      const dataSaver =
+        typeof params.dataSaver === "boolean" ? params.dataSaver : undefined;
+      const preferredCodec =
+        typeof params.preferredCodec === "string" &&
+        ["auto", "h264", "hevc", "av1", "vp9"].includes(params.preferredCodec)
+          ? params.preferredCodec
+          : null;
+      const isSelfHostedRelay =
+        sess.isSelfHostedRelay || /\/v1\/self-relay(?:\b|\/|\?|$)/i.test(sess.addr);
+      const isMeteredRelay = sess.viaRelay && !isSelfHostedRelay;
       const requestedHiRes =
         userLockedHigh ||
-        (effMaxHeight != null && (effMaxHeight >= 1440 || effMaxHeight === 0));
+        (effMaxHeight != null && (effMaxHeight >= 1260 || effMaxHeight === 0));
       const severelyDegraded =
         sess.qosSessionState === "degraded" &&
         (sess.qosQualityTier >= 2 || sess.qosPacerMs >= 120);
 
-      if (sess.viaRelay && !userLockedHigh && yuv444 !== true && effBitrate == null) {
-        if (sess.wireTransportMode === "http_poll") {
-          effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 24) : 24;
-          effMaxHeight =
-            effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, 900) : 900;
-          effBitrate = 1600;
-          effDynamicFps = true;
-        } else if (severelyDegraded) {
+      if (dataSaver === true) {
+        effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 30) : 30;
+        effMaxHeight =
+          effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, 1080) : 1080;
+        effBitrate = effBitrate != null ? Math.min(effBitrate, 2000) : 2000;
+        effDynamicFps = true;
+      } else if (sess.viaRelay && sess.wireTransportMode === "http_poll" && !userLockedHigh && effBitrate == null) {
+        effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 24) : 24;
+        effMaxHeight =
+          effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, 900) : 900;
+        effBitrate = 1600;
+        effDynamicFps = true;
+      } else if (isMeteredRelay && !userLockedHigh && yuv444 !== true && effBitrate == null) {
+        if (severelyDegraded) {
           effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 30) : 30;
           const capH = requestedHiRes || preset === "balanced" ? 1080 : 900;
           effMaxHeight =
@@ -1825,25 +1985,39 @@ async function dispatchWorkerRpc(
           effBitrate = requestedHiRes ? 3200 : preset === "balanced" ? 2600 : 2000;
           effDynamicFps = true;
         } else if (requestedHiRes) {
-          // Preserve requested >=1440p (`2K` / `4K` / `Original`) resolution & host BWE bitrate curve
-          // on steady relays even when baseline geographic `rttMs >= 80`.
           if (sess.rttMs >= 180 || sess.wireTransportMode !== "wss") {
             effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 30) : 30;
           } else if (sess.rttMs >= 110) {
             effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 45) : 45;
+          } else {
+            effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 60) : 60;
           }
           effDynamicFps = effDynamicFps ?? true;
         } else if (sess.rttMs >= 180 || sess.wireTransportMode !== "wss") {
           effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 30) : 30;
           const capH = preset === "balanced" || effMaxHeight === 1080 ? 1080 : 900;
-          effMaxHeight = effMaxHeight != null ? Math.min(effMaxHeight, capH) : capH;
+          effMaxHeight =
+            effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, capH) : capH;
           effBitrate = capH >= 1080 ? 2800 : 2000;
           effDynamicFps = true;
-        } else if (sess.rttMs >= 80) {
+        } else if (sess.rttMs >= 110) {
           effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 45) : 45;
-          effMaxHeight = effMaxHeight != null ? Math.min(effMaxHeight, 1080) : 1080;
+          effMaxHeight =
+            effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, 1080) : 1080;
           effBitrate = 4000;
           effDynamicFps = true;
+        } else {
+          // Healthy official `wss` relay (`rttMs < 110`): raise cap to 10_000 kbps / 60 FPS / 1440p.
+          effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 60) : 60;
+          effMaxHeight =
+            effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, 1440) : 1440;
+          effBitrate =
+            preset === "smooth"
+              ? 4500
+              : preset === "balanced"
+                ? 8000
+                : 10_000;
+          effDynamicFps = effDynamicFps ?? true;
         }
       }
 
@@ -1857,9 +2031,38 @@ async function dispatchWorkerRpc(
           bitrate_kbps: effBitrate,
           ...(typeof effDynamicFps === "boolean" ? { dynamic_fps: effDynamicFps } : {}),
           ...(typeof yuv444 === "boolean" ? { yuv444 } : {}),
+          ...(typeof dataSaver === "boolean" ? { data_saver: Boolean(dataSaver) } : {}),
+          ...(preferredCodec ? { preferred_codec: preferredCodec } : {}),
         },
       });
       return null;
+    }
+
+    case "set_hybrid_gfx_mode": {
+      const sess = requireSession(String(params.hostId ?? ""));
+      const targetId = String(params.targetId ?? "");
+      const d = await callSessionRpc(
+        wasm,
+        sess,
+        {
+          method: "set_hybrid_gfx_mode",
+          params: {
+            target_id: targetId,
+            stream_slot: params.streamSlot ?? null,
+            enable_hybrid: Boolean(params.enableHybrid),
+            request_idr: Boolean(params.requestIdr),
+            max_patch_kbps: params.maxPatchKbps ?? 12000,
+            allow_pure_tile_lite: Boolean(params.allowPureTileLite),
+            accepts_tile_batch_v2: true,
+            accepts_tile_history_cache: true,
+          },
+        },
+        (ev) => ev === "hybrid_gfx_mode_ack"
+      );
+      return {
+        active_pipeline: String(d.active_pipeline ?? "classic_video"),
+        fallback_reason: d.fallback_reason ? String(d.fallback_reason) : null,
+      };
     }
 
     case "list_display_modes": {
@@ -2153,6 +2356,52 @@ async function dispatchWorkerRpc(
       );
       const b64 = typeof d.png_base64 === "string" ? d.png_base64 : "";
       return b64.startsWith("data:") ? b64 : b64 ? `data:image/png;base64,${b64}` : "";
+    }
+
+    case "capture_thumbnail_if_changed": {
+      const sess = requireSession(String(params.hostId ?? ""));
+      const targetId = String(params.targetId ?? "");
+      const maxWidth = Number(params.maxWidth ?? 384);
+      const knownHex =
+        typeof params.knownDhashHex === "string" && params.knownDhashHex.trim().length > 0
+          ? params.knownDhashHex.trim().toLowerCase()
+          : null;
+      let knownSafeNum: number | undefined;
+      if (knownHex) {
+        try {
+          const parsedBig = BigInt(`0x${knownHex}`);
+          if (parsedBig > 0n && parsedBig <= BigInt(Number.MAX_SAFE_INTEGER)) {
+            knownSafeNum = Number(parsedBig);
+          }
+        } catch {
+          knownSafeNum = undefined;
+        }
+      }
+      const rpcParams: Record<string, unknown> = {
+        target_id: targetId,
+        max_width: maxWidth,
+        mcp_origin: false,
+      };
+      if (knownSafeNum !== undefined) {
+        rpcParams.known_dhash64 = knownSafeNum;
+      }
+      const d = await callSessionRpc(
+        wasm,
+        sess,
+        { method: "capture_thumbnail", params: rpcParams },
+        (ev, data) => ev === "thumbnail_frame" && data.target_id === targetId,
+        12_000
+      );
+      const b64 = typeof d.png_base64 === "string" ? d.png_base64 : "";
+      const nextHex =
+        typeof d.dhash64 === "number" && Number.isFinite(d.dhash64) && d.dhash64 >= 0
+          ? BigInt(Math.trunc(d.dhash64)).toString(16).padStart(16, "0")
+          : knownHex;
+      if (!b64 && knownSafeNum !== undefined && d.dhash64 === knownSafeNum) {
+        return { unchanged: true, data_url: null, dhash_hex: nextHex };
+      }
+      const dataUrl = b64.startsWith("data:") ? b64 : b64 ? `data:image/png;base64,${b64}` : null;
+      return { unchanged: false, data_url: dataUrl, dhash_hex: nextHex };
     }
 
     case "list_apps": {

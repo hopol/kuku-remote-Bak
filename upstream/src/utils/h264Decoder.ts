@@ -10,9 +10,31 @@
  */
 import { logDiag } from "./diagLogger.ts";
 
-const MAX_IN_FLIGHT_HW_DECODES = 4;
+const DESKTOP_MAX_IN_FLIGHT_HW_DECODES = 2;
+const ANDROID_MAX_IN_FLIGHT_HW_DECODES = 4;
+
+/**
+ * Resolves the hardware `VideoDecoder` in-flight depth (`2` on Desktop to shave ~33ms of queue
+ * latency on Windows/macOS/Linux; `4` on Android so MediaCodec 2-frame DPB pools never starve).
+ */
+export function getMaxInFlightHwDecodes(): number {
+  if (typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent)) {
+    return ANDROID_MAX_IN_FLIGHT_HW_DECODES;
+  }
+  return DESKTOP_MAX_IN_FLIGHT_HW_DECODES;
+}
 
 export const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
+export const LIVE_H264_FLAG_HYBRID_MASK = 1 << 5; // 32: atomic HybridVideoPrefix precedes bitstream
+
+import { mergeHybridVideoMasks } from "./kukuTileDecoder.ts";
+
+export interface HybridVideoMaskMeta {
+  colorFlags: number;
+  gridCols: number;
+  dirtyTileBitmap: Uint8Array;
+  isKeyframe: boolean;
+}
 
 const EMPTY_U8 = new Uint8Array(0);
 
@@ -331,6 +353,11 @@ export interface H264CodecSupport {
   codec: string;
   hardwareAcceleration: HardwareAcceleration;
   hevcCodec?: string | null;
+  hevcHardware?: boolean;
+  av1Codec?: string | null;
+  av1Hardware?: boolean;
+  vp9Codec?: string | null;
+  vp9Hardware?: boolean;
 }
 
 let cachedCodecProbe: Promise<H264CodecSupport | null> | null = null;
@@ -350,35 +377,76 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
     }
 
     let hevcCodec: string | null = null;
-    const skipHevcProbe =
-      typeof navigator !== "undefined" && /\b(?:Windows|Android)\b/i.test(navigator.userAgent);
-    // Skip HEVC advertisement on Windows WebView2 and Android WebView:
-    // - Windows 10/11 often lacks OEM HEVC extensions or triggers D3D11VideoDecoder TDR crashes.
-    // - Android WebView `c2.qti.hevc.decoder` holds multi-frame DPB reorder pools without VUI rewrite,
-    //   whereas Constrained Baseline / VUI-restricted H.264 outputs in <2.5ms with 0-frame delay!
-    if (!skipHevcProbe) {
-      const hevcCandidates = [
-        "hvc1.1.6.L120.B0",
-        "hev1.1.6.L120.B0",
-        "hvc1.1.6.L93.B0",
-        "hev1.1.6.L93.B0",
-      ];
-      // Only advertise HEVC when hardware acceleration (`prefer-hardware`) explicitly succeeds
-      for (const candidate of hevcCandidates) {
+    let hevcHardware = false;
+    // Probe HEVC `prefer-hardware` on all platforms (including Windows WebView2 & Android WebView)
+    // instead of a hardcoded UA ban; runtime 2-error / slow-decode fallback protects faulty drivers (`docs/33` §3).
+    const hevcCandidates = [
+      "hvc1.1.6.L120.B0",
+      "hev1.1.6.L120.B0",
+      "hvc1.1.6.L93.B0",
+      "hev1.1.6.L93.B0",
+    ];
+    for (const candidate of hevcCandidates) {
+      try {
+        const res = await VideoDecoder.isConfigSupported({
+          codec: candidate,
+          hardwareAcceleration: "prefer-hardware",
+          optimizeForLatency: true,
+        });
+        if (res?.supported) {
+          hevcCodec = candidate;
+          hevcHardware = true;
+          break;
+        }
+      } catch {
+        // Try next HEVC candidate
+      }
+    }
+
+    let av1Codec: string | null = null;
+    let av1Hardware = false;
+    const av1Candidates = ["av01.0.08M.08", "av01.0.04M.08"];
+    for (const hwMode of ["prefer-hardware", "no-preference"] as HardwareAcceleration[]) {
+      for (const candidate of av1Candidates) {
         try {
           const res = await VideoDecoder.isConfigSupported({
             codec: candidate,
-            hardwareAcceleration: "prefer-hardware",
+            hardwareAcceleration: hwMode,
             optimizeForLatency: true,
           });
           if (res?.supported) {
-            hevcCodec = candidate;
+            av1Codec = candidate;
+            av1Hardware = hwMode === "prefer-hardware";
             break;
           }
         } catch {
-          // Try next HEVC candidate
+          // Try next AV1 candidate
         }
       }
+      if (av1Codec) break;
+    }
+
+    let vp9Codec: string | null = null;
+    let vp9Hardware = false;
+    const vp9Candidates = ["vp09.00.31.08", "vp09.00.10.08"];
+    for (const hwMode of ["prefer-hardware", "no-preference"] as HardwareAcceleration[]) {
+      for (const candidate of vp9Candidates) {
+        try {
+          const res = await VideoDecoder.isConfigSupported({
+            codec: candidate,
+            hardwareAcceleration: hwMode,
+            optimizeForLatency: true,
+          });
+          if (res?.supported) {
+            vp9Codec = candidate;
+            vp9Hardware = hwMode === "prefer-hardware";
+            break;
+          }
+        } catch {
+          // Try next VP9 candidate
+        }
+      }
+      if (vp9Codec) break;
     }
 
     const candidates = [
@@ -412,16 +480,59 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
                 `WebCodecs prefer-hardware unsupported; fell back to ${hardwareAcceleration} (${codec})`
               );
             }
-            return { codec, hardwareAcceleration, hevcCodec };
+            return {
+              codec,
+              hardwareAcceleration,
+              hevcCodec,
+              hevcHardware,
+              av1Codec,
+              av1Hardware,
+              vp9Codec,
+              vp9Hardware,
+            };
           }
         } catch {
           // Try next candidate
         }
       }
     }
-    return hevcCodec
-      ? { codec: hevcCodec, hardwareAcceleration: "prefer-hardware", hevcCodec }
-      : null;
+    if (hevcCodec) {
+      return {
+        codec: hevcCodec,
+        hardwareAcceleration: "prefer-hardware",
+        hevcCodec,
+        hevcHardware,
+        av1Codec,
+        av1Hardware,
+        vp9Codec,
+        vp9Hardware,
+      };
+    }
+    if (av1Codec) {
+      return {
+        codec: av1Codec,
+        hardwareAcceleration: av1Hardware ? "prefer-hardware" : "no-preference",
+        hevcCodec,
+        hevcHardware,
+        av1Codec,
+        av1Hardware,
+        vp9Codec,
+        vp9Hardware,
+      };
+    }
+    if (vp9Codec) {
+      return {
+        codec: vp9Codec,
+        hardwareAcceleration: vp9Hardware ? "prefer-hardware" : "no-preference",
+        hevcCodec,
+        hevcHardware,
+        av1Codec,
+        av1Hardware,
+        vp9Codec,
+        vp9Hardware,
+      };
+    }
+    return null;
   })();
   const wrappedProbe = probePromise.then((res) => {
     if (
@@ -619,6 +730,10 @@ class SpsBitReader {
     if (zeros === 0) return 0;
     return ((1 << zeros) - 1 + this.readBits(zeros)) >>> 0;
   }
+
+  remainingBits(): number {
+    return this.maxBits - this.bitPos;
+  }
 }
 
 class SpsBitWriter {
@@ -668,9 +783,10 @@ class SpsBitWriter {
  * `max_dec_frame_buffering = max(1, max_num_ref_frames)` so Android Qualcomm/MediaTek/Exynos
  * hardware `MediaCodec` decoders emit every frame immediately (`0` DPB reorder queue hold!).
  */
-function rewriteH264SpsForZeroLatency(
+export function rewriteH264SpsForZeroLatency(
   sps: Uint8Array,
-  zeroHrdBitrates = false
+  zeroHrdBitrates = false,
+  colorFlags?: number
 ): Uint8Array {
   if (sps.byteLength < 4 || (sps[0] & 0x1f) !== 7) return sps;
   try {
@@ -791,9 +907,39 @@ function rewriteH264SpsForZeroLatency(
     let log2MvH = 13;
     let log2MvV = 11;
     let decBufFrames = Math.max(1, maxNumRefFrames);
+    let injectedColorVui = false;
+    const hasColorOverride = colorFlags !== undefined;
+    const colorFullRange = hasColorOverride ? colorFlags & 1 : 0;
+    const colorMatrixCode = hasColorOverride ? (colorFlags >> 1) & 3 : 0;
+    // ITU-T H.264 Annex E Tables E-3/E-4/E-5:
+    // Use IEC 61966-2-1 sRGB transfer (`13`) for all SDR desktop capture streams so
+    // WebKit / Chromium do not apply BT.709/BT.1886 dark-toe gamma crush relative to lossless kuku-tile sRGB patches.
+    // 0 -> BT.709 primaries/matrix + sRGB transfer (1,13,1)
+    // 1 -> BT.601 primaries/matrix + sRGB transfer (6,13,6)
+    // 2 -> BT.2020 primaries/matrix + sRGB transfer (9,13,9)
+    const [colorPrimaries, colorTransfer, colorMatrix] =
+      colorMatrixCode === 1
+        ? [6, 13, 6]
+        : colorMatrixCode === 2
+        ? [9, 13, 9]
+        : [1, 13, 1];
     if (vuiPresent === 0) {
-      // aspect_ratio=0, overscan=0, video_signal=0, chroma_loc=0, timing=0, nal_hrd=0, vcl_hrd=0, pic_struct=0
-      w.writeBits(0, 8);
+      if (hasColorOverride) {
+        w.writeBit(0); // aspect_ratio_info_present_flag
+        w.writeBit(0); // overscan_info_present_flag
+        w.writeBit(1); // video_signal_type_present_flag
+        w.writeBits(5, 3); // video_format = unspecified
+        w.writeBit(colorFullRange);
+        w.writeBit(1); // colour_description_present_flag
+        w.writeBits(colorPrimaries, 8);
+        w.writeBits(colorTransfer, 8);
+        w.writeBits(colorMatrix, 8);
+        w.writeBits(0, 5); // chroma_loc=0, timing=0, nal_hrd=0, vcl_hrd=0, pic_struct=0
+        injectedColorVui = true;
+      } else {
+        // aspect_ratio=0, overscan=0, video_signal=0, chroma_loc=0, timing=0, nal_hrd=0, vcl_hrd=0, pic_struct=0
+        w.writeBits(0, 8);
+      }
     } else {
       if (copyBit() === 1) {
         const arIdc = copyBits(8);
@@ -805,14 +951,60 @@ function rewriteH264SpsForZeroLatency(
       if (copyBit() === 1) {
         copyBit(); // overscan_appropriate_flag
       }
-      if (copyBit() === 1) {
-        copyBits(3); // video_format
-        copyBit(); // video_full_range_flag
-        if (copyBit() === 1) {
-          copyBits(8);
-          copyBits(8);
-          copyBits(8);
+      const videoSignalPresent = r.readBit();
+      if (videoSignalPresent === 1) {
+        w.writeBit(1);
+        if (hasColorOverride) {
+          const origVideoFormat = r.readBits(3);
+          const origFullRange = r.readBit();
+          const colourDescPresent = r.readBit();
+          let origPrim = 0;
+          let origTrc = 0;
+          let origMat = 0;
+          if (colourDescPresent === 1) {
+            origPrim = r.readBits(8);
+            origTrc = r.readBits(8);
+            origMat = r.readBits(8);
+          }
+          w.writeBits(origVideoFormat, 3);
+          w.writeBit(colorFullRange);
+          w.writeBit(1); // colour_description_present_flag = 1
+          w.writeBits(colorPrimaries, 8);
+          w.writeBits(colorTransfer, 8);
+          w.writeBits(colorMatrix, 8);
+          if (
+            origFullRange !== colorFullRange ||
+            colourDescPresent !== 1 ||
+            origPrim !== colorPrimaries ||
+            origTrc !== colorTransfer ||
+            origMat !== colorMatrix
+          ) {
+            injectedColorVui = true;
+          }
+        } else {
+          copyBits(3); // video_format
+          copyBit(); // video_full_range_flag
+          const colourDescPresent = r.readBit();
+          if (colourDescPresent === 1) {
+            w.writeBit(1);
+            copyBits(8);
+            copyBits(8);
+            copyBits(8);
+          } else {
+            w.writeBit(0);
+          }
         }
+      } else if (hasColorOverride) {
+        w.writeBit(1); // video_signal_type_present_flag = 1
+        w.writeBits(5, 3); // video_format = unspecified
+        w.writeBit(colorFullRange);
+        w.writeBit(1); // colour_description_present_flag = 1
+        w.writeBits(colorPrimaries, 8);
+        w.writeBits(colorTransfer, 8);
+        w.writeBits(colorMatrix, 8);
+        injectedColorVui = true;
+      } else {
+        w.writeBit(0);
       }
       if (copyBit() === 1) {
         copyExpGolomb();
@@ -877,6 +1069,7 @@ function rewriteH264SpsForZeroLatency(
         // `max_dec_frame_buffering` is already tight (`<= max(1, max_num_ref_frames)`), preventing
         // Qualcomm/MediaTek `MediaCodec` from allocating a 16-frame DPB buffer!
         if (
+          !injectedColorVui &&
           !(zeroHrdBitrates && hadHrd) &&
           origMaxReorder === 0 &&
           origMvH <= 15 &&
@@ -920,8 +1113,12 @@ function rewriteH264SpsForZeroLatency(
   }
 }
 
-function buildAvcCDecoderConfig(rawSps: Uint8Array, pps: Uint8Array): { avcC: Uint8Array; codec: string } {
-  const sps = rewriteH264SpsForZeroLatency(rawSps);
+function buildAvcCDecoderConfig(
+  rawSps: Uint8Array,
+  pps: Uint8Array,
+  colorFlags?: number
+): { avcC: Uint8Array; codec: string } {
+  const sps = rewriteH264SpsForZeroLatency(rawSps, false, colorFlags);
   const profileIdc = sps.length > 1 ? sps[1] : 0x42;
   const profileCompat = sps.length > 2 ? sps[2] : 0xe0;
   const levelIdc = sps.length > 3 ? sps[3] : 0x28;
@@ -1054,11 +1251,303 @@ function parseAnnexBToHevc(annexB: Uint8Array): ParsedHevcAnnexBFrame {
   return { vps, sps, pps, hvccPayload: out, hasIdr };
 }
 
+/**
+ * Rewrites an HEVC (H.265) SPS NAL unit's VUI color metadata for KuKu-GFX hybrid compositing
+ * (ITU-T H.265 §7.3.2.2.1 & Annex E.2.1) so SDR desktop streams advertise `IEC 61966-2-1` sRGB
+ * transfer (`transfer_characteristics = 13`) matching lossless `kuku-tile` patches.
+ * Returns `sps` untouched when `colorFlags === undefined` (`ClassicVideo`).
+ */
+export function rewriteHevcSpsForHybridColor(
+  sps: Uint8Array,
+  colorFlags?: number
+): Uint8Array {
+  if (colorFlags === undefined) return sps;
+  if (sps.byteLength < 6 || ((sps[0] >> 1) & 0x3f) !== 33) return sps;
+  try {
+    // Strip 00 00 03 emulation prevention bytes after 2-byte HEVC NAL header
+    const rbsp = new Uint8Array(sps.byteLength - 2);
+    let rbspLen = 0;
+    let zeroRun = 0;
+    for (let i = 2; i < sps.byteLength; i++) {
+      const b = sps[i];
+      if (zeroRun >= 2 && b === 0x03) {
+        zeroRun = 0;
+        continue;
+      }
+      rbsp[rbspLen++] = b;
+      zeroRun = b === 0 ? zeroRun + 1 : 0;
+    }
+    while (rbspLen > 0 && rbsp[rbspLen - 1] === 0) {
+      rbspLen--;
+    }
+    if (rbspLen < 4) return sps;
+    const lastByte = rbsp[rbspLen - 1];
+    let stopBitFromLsb = 0;
+    while (stopBitFromLsb < 8 && ((lastByte >>> stopBitFromLsb) & 1) === 0) {
+      stopBitFromLsb++;
+    }
+    const maxBits = rbspLen * 8 - (stopBitFromLsb + 1);
+    if (maxBits < 32) return sps;
+
+    const r = new SpsBitReader(rbsp, maxBits);
+    const w = new SpsBitWriter();
+    const copyBit = (): number => {
+      const b = r.readBit();
+      w.writeBit(b);
+      return b;
+    };
+    const copyBits = (n: number): number => {
+      const v = r.readBits(n);
+      w.writeBits(v, n);
+      return v;
+    };
+    const copyExpGolomb = (): number => {
+      const v = r.readUe();
+      w.writeUe(v);
+      return v;
+    };
+
+    copyBits(4); // sps_video_parameter_set_id
+    const maxSubLayersMinus1 = copyBits(3);
+    if (maxSubLayersMinus1 > 6) return sps;
+    copyBit(); // sps_temporal_id_nesting_flag
+
+    // profile_tier_level(1, maxSubLayersMinus1)
+    copyBits(16);
+    copyBits(16); // general_profile_space/tier/idc + compat part
+    copyBits(16);
+    copyBits(16); // general_profile_compatibility_flag + constraint part
+    copyBits(16);
+    copyBits(16); // constraint tail + general_level_idc (total 96 bits)
+    const subLayerProfilePresent: number[] = [];
+    const subLayerLevelPresent: number[] = [];
+    for (let i = 0; i < maxSubLayersMinus1; i++) {
+      subLayerProfilePresent.push(copyBit());
+      subLayerLevelPresent.push(copyBit());
+    }
+    if (maxSubLayersMinus1 > 0) {
+      for (let i = maxSubLayersMinus1; i < 8; i++) {
+        copyBits(2); // reserved_zero_2bits
+      }
+    }
+    for (let i = 0; i < maxSubLayersMinus1; i++) {
+      if (subLayerProfilePresent[i] === 1) {
+        copyBits(16);
+        copyBits(16);
+        copyBits(16);
+        copyBits(16);
+        copyBits(16);
+        copyBits(8); // 88 bits
+      }
+      if (subLayerLevelPresent[i] === 1) {
+        copyBits(8);
+      }
+    }
+
+    copyExpGolomb(); // sps_seq_parameter_set_id
+    const chromaFormatIdc = copyExpGolomb();
+    if (chromaFormatIdc === 3) {
+      copyBit(); // separate_colour_plane_flag
+    }
+    copyExpGolomb(); // pic_width_in_luma_samples
+    copyExpGolomb(); // pic_height_in_luma_samples
+    if (copyBit() === 1) {
+      // conformance_window_flag
+      copyExpGolomb();
+      copyExpGolomb();
+      copyExpGolomb();
+      copyExpGolomb();
+    }
+    copyExpGolomb(); // bit_depth_luma_minus8
+    copyExpGolomb(); // bit_depth_chroma_minus8
+    const log2MaxPocLsbMinus4 = copyExpGolomb();
+    if (log2MaxPocLsbMinus4 > 12) return sps;
+
+    const subLayerOrderingPresent = copyBit();
+    for (
+      let i = subLayerOrderingPresent === 1 ? 0 : maxSubLayersMinus1;
+      i <= maxSubLayersMinus1;
+      i++
+    ) {
+      copyExpGolomb(); // sps_max_dec_pic_buffering_minus1
+      copyExpGolomb(); // sps_max_num_reorder_pics
+      copyExpGolomb(); // sps_max_latency_increase_plus1
+    }
+
+    copyExpGolomb(); // log2_min_luma_coding_block_size_minus3
+    copyExpGolomb(); // log2_diff_max_min_luma_coding_block_size
+    copyExpGolomb(); // log2_min_luma_transform_block_size_minus2
+    copyExpGolomb(); // log2_diff_max_min_luma_transform_block_size
+    copyExpGolomb(); // max_transform_hierarchy_depth_inter
+    copyExpGolomb(); // max_transform_hierarchy_depth_intra
+
+    if (copyBit() === 1) {
+      // scaling_list_enabled_flag
+      if (copyBit() === 1) {
+        // sps_scaling_list_data_present_flag
+        for (let sizeId = 0; sizeId < 4; sizeId++) {
+          const step = sizeId === 3 ? 3 : 1;
+          for (let matrixId = 0; matrixId < 6; matrixId += step) {
+            if (copyBit() === 0) {
+              copyExpGolomb(); // scaling_list_pred_matrix_id_delta
+            } else {
+              const coefNum = Math.min(64, 1 << (4 + (sizeId << 1)));
+              if (sizeId > 1) {
+                copyExpGolomb(); // scaling_list_dc_coef_minus8 (se)
+              }
+              for (let k = 0; k < coefNum; k++) {
+                copyExpGolomb(); // scaling_list_delta_coef (se)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    copyBit(); // amp_enabled_flag
+    copyBit(); // sample_adaptive_offset_enabled_flag
+    if (copyBit() === 1) {
+      // pcm_enabled_flag
+      copyBits(4); // pcm_sample_bit_depth_luma_minus1
+      copyBits(4); // pcm_sample_bit_depth_chroma_minus1
+      copyExpGolomb(); // log2_min_pcm_luma_coding_block_size_minus3
+      copyExpGolomb(); // log2_diff_max_min_pcm_luma_coding_block_size
+      copyBit(); // pcm_loop_filter_disabled_flag
+    }
+
+    const numStRps = copyExpGolomb();
+    if (numStRps > 64) return sps;
+    const numDeltaPocs = new Int32Array(65);
+    for (let idx = 0; idx < numStRps; idx++) {
+      const interPred = idx !== 0 ? copyBit() : 0;
+      if (interPred === 1) {
+        // idx < numStRps so delta_idx_minus1 is absent (ITU-T H.265 §7.3.7), refIdx = idx - 1
+        const refIdx = idx - 1;
+        copyBit(); // delta_rps_sign
+        copyExpGolomb(); // abs_delta_rps_minus1
+        let nextCount = 0;
+        const refCount = numDeltaPocs[refIdx];
+        for (let j = 0; j <= refCount; j++) {
+          const used = copyBit();
+          const useDelta = used === 1 ? 1 : copyBit();
+          if (useDelta === 1) nextCount++;
+        }
+        if (nextCount > 32) return sps;
+        numDeltaPocs[idx] = nextCount;
+      } else {
+        const neg = copyExpGolomb();
+        const pos = copyExpGolomb();
+        if (neg + pos > 32) return sps;
+        numDeltaPocs[idx] = neg + pos;
+        for (let j = 0; j < neg; j++) {
+          copyExpGolomb(); // delta_poc_s0_minus1
+          copyBit(); // used_by_curr_pic_s0_flag
+        }
+        for (let j = 0; j < pos; j++) {
+          copyExpGolomb(); // delta_poc_s1_minus1
+          copyBit(); // used_by_curr_pic_s1_flag
+        }
+      }
+    }
+
+    if (copyBit() === 1) {
+      // long_term_ref_pics_present_flag
+      const numLt = copyExpGolomb();
+      if (numLt > 32) return sps;
+      for (let i = 0; i < numLt; i++) {
+        copyBits(log2MaxPocLsbMinus4 + 4);
+        copyBit();
+      }
+    }
+
+    copyBit(); // sps_temporal_mvp_enabled_flag
+    copyBit(); // strong_intra_smoothing_enabled_flag
+
+    const colorFullRange = colorFlags & 1;
+    const colorMatrixCode = (colorFlags >> 1) & 3;
+    const [colorPrimaries, colorTransfer, colorMatrix] =
+      colorMatrixCode === 1
+        ? [6, 13, 6]
+        : colorMatrixCode === 2
+        ? [9, 13, 9]
+        : [1, 13, 1];
+
+    const vuiPresent = r.readBit();
+    w.writeBit(1); // Force vui_parameters_present_flag = 1
+    if (vuiPresent === 0) {
+      w.writeBit(0); // aspect_ratio_info_present_flag
+      w.writeBit(0); // overscan_info_present_flag
+      w.writeBit(1); // video_signal_type_present_flag
+      w.writeBits(5, 3); // video_format = unspecified
+      w.writeBit(colorFullRange);
+      w.writeBit(1); // colour_description_present_flag
+      w.writeBits(colorPrimaries, 8);
+      w.writeBits(colorTransfer, 8);
+      w.writeBits(colorMatrix, 8);
+      // chroma_loc=0, neutral_chroma=0, field_seq=0, frame_field_info=0,
+      // default_display_window=0, vui_timing_info=0, bitstream_restriction=0
+      w.writeBits(0, 7);
+    } else {
+      if (copyBit() === 1) {
+        const arIdc = copyBits(8);
+        if (arIdc === 255) {
+          copyBits(16);
+          copyBits(16);
+        }
+      }
+      if (copyBit() === 1) {
+        copyBit(); // overscan_appropriate_flag
+      }
+      const vsPresent = r.readBit();
+      let vFmt = 5;
+      if (vsPresent === 1) {
+        vFmt = r.readBits(3);
+        r.readBit(); // orig video_full_range_flag
+        if (r.readBit() === 1) {
+          // orig colour_description_present_flag
+          r.readBits(8);
+          r.readBits(8);
+          r.readBits(8);
+        }
+      }
+      w.writeBit(1); // video_signal_type_present_flag = 1
+      w.writeBits(vFmt, 3);
+      w.writeBit(colorFullRange);
+      w.writeBit(1); // colour_description_present_flag = 1
+      w.writeBits(colorPrimaries, 8);
+      w.writeBits(colorTransfer, 8);
+      w.writeBits(colorMatrix, 8);
+    }
+
+    while (r.remainingBits() > 0) {
+      copyBit();
+    }
+
+    const newRbsp = w.finishRbsp();
+    const escaped: number[] = [sps[0], sps[1]];
+    let outZeros = 0;
+    for (let i = 0; i < newRbsp.byteLength; i++) {
+      const b = newRbsp[i];
+      if (outZeros >= 2 && b <= 0x03) {
+        escaped.push(0x03);
+        outZeros = 0;
+      }
+      escaped.push(b);
+      outZeros = b === 0 ? outZeros + 1 : 0;
+    }
+    return new Uint8Array(escaped);
+  } catch {
+    return sps;
+  }
+}
+
 function buildHvcCDecoderConfig(
   vps: Uint8Array,
-  sps: Uint8Array,
-  pps: Uint8Array
+  rawSps: Uint8Array,
+  pps: Uint8Array,
+  colorFlags?: number
 ): { hvcC: Uint8Array; codec: string } {
+  const sps = rewriteHevcSpsForHybridColor(rawSps, colorFlags);
   const rbsp = stripRbspHeaderBytes(sps, 24);
   const maxSubLayersMinus1 = rbsp.length > 0 ? (rbsp[0] >> 1) & 0x07 : 0;
   const temporalIdNested = rbsp.length > 0 ? rbsp[0] & 0x01 : 1;
@@ -1120,9 +1609,13 @@ function buildHvcCDecoderConfig(
   return { hvcC, codec };
 }
 
+export type ActiveVideoCodecKind = "h264" | "hevc" | "av1" | "vp9";
+
 export class HardwareH264StreamDecoder {
   private fallbackCodec: string;
   private hevcFallbackCodec: string | null;
+  private av1FallbackCodec: string | null = null;
+  private vp9FallbackCodec: string | null = null;
   private hardwareAcceleration: HardwareAcceleration;
   private readonly initialHardwareAcceleration: HardwareAcceleration;
   private swFallbackPixels = 0;
@@ -1130,6 +1623,7 @@ export class HardwareH264StreamDecoder {
   private configuredW = 0;
   private configuredH = 0;
   private configuredHevc = false;
+  private configuredCodecKind: ActiveVideoCodecKind = "h264";
   private activeAvcC: Uint8Array | null = null;
   private cachedAvcC: Uint8Array | null = null;
   private cachedCodec = "";
@@ -1148,7 +1642,12 @@ export class HardwareH264StreamDecoder {
   private lastKeyframeReqAt = 0;
   private errorCount = 0;
   private hevcErrorCount = 0;
+  private av1ErrorCount = 0;
+  private vp9ErrorCount = 0;
   private hevcDisabled = false;
+  private av1Disabled = false;
+  private vp9Disabled = false;
+  private lastReportedCodecKind: ActiveVideoCodecKind | null = null;
   private hasDecodedAnyFrame = false;
   private decodedFrameCount = 0;
   private fedChunksWithoutOutput = 0;
@@ -1165,6 +1664,7 @@ export class HardwareH264StreamDecoder {
     seq: number;
     isKey: boolean;
     isHevc: boolean;
+    codecKind: ActiveVideoCodecKind;
     isDualYuv444: boolean;
     chunkBytes: Uint8Array;
     auxIsKey?: boolean;
@@ -1180,6 +1680,7 @@ export class HardwareH264StreamDecoder {
       queueAtFeed: number;
       interFeedGapMs: number;
       isHevc: boolean;
+      codecKind: ActiveVideoCodecKind;
       isDualYuv444: boolean;
     }
   >();
@@ -1195,6 +1696,10 @@ export class HardwareH264StreamDecoder {
   private auxWaitingForKey = true;
   private auxLastFedSeq = 0;
   private dualModeActive = false;
+  private pendingHybridMasksBySeq = new Map<number, HybridVideoMaskMeta>();
+  private lastHybridColorFlags: number | undefined = undefined;
+  private lastAppliedColorFlags: number | undefined = undefined;
+  private lastAppliedHevcColorFlags: number | undefined = undefined;
   private liveYuv444Active = false;
   private mainCopyRing: Uint8Array[] = [];
   private mainCopyRingIdx = 0;
@@ -1231,6 +1736,8 @@ export class HardwareH264StreamDecoder {
     remainingBacklog: number
   ) => void;
   public onYuv444StateChange?: (active: boolean) => void;
+  public onActiveCodecChange?: (codec: ActiveVideoCodecKind) => void;
+  public onCodecFallback?: (failedCodec: "hevc" | "av1" | "vp9") => void;
   private onNeedKeyframe: () => void;
   private onFatalFallback: () => void;
   private onHevcFallback?: () => void;
@@ -1250,10 +1757,18 @@ export class HardwareH264StreamDecoder {
     onFatalFallback: () => void,
     hardwareAcceleration: HardwareAcceleration = "prefer-hardware",
     hevcFallbackCodec: string | null = null,
-    onHevcFallback?: () => void
+    onHevcFallback?: () => void,
+    extraOptions?: {
+      av1Codec?: string | null;
+      vp9Codec?: string | null;
+      onActiveCodecChange?: (codec: ActiveVideoCodecKind) => void;
+      onCodecFallback?: (failedCodec: "hevc" | "av1" | "vp9") => void;
+    }
   ) {
     this.fallbackCodec = codec;
     this.hevcFallbackCodec = hevcFallbackCodec;
+    this.av1FallbackCodec = extraOptions?.av1Codec ?? null;
+    this.vp9FallbackCodec = extraOptions?.vp9Codec ?? null;
     this.cachedCodec = codec;
     this.cachedHevcCodec = hevcFallbackCodec || "hvc1.1.6.L120.B0";
     this.hardwareAcceleration = hardwareAcceleration;
@@ -1262,6 +1777,16 @@ export class HardwareH264StreamDecoder {
     this.onNeedKeyframe = onNeedKeyframe;
     this.onFatalFallback = onFatalFallback;
     this.onHevcFallback = onHevcFallback;
+    this.onActiveCodecChange = extraOptions?.onActiveCodecChange;
+    this.onCodecFallback = extraOptions?.onCodecFallback;
+  }
+
+  public setAlternativeCodecs(
+    av1Codec: string | null,
+    vp9Codec: string | null
+  ): void {
+    this.av1FallbackCodec = av1Codec;
+    this.vp9FallbackCodec = vp9Codec;
   }
 
   public getDecodedFrameCount(): number {
@@ -1336,8 +1861,31 @@ export class HardwareH264StreamDecoder {
     this.lastFeedAtMs = 0;
     this.queueHighSince = 0;
     this.metaByTs.clear();
+    this.pendingHybridMasksBySeq.clear();
+    this.lastHybridColorFlags = undefined;
+    this.lastAppliedColorFlags = undefined;
+    this.lastAppliedHevcColorFlags = undefined;
+    this.cachedAvcC = null;
+    this.cachedHvcC = null;
+    this.lastStructuralSps = null;
     this.clearPendingDualPairings();
+    this.lastReportedCodecKind = null;
     this.setLiveYuv444(false);
+  }
+
+  public reenableAltCodec(kind?: "hevc" | "av1" | "vp9"): void {
+    if (!kind || kind === "hevc") {
+      this.hevcDisabled = false;
+      this.hevcErrorCount = 0;
+    }
+    if (!kind || kind === "av1") {
+      this.av1Disabled = false;
+      this.av1ErrorCount = 0;
+    }
+    if (!kind || kind === "vp9") {
+      this.vp9Disabled = false;
+      this.vp9ErrorCount = 0;
+    }
   }
 
   private requestKeyframeThrottled() {
@@ -1379,16 +1927,51 @@ export class HardwareH264StreamDecoder {
     return false;
   }
 
+  private handleAltCodecError(
+    kind: "hevc" | "av1" | "vp9",
+    closeFirst: boolean
+  ): void {
+    if (closeFirst) {
+      this.closeDecoder();
+    }
+    this.waitingForKey = true;
+    if (kind === "hevc") {
+      this.hevcErrorCount++;
+      if (this.hevcErrorCount >= 2 && !this.hevcDisabled) {
+        this.hevcDisabled = true;
+        this.onCodecFallback?.("hevc");
+        this.onHevcFallback?.();
+        return;
+      }
+    } else if (kind === "av1") {
+      this.av1ErrorCount++;
+      if (this.av1ErrorCount >= 2 && !this.av1Disabled) {
+        this.av1Disabled = true;
+        this.onCodecFallback?.("av1");
+        return;
+      }
+    } else {
+      this.vp9ErrorCount++;
+      if (this.vp9ErrorCount >= 2 && !this.vp9Disabled) {
+        this.vp9Disabled = true;
+        this.onCodecFallback?.("vp9");
+        return;
+      }
+    }
+    this.requestKeyframeThrottled();
+  }
+
   private ensureDecoder(
     w: number,
     h: number,
     codec: string,
     description: Uint8Array | null,
-    isHevc: boolean
+    isHevc: boolean,
+    codecKind: ActiveVideoCodecKind = isHevc ? "hevc" : "h264"
   ): boolean {
     if (this.disposed) return false;
     if (
-      !isHevc &&
+      codecKind === "h264" &&
       this.hardwareAcceleration === "prefer-software" &&
       this.initialHardwareAcceleration !== "prefer-software" &&
       this.swFallbackPixels > 1920 * 1200 &&
@@ -1413,11 +1996,12 @@ export class HardwareH264StreamDecoder {
       this.configuredW === w &&
       this.configuredH === h &&
       this.configuredHevc === isHevc &&
+      this.configuredCodecKind === codecKind &&
       sameDesc
     ) {
       return true;
     }
-    this.closeDecoder();
+    this.closeDecoder(true);
     try {
       const dec = new VideoDecoder({
         output: (vf: VideoFrame) => {
@@ -1435,10 +2019,11 @@ export class HardwareH264StreamDecoder {
           const fseq = meta?.seq || Math.max(1, Math.round(vf.timestamp / 16667));
           const nowOut = performance.now();
           const prevOut = this.lastOutputAt;
-          // Separate true single-frame hardware decode + IPC cost (`hwDecodeMs`, 0.1ms precision)
-          // from prior in-flight frame wait when `queueAtFeed > 0`!
+          // Separate true marginal per-frame hardware service time (`nowOut - prevOut`) from
+          // hardware pipeline latency whenever a chunk overlapped an in-flight frame (`prevOut > meta.fedAt`),
+          // including Android AMediaCodec where `decodeQueueSize` drains to 0 on NDK input-slot enqueue.
           const effectiveStart = meta
-            ? meta.queueAtFeed > 0 && prevOut > meta.fedAt
+            ? prevOut > meta.fedAt
               ? prevOut
               : meta.fedAt
             : nowOut - 2.0;
@@ -1448,13 +2033,14 @@ export class HardwareH264StreamDecoder {
           );
           if (
             meta &&
-            meta.queueAtFeed === 0 &&
-            meta.interFeedGapMs >= 150 &&
-            decodeMs > 80
+            prevOut <= meta.fedAt &&
+            (this.decodedFrameCount === 0 || meta.interFeedGapMs >= 150) &&
+            decodeMs > 32
           ) {
-            decodeMs = Math.min(decodeMs, 32);
+            decodeMs = 32;
           }
           const pktIsHevc = meta?.isHevc ?? isHevc;
+          const pktCodecKind: ActiveVideoCodecKind = meta?.codecKind ?? codecKind;
           const pktIsDual = meta?.isDualYuv444 ?? false;
           this.hasDecodedAnyFrame = true;
           this.decodedFrameCount += 1;
@@ -1463,8 +2049,20 @@ export class HardwareH264StreamDecoder {
           this.unansweredChunkSince = 0;
           this.queueHighSince = 0;
           this.errorCount = 0;
-          if (pktIsHevc) {
+          if (pktCodecKind === "hevc") {
             this.hevcErrorCount = 0;
+          } else if (pktCodecKind === "av1") {
+            this.av1ErrorCount = 0;
+          } else if (pktCodecKind === "vp9") {
+            this.vp9ErrorCount = 0;
+          }
+          if (this.lastReportedCodecKind !== pktCodecKind) {
+            this.lastReportedCodecKind = pktCodecKind;
+            try {
+              this.onActiveCodecChange?.(pktCodecKind);
+            } catch {
+              // ignore listener errors
+            }
           }
           const remainingBacklog =
             (dec.state === "configured" ? dec.decodeQueueSize : 0) +
@@ -1536,18 +2134,10 @@ export class HardwareH264StreamDecoder {
           logDiag(
             "warn",
             "video.decoder",
-            `${isHevc ? "HEVC" : "H264"} VideoDecoder error (${cfgW}x${cfgH}): ${errMsg}`
+            `${codecKind.toUpperCase()} VideoDecoder error (${cfgW}x${cfgH}): ${errMsg}`
           );
-          if (isHevc) {
-            this.hevcErrorCount++;
-            this.closeDecoder();
-            this.waitingForKey = true;
-            if (this.hevcErrorCount >= 2 && !this.hevcDisabled) {
-              this.hevcDisabled = true;
-              this.onHevcFallback?.();
-              return;
-            }
-            this.requestKeyframeThrottled();
+          if (codecKind === "hevc" || codecKind === "av1" || codecKind === "vp9") {
+            this.handleAltCodecError(codecKind, true);
             return;
           }
           if (this.handleH264DecoderError(cfgW, cfgH, true)) {
@@ -1556,27 +2146,50 @@ export class HardwareH264StreamDecoder {
           this.requestKeyframeThrottled();
         },
       });
-      const codecAttempts = isHevc
-        ? Array.from(
-            new Set([
-              codec,
-              codec.replace(/^hvc1\./, "hev1."),
-              this.hevcFallbackCodec || "hvc1.1.6.L120.B0",
-              "hev1.1.6.L120.B0",
-              "hvc1.1.6.L93.B0",
-            ])
-          )
-        : Array.from(
-            new Set([
-              codec,
-              codec.startsWith("avc1.64") ? "avc1.640033" : "avc1.4d4033",
-              codec.startsWith("avc1.64") ? "avc1.64002a" : "avc1.4d402a",
-              this.fallbackCodec,
-              "avc1.64002a",
-              "avc1.42e02a",
-              "avc1.42e028",
-            ])
-          );
+      const codecAttempts =
+        codecKind === "av1"
+          ? Array.from(
+              new Set(
+                [
+                  codec,
+                  this.av1FallbackCodec,
+                  "av01.0.08M.08",
+                  "av01.0.04M.08",
+                ].filter((c): c is string => Boolean(c))
+              )
+            )
+          : codecKind === "vp9"
+          ? Array.from(
+              new Set(
+                [
+                  codec,
+                  this.vp9FallbackCodec,
+                  "vp09.00.31.08",
+                  "vp09.00.10.08",
+                ].filter((c): c is string => Boolean(c))
+              )
+            )
+          : isHevc
+          ? Array.from(
+              new Set([
+                codec,
+                codec.replace(/^hvc1\./, "hev1."),
+                this.hevcFallbackCodec || "hvc1.1.6.L120.B0",
+                "hev1.1.6.L120.B0",
+                "hvc1.1.6.L93.B0",
+              ])
+            )
+          : Array.from(
+              new Set([
+                codec,
+                codec.startsWith("avc1.64") ? "avc1.640033" : "avc1.4d4033",
+                codec.startsWith("avc1.64") ? "avc1.64002a" : "avc1.4d402a",
+                this.fallbackCodec,
+                "avc1.64002a",
+                "avc1.42e02a",
+                "avc1.42e028",
+              ])
+            );
       const accelAttempts: HardwareAcceleration[] =
         this.hardwareAcceleration === "prefer-hardware"
           ? ["prefer-hardware", "no-preference"]
@@ -1621,26 +2234,20 @@ export class HardwareH264StreamDecoder {
       logDiag(
         "info",
         "video.decoder",
-        `configured ${isHevc ? "HEVC" : "H264"} codec=${chosenCodec} ${w}x${h} hw=${chosenAccel}`
+        `configured ${codecKind.toUpperCase()} codec=${chosenCodec} ${w}x${h} hw=${chosenAccel}`
       );
       this.decoder = dec;
       this.configuredW = w;
       this.configuredH = h;
       this.configuredHevc = isHevc;
+      this.configuredCodecKind = codecKind;
       this.activeAvcC = description ? new Uint8Array(description) : null;
       // A freshly configured WebCodecs `VideoDecoder` strictly requires its first chunk to be `"key"`.
       this.waitingForKey = true;
       return true;
     } catch {
-      if (isHevc) {
-        this.hevcErrorCount++;
-        this.waitingForKey = true;
-        if (this.hevcErrorCount >= 2 && !this.hevcDisabled) {
-          this.hevcDisabled = true;
-          this.onHevcFallback?.();
-          return false;
-        }
-        this.requestKeyframeThrottled();
+      if (codecKind === "hevc" || codecKind === "av1" || codecKind === "vp9") {
+        this.handleAltCodecError(codecKind, false);
         return false;
       }
       if (this.handleH264DecoderError(w, h, false)) {
@@ -1923,18 +2530,62 @@ export class HardwareH264StreamDecoder {
     const headerKey = (flags & 1) !== 0;
     const pktIsHevc = (flags & 2) !== 0;
     const pktIsYuv444Dual = (flags & 4) !== 0;
+    const pktIsAv1 = (flags & 8) !== 0;
+    const pktIsVp9 = (flags & 16) !== 0;
+    const pktHasHybridMask = (flags & LIVE_H264_FLAG_HYBRID_MASK) !== 0;
+    const codecKind: ActiveVideoCodecKind = pktIsAv1
+      ? "av1"
+      : pktIsVp9
+      ? "vp9"
+      : pktIsHevc
+      ? "hevc"
+      : "h264";
     if (w <= 0 || h <= 0) return false;
+    if (pktIsAv1 && this.av1Disabled) {
+      this.onCodecFallback?.("av1");
+      return true;
+    }
+    if (pktIsVp9 && this.vp9Disabled) {
+      this.onCodecFallback?.("vp9");
+      return true;
+    }
     if (pktIsHevc && this.hevcDisabled) {
+      this.onCodecFallback?.("hevc");
       this.onHevcFallback?.();
       return true;
     }
     if (seq === this.lastFedSeq && !headerKey) return true;
 
-    const rawBody = new Uint8Array(buf, 20);
+    let rawBody = new Uint8Array(buf, 20);
+    let pktBypassBridge = false;
+    if (pktHasHybridMask) {
+      if (rawBody.byteLength < 4) return false;
+      const maskLen = rawBody[0] | (rawBody[1] << 8);
+      const colorFlags = rawBody[2];
+      const gridCols = rawBody[3];
+      if (rawBody.byteLength < 4 + maskLen) return false;
+      pktBypassBridge = (colorFlags & 0x08) !== 0;
+      const maskColorFlags = colorFlags & 0x07;
+      const maskBytes = rawBody.subarray(4, 4 + maskLen);
+      if (this.pendingHybridMasksBySeq.size >= 64) {
+        const oldest = this.pendingHybridMasksBySeq.keys().next().value;
+        if (oldest !== undefined) this.pendingHybridMasksBySeq.delete(oldest);
+      }
+      this.pendingHybridMasksBySeq.set(seq >>> 0, {
+        colorFlags: maskColorFlags,
+        gridCols,
+        dirtyTileBitmap: new Uint8Array(maskBytes),
+        isKeyframe: headerKey,
+      });
+      this.lastHybridColorFlags = maskColorFlags;
+      rawBody = rawBody.subarray(4 + maskLen);
+    } else if (this.lastHybridColorFlags !== undefined) {
+      this.lastHybridColorFlags = undefined;
+    }
     let rawAnnexB: Uint8Array = rawBody;
     let auxAnnexB: Uint8Array | null = null;
     if (pktIsYuv444Dual) {
-      if (pktIsHevc) return false;
+      if (pktIsHevc || pktIsAv1 || pktIsVp9) return false;
       const parts = parseDualYuv444Packet(rawBody);
       if (!parts) {
         this.requestKeyframeThrottled();
@@ -1950,20 +2601,39 @@ export class HardwareH264StreamDecoder {
     }
     let chunkBytes: Uint8Array = rawAnnexB;
     let isKey = headerKey;
-    let targetCodec = pktIsHevc
+    let targetCodec = pktIsAv1
+      ? this.av1FallbackCodec || "av01.0.08M.08"
+      : pktIsVp9
+      ? this.vp9FallbackCodec || "vp09.00.31.08"
+      : pktIsHevc
       ? this.hevcFallbackCodec || "hvc1.1.6.L120.B0"
       : this.fallbackCodec;
     let targetDesc: Uint8Array | null = null;
 
-    if (pktIsHevc) {
+    if (pktIsAv1 || pktIsVp9) {
+      // Raw AV1 OBU / VP9 frame payloads feed directly into WebCodecs without avcC/hvcC wrapping.
+      chunkBytes = rawAnnexB;
+      targetDesc = null;
+    } else if (pktIsHevc) {
       const parsed = parseAnnexBToHevc(rawAnnexB);
+      const frameIsHevcKey = headerKey || parsed.hasIdr;
       let paramsChanged = false;
+      const hevcColorFlagsChanged = this.lastHybridColorFlags !== this.lastAppliedHevcColorFlags;
       if (parsed.vps && parsed.vps.byteLength >= 4 && !arraysEqual(this.lastHevcVps, parsed.vps)) {
         this.lastHevcVps = new Uint8Array(parsed.vps);
         paramsChanged = true;
       }
       if (parsed.sps && parsed.sps.byteLength >= 4 && !arraysEqual(this.lastHevcSps, parsed.sps)) {
         this.lastHevcSps = new Uint8Array(parsed.sps);
+        this.lastAppliedHevcColorFlags = this.lastHybridColorFlags;
+        paramsChanged = true;
+      } else if (
+        hevcColorFlagsChanged &&
+        frameIsHevcKey &&
+        this.lastHevcSps &&
+        this.lastHevcSps.byteLength >= 4
+      ) {
+        this.lastAppliedHevcColorFlags = this.lastHybridColorFlags;
         paramsChanged = true;
       }
       if (parsed.pps && parsed.pps.byteLength >= 2 && !arraysEqual(this.lastHevcPps, parsed.pps)) {
@@ -1981,7 +2651,12 @@ export class HardwareH264StreamDecoder {
         return true;
       }
       if (paramsChanged || !this.cachedHvcC) {
-        const built = buildHvcCDecoderConfig(this.lastHevcVps, this.lastHevcSps, this.lastHevcPps);
+        const built = buildHvcCDecoderConfig(
+          this.lastHevcVps,
+          this.lastHevcSps,
+          this.lastHevcPps,
+          this.lastAppliedHevcColorFlags
+        );
         this.cachedHvcC = built.hvcC;
         this.cachedHevcCodec = built.codec;
       }
@@ -1990,15 +2665,35 @@ export class HardwareH264StreamDecoder {
       chunkBytes = parsed.hvccPayload;
     } else if (!this.useAnnexBFallback) {
       const parsed = parseAnnexBToAvc(rawAnnexB);
+      const frameIsKey = headerKey || parsed.hasIdr;
       let paramsChanged = false;
+      const colorFlagsChanged = this.lastHybridColorFlags !== this.lastAppliedColorFlags;
       if (parsed.sps && parsed.sps.byteLength >= 4 && !arraysEqual(this.lastSps, parsed.sps)) {
-        const nextStructuralSps = rewriteH264SpsForZeroLatency(parsed.sps, true);
+        const nextStructuralSps = rewriteH264SpsForZeroLatency(
+          parsed.sps,
+          true,
+          this.lastHybridColorFlags
+        );
         const structuralChanged = !arraysEqual(this.lastStructuralSps, nextStructuralSps);
         this.lastSps = new Uint8Array(parsed.sps);
+        this.lastAppliedColorFlags = this.lastHybridColorFlags;
         if (structuralChanged) {
           this.lastStructuralSps = nextStructuralSps;
           paramsChanged = true;
         }
+      } else if (
+        colorFlagsChanged &&
+        frameIsKey &&
+        this.lastSps &&
+        this.lastSps.byteLength >= 4
+      ) {
+        this.lastAppliedColorFlags = this.lastHybridColorFlags;
+        this.lastStructuralSps = rewriteH264SpsForZeroLatency(
+          this.lastSps,
+          true,
+          this.lastHybridColorFlags
+        );
+        paramsChanged = true;
       }
       if (parsed.pps && parsed.pps.byteLength >= 1 && !arraysEqual(this.lastPps, parsed.pps)) {
         this.lastPps = new Uint8Array(parsed.pps);
@@ -2015,7 +2710,11 @@ export class HardwareH264StreamDecoder {
         return true;
       }
       if (paramsChanged || !this.cachedAvcC) {
-        const built = buildAvcCDecoderConfig(this.lastSps, this.lastPps);
+        const built = buildAvcCDecoderConfig(
+          this.lastSps,
+          this.lastPps,
+          this.lastAppliedColorFlags
+        );
         this.cachedAvcC = built.avcC;
         this.cachedCodec = built.codec;
       }
@@ -2036,7 +2735,10 @@ export class HardwareH264StreamDecoder {
       this.waitingForKey = false;
     } else if (!isKey && this.lastFedSeq > 0) {
       const expectedSeq = (this.lastFedSeq + 1) >>> 0;
-      if (seq !== expectedSeq) {
+      const seqDelta = (seq - expectedSeq) >>> 0;
+      const validBypassBridge =
+        pktHasHybridMask && pktBypassBridge && seqDelta > 0 && seqDelta <= 512;
+      if (seq !== expectedSeq && !validBypassBridge) {
         // Strict P-frame reference continuity: NEVER feed out-of-order or skipped P-frames!
         // Immediately request a fresh IDR keyframe so macroblock mosaic can never appear.
         this.waitingForKey = true;
@@ -2045,7 +2747,7 @@ export class HardwareH264StreamDecoder {
       }
     }
 
-    if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc) || !this.decoder) return true;
+    if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc, codecKind) || !this.decoder) return true;
     if (this.waitingForKey) {
       if (!isKey) {
         this.requestKeyframeThrottled();
@@ -2137,13 +2839,14 @@ export class HardwareH264StreamDecoder {
     }
 
     this.lastFedSeq = seq;
-    // Cap in-flight hardware `VideoDecoder` depth at 4 chunks (`MAX_IN_FLIGHT_HW_DECODES = 4`)
-    // so Android MediaCodec 2-frame DPB pools can run without starving while preventing stacked
+    const maxInFlightHwDecodes = getMaxInFlightHwDecodes();
+    // Cap in-flight hardware `VideoDecoder` depth (2 on Desktop for lowest latency; 4 on Android
+    // so MediaCodec 2-frame DPB pools can run without starving) while preventing stacked
     // multi-lane Relay / UDP burst waits from overwhelming GPU surface pools.
     const MAX_PENDING_JS_CHUNKS = 18;
     if (
       !isKey &&
-      (this.pendingChunks.length > 0 || qSize >= MAX_IN_FLIGHT_HW_DECODES)
+      (this.pendingChunks.length > 0 || qSize >= maxInFlightHwDecodes)
     ) {
       if (this.pendingChunks.length >= MAX_PENDING_JS_CHUNKS) {
         const wedgedDrought =
@@ -2170,6 +2873,7 @@ export class HardwareH264StreamDecoder {
         seq,
         isKey: false,
         isHevc: pktIsHevc,
+        codecKind,
         isDualYuv444: pktIsYuv444Dual,
         chunkBytes: new Uint8Array(chunkBytes),
         auxIsKey: preparedAux?.isKey,
@@ -2187,24 +2891,27 @@ export class HardwareH264StreamDecoder {
       pktIsYuv444Dual,
       chunkBytes,
       nowFeed,
-      preparedAux
+      preparedAux,
+      codecKind
     );
   }
 
   private drainPendingChunks() {
+    const maxInFlightHwDecodes = getMaxInFlightHwDecodes();
     while (
       !this.disposed &&
       !this.waitingForKey &&
       this.pendingChunks.length > 0 &&
       this.decoder &&
       this.decoder.state === "configured" &&
-      this.decoder.decodeQueueSize < MAX_IN_FLIGHT_HW_DECODES
+      this.decoder.decodeQueueSize < maxInFlightHwDecodes
     ) {
       const next = this.pendingChunks.shift()!;
       if (
         next.w !== this.configuredW ||
         next.h !== this.configuredH ||
-        next.isHevc !== this.configuredHevc
+        next.isHevc !== this.configuredHevc ||
+        next.codecKind !== this.configuredCodecKind
       ) {
         this.pendingChunks.length = 0;
         this.waitingForKey = true;
@@ -2224,7 +2931,8 @@ export class HardwareH264StreamDecoder {
           next.isDualYuv444,
           next.chunkBytes,
           performance.now(),
-          nextAux
+          nextAux,
+          next.codecKind
         )
       ) {
         break;
@@ -2241,7 +2949,8 @@ export class HardwareH264StreamDecoder {
     pktIsDualYuv444: boolean,
     chunkBytes: Uint8Array,
     nowFeed: number,
-    preparedAux: { isKey: boolean; chunkBytes: Uint8Array } | null = null
+    preparedAux: { isKey: boolean; chunkBytes: Uint8Array } | null = null,
+    codecKind: ActiveVideoCodecKind = pktIsHevc ? "hevc" : "h264"
   ): boolean {
     if (!this.decoder || this.decoder.state !== "configured") {
       this.waitingForKey = true;
@@ -2262,6 +2971,7 @@ export class HardwareH264StreamDecoder {
       queueAtFeed,
       interFeedGapMs,
       isHevc: pktIsHevc,
+      codecKind,
       isDualYuv444: pktIsDualYuv444,
     });
     try {
@@ -2280,16 +2990,8 @@ export class HardwareH264StreamDecoder {
       this.chunksSinceLastOutput += 1;
     } catch {
       this.pendingChunks.length = 0;
-      if (pktIsHevc) {
-        this.hevcErrorCount++;
-        this.closeDecoder();
-        this.waitingForKey = true;
-        if (this.hevcErrorCount >= 2 && !this.hevcDisabled) {
-          this.hevcDisabled = true;
-          this.onHevcFallback?.();
-          return true;
-        }
-        this.requestKeyframeThrottled();
+      if (codecKind === "hevc" || codecKind === "av1" || codecKind === "vp9") {
+        this.handleAltCodecError(codecKind, true);
         return true;
       }
       if (this.handleH264DecoderError(w, h, true)) {
@@ -2300,7 +3002,7 @@ export class HardwareH264StreamDecoder {
     return true;
   }
 
-  private closeDecoder() {
+  private closeDecoder(preservePendingMasks = false) {
     this.pendingChunks.length = 0;
     if (this.decoder) {
       try {
@@ -2321,6 +3023,50 @@ export class HardwareH264StreamDecoder {
     this.chunksSinceLastOutput = 0;
     this.unansweredChunkSince = 0;
     this.metaByTs.clear();
+    if (!preservePendingMasks) {
+      this.pendingHybridMasksBySeq.clear();
+    }
+  }
+
+  public consumeHybridMaskForSeq(seq: number): HybridVideoMaskMeta | null {
+    const key = seq >>> 0;
+    const meta = this.pendingHybridMasksBySeq.get(key) ?? null;
+    if (meta) {
+      this.pendingHybridMasksBySeq.delete(key);
+    }
+    return meta;
+  }
+
+  /**
+   * Consumes and unions all queued hybrid masks up to `seq` (inclusive, wrap-safe u32)
+   * so coalesced/dropped `VideoFrame`s never lose their dirty-tile updates (#63).
+   */
+  public consumeAccumulatedHybridMaskUpToSeq(seq: number): HybridVideoMaskMeta | null {
+    const target = seq >>> 0;
+    const matchedKeys: number[] = [];
+    for (const k of this.pendingHybridMasksBySeq.keys()) {
+      const delta = (target - k) >>> 0;
+      if (delta < 0x80000000) {
+        matchedKeys.push(k);
+      }
+    }
+    if (matchedKeys.length === 0) return null;
+    if (matchedKeys.length === 1) {
+      const k = matchedKeys[0];
+      const meta = this.pendingHybridMasksBySeq.get(k) ?? null;
+      this.pendingHybridMasksBySeq.delete(k);
+      return meta;
+    }
+    // Sort chronologically (oldest -> newest) in wrap-safe u32 order.
+    matchedKeys.sort((a, b) => ((target - b) >>> 0) - ((target - a) >>> 0));
+    const entries: HybridVideoMaskMeta[] = [];
+    for (const k of matchedKeys) {
+      const m = this.pendingHybridMasksBySeq.get(k);
+      this.pendingHybridMasksBySeq.delete(k);
+      if (m) entries.push(m);
+    }
+    if (entries.length === 0) return null;
+    return mergeHybridVideoMasks(entries);
   }
 
   public dispose() {

@@ -7,7 +7,10 @@ import {
   formatBookmarkAddressLabel,
 } from "../types/remote";
 import type { DesktopSplitHomeProps } from "./DesktopSplitHome";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { isLanEndpointAddr, isOverlayMeshAddr } from "../utils/lanTransport";
+import { resolveHomePeerIdNoticeState } from "../utils/selfHostedPrivateLink";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
@@ -30,8 +33,14 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
     t, scanning, onScanLan, onSaveDeviceName, agentHostStatus, account, privateCloud,
     onUpdateHostPreferences, onToggleLocalHosting, onOpenSettings, onShowToast,
     onRemoveBookmark, onConnectAddr, onConnectAssistInput, bookmarks, deviceMetaMap, connecting,
-    desktopPermissions, onRequestCapturePerm, onOpenA11yWizard,
+    desktopPermissions, onRequestCapturePerm, onOpenA11yWizard, onRequestWindowsAdmin,
   } = model;
+  const localPeerNotice = resolveHomePeerIdNoticeState({
+    hasLocalPeerCode: Boolean(privateCloud?.peer_code),
+    signedIn: Boolean(account?.signed_in),
+    privateCloudEnabled: Boolean(privateCloud?.enabled),
+    mobileControllerOnly: Boolean(privateCloud?.mobile_controller_only),
+  });
   const [editingSelfName, setEditingSelfName] = useState(false);
   const [selfNameDraft, setSelfNameDraft] = useState("");
   const localPeerCodeRaw = privateCloud?.peer_code || "";
@@ -51,10 +60,23 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
     connect: (display: string) => void, remove?: (display: string) => void) {
     const remark = deviceMetaMap[deviceId]?.remark?.trim();
     const name = remark || rawTitle;
+    const isOverlay = isOverlayMeshAddr(addr);
+    const isLan = !isOverlay && isLanEndpointAddr(addr);
     return <div key={deviceId + ":" + addr} className="flex items-center gap-3 border-b py-3 last:border-b-0">
       <Monitor aria-hidden className="size-4 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1">
-        <div className="truncate font-medium">{name}</div>
+        <div className="flex items-center gap-1.5">
+          <span className="truncate font-medium">{name}</span>
+          {isOverlay ? (
+            <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+              {t("hosts.badgeOverlayShort")}
+            </Badge>
+          ) : isLan ? (
+            <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+              {t("hosts.badgeLanShort")}
+            </Badge>
+          ) : null}
+        </div>
         <div className="truncate text-xs text-muted-foreground">{addr}{protectedPeer && " · " + t("proHome.assistFavHasPin")}</div>
       </div>
       <Button type="button" size="sm" variant="outline" disabled={connecting} onClick={() => connect(name)}>
@@ -66,7 +88,7 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
           <DropdownMenuItem onSelect={() => editRemark({ deviceId, rawTitle, draft: remark ?? "" })}>
-            <Pencil />{t("bento.remarkBtn")}
+            <Pencil />{model.onUpdateHostEndpoints ? t("hosts.endpointsManageBtn") : t("bento.remarkBtn")}
           </DropdownMenuItem>
           {remove && <DropdownMenuItem variant="destructive" onSelect={() => remove(name)}>
             <Trash2 />{t("hosts.deleteAction")}
@@ -225,15 +247,69 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
             </div>
           );
         })()}
+        {desktopPermissions?.platform === "windows" &&
+          desktopPermissions.supported &&
+          !desktopPermissions.is_elevated && (
+          <div
+            role="alert"
+            className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-500" />
+              <div className="min-w-0 flex-1 space-y-2">
+                <div className="text-[13px] font-semibold">{t("kuku.winAdminBannerTitle")}</div>
+                <p className="text-xs leading-relaxed text-muted-foreground">{t("kuku.winAdminBannerDesc")}</p>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => {
+                      if (onRequestWindowsAdmin) onRequestWindowsAdmin();
+                      else onOpenSettings("security");
+                    }}
+                  >
+                    {t("kuku.winAdminBtn")}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
         <div className="my-5 rounded-xl border px-5 py-4">
           <div className="flex flex-wrap justify-between gap-4">
             <div>
               <p className="text-[13px] text-muted-foreground">{t("proHome.assistLocalIdLabel")}</p>
               <p className="mt-1 select-text text-2xl font-semibold tracking-wide tabular-nums">{formattedLocalPeerCode}</p>
-              {!localPeerCodeRaw ? (
+              {localPeerNotice.kind === "setup" ? (
                 <p className="mt-2 text-xs text-muted-foreground">{t("desk.idSetup")}</p>
-              ) : !account?.signed_in && !privateCloud?.enabled ? (
-                <p className="mt-2 text-xs text-muted-foreground">{t("desk.idLanOnlyNotice")}</p>
+              ) : localPeerNotice.kind === "mobile_self_account_only" ? (
+                <div className="mt-2 space-y-2">
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {t("desk.idMobileSelfAccountOnlyNotice")}
+                  </p>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => onOpenSettings("account")}
+                  >
+                    {t("app.signInBtn")}
+                  </Button>
+                </div>
+              ) : localPeerNotice.kind === "lan_only" ? (
+                <div className="mt-2 space-y-2">
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {t("desk.idLanOnlyNotice")}
+                  </p>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => onOpenSettings("private_net")}
+                  >
+                    {t("desk.openPrivateCloudSettingsBtn")}
+                  </Button>
+                </div>
               ) : null}
             </div>
             <div>
@@ -250,16 +326,35 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
             <Button type="button" variant="outline" size="sm" onClick={copyInvite}><Copy />{t("desk.copyInvite")}</Button>
           </div>
         </div>
-        {agentHostStatus?.supported && <div className="flex items-center gap-5 py-3">
-          <div className="flex-1">
-            <Label htmlFor="ku-lan">{t("desk.localOnly")}</Label>
-            <p id="ku-lan-explain" className="mt-1.5 text-[13px] text-muted-foreground">{t("desk.localHint")}</p>
+        {agentHostStatus?.supported && <div className="space-y-3 py-3">
+          <div className="flex items-center gap-5">
+            <div className="flex-1">
+              <Label htmlFor="ku-lan">{t("desk.localOnly")}</Label>
+              <p id="ku-lan-explain" className="mt-1.5 text-[13px] text-muted-foreground">{t("desk.localHint")}</p>
+            </div>
+            <Switch id="ku-lan" aria-describedby="ku-lan-explain" checked={Boolean(agentHostStatus.lan_only_mode)}
+              onCheckedChange={next => {
+                if (onUpdateHostPreferences) onUpdateHostPreferences({lanOnlyMode: next});
+                else void remoteApi.setAgentHostPreferences({lanOnlyMode: next});
+              }}/>
           </div>
-          <Switch id="ku-lan" aria-describedby="ku-lan-explain" checked={Boolean(agentHostStatus.lan_only_mode)}
-            onCheckedChange={next => {
-              if (onUpdateHostPreferences) onUpdateHostPreferences({lanOnlyMode: next});
-              else void remoteApi.setAgentHostPreferences({lanOnlyMode: next});
-            }}/>
+          {Boolean(agentHostStatus.lan_only_mode) && (
+            <div className="flex items-center gap-5 border-l-2 pl-3">
+              <div className="flex-1">
+                <Label htmlFor="ku-lan-overlay" className="text-xs">{t("kuku.lanAllowOverlayMeshTitle")}</Label>
+                <p id="ku-lan-overlay-explain" className="mt-1 text-xs text-muted-foreground">{t("kuku.lanAllowOverlayMeshDesc")}</p>
+              </div>
+              <Switch
+                id="ku-lan-overlay"
+                aria-describedby="ku-lan-overlay-explain"
+                checked={agentHostStatus.lan_allow_overlay_mesh ?? true}
+                onCheckedChange={next => {
+                  if (onUpdateHostPreferences) onUpdateHostPreferences({ lanAllowOverlayMesh: next });
+                  else void remoteApi.setAgentHostPreferences({ lanAllowOverlayMesh: next });
+                }}
+              />
+            </div>
+          )}
         </div>}
         <div className="mt-2 flex flex-wrap items-start justify-between gap-2 border-t pt-4">
           <LanAddress model={model} />

@@ -15,6 +15,27 @@
 
 export type StageScaleMode = "adaptive" | "cover" | "actual_1_1" | "stretch" | "custom";
 
+export type StageRotationDeg = 0 | 90 | 180 | -90;
+
+export function normalizeStageRotationDeg(rot?: boolean | number | null): StageRotationDeg {
+  if (rot === -90 || rot === 270) return -90;
+  if (rot === 180) return 180;
+  if (rot === 90 || rot === true) return 90;
+  return 0;
+}
+
+export function rotateDeltaForStage(
+  dx: number,
+  dy: number,
+  rot?: boolean | StageRotationDeg
+): { dx: number; dy: number } {
+  const deg = normalizeStageRotationDeg(rot);
+  if (deg === 90) return { dx: dy, dy: -dx };
+  if (deg === -90) return { dx: -dy, dy: dx };
+  if (deg === 180) return { dx: -dx, dy: -dy };
+  return { dx, dy };
+}
+
 export interface StagePanOffset {
   x: number;
   y: number;
@@ -105,7 +126,7 @@ export function computeStageViewportMetrics(params: {
   dpr: number;
   state: StageViewportState;
   fitWindowResolution?: boolean;
-  cssRotated90?: boolean | 0 | 90 | -90;
+  cssRotated90?: boolean | StageRotationDeg;
 }): StageViewportMetrics {
   const displayWidth = Math.max(1, params.displayWidth || 1);
   const displayHeight = Math.max(1, params.displayHeight || 1);
@@ -278,7 +299,7 @@ export function projectClientToStageNorm(params: {
   viewportClientWidth: number;
   viewportClientHeight: number;
   metrics: StageViewportMetrics;
-  cssRotated90?: boolean | 0 | 90 | -90;
+  cssRotated90?: boolean | StageRotationDeg;
 }): { rawNx: number; rawNy: number; nx: number; ny: number } {
   const {
     clientX,
@@ -291,8 +312,7 @@ export function projectClientToStageNorm(params: {
     cssRotated90 = false,
   } = params;
 
-  const rotDeg =
-    cssRotated90 === -90 ? -90 : cssRotated90 === 90 || cssRotated90 === true ? 90 : 0;
+  const rotDeg = normalizeStageRotationDeg(cssRotated90);
   let localViewX: number;
   let localViewY: number;
   if (rotDeg === 90) {
@@ -301,6 +321,9 @@ export function projectClientToStageNorm(params: {
   } else if (rotDeg === -90) {
     localViewX = viewportClientTop + viewportClientHeight - clientY;
     localViewY = clientX - viewportClientLeft;
+  } else if (rotDeg === 180) {
+    localViewX = viewportClientLeft + viewportClientWidth - clientX;
+    localViewY = viewportClientTop + viewportClientHeight - clientY;
   } else {
     localViewX = clientX - viewportClientLeft;
     localViewY = clientY - viewportClientTop;
@@ -493,4 +516,97 @@ export function stepLockedEdgeAutoPan(params: {
     },
     didPan,
   };
+}
+
+export interface PendingNativeRecenterWarp {
+  at: number;
+  fromX: number;
+  fromY: number;
+  targetX: number;
+  targetY: number;
+}
+
+/**
+ * Cancels the synthetic `SetCursorPos` jump vector emitted by Windows/Linux non-DOM-locked
+ * `ClipCursor` recenter warps while preserving real 500Hz–1000Hz user deltas accumulated in the
+ * same event frame.
+ */
+export function compensateNativeRecenterWarpDelta(params: {
+  rawMoveX: number;
+  rawMoveY: number;
+  clientX: number;
+  clientY: number;
+  nowMs: number;
+  warp: PendingNativeRecenterWarp | null;
+}): {
+  moveX: number;
+  moveY: number;
+  consumedWarp: boolean;
+  expiredWarp: boolean;
+} {
+  const { rawMoveX, rawMoveY, clientX, clientY, nowMs, warp } = params;
+  if (!warp) {
+    return { moveX: rawMoveX, moveY: rawMoveY, consumedWarp: false, expiredWarp: false };
+  }
+  if (nowMs - warp.at >= 240) {
+    return { moveX: rawMoveX, moveY: rawMoveY, consumedWarp: false, expiredWarp: true };
+  }
+  const expDx = warp.targetX - warp.fromX;
+  const expDy = warp.targetY - warp.fromY;
+  const expDist = Math.hypot(expDx, expDy);
+  if (expDist > 32) {
+    const vectorMatch =
+      rawMoveX * expDx + rawMoveY * expDy >= expDist * expDist * 0.45 &&
+      Math.hypot(rawMoveX - expDx, rawMoveY - expDy) <= Math.max(140, expDist * 0.65);
+    const nearTargetSnap =
+      Math.abs(clientX - warp.targetX) <= 96 &&
+      Math.abs(clientY - warp.targetY) <= 96 &&
+      Math.hypot(rawMoveX, rawMoveY) > 32;
+    if (vectorMatch || nearTargetSnap) {
+      return {
+        moveX: rawMoveX - Math.round(expDx),
+        moveY: rawMoveY - Math.round(expDy),
+        consumedWarp: true,
+        expiredWarp: false,
+      };
+    }
+  }
+  return { moveX: rawMoveX, moveY: rawMoveY, consumedWarp: false, expiredWarp: false };
+}
+
+/**
+ * Distinguishes visual-mutating remote input from passive unlocked mouse hover over a static
+ * desktop (where local cursor mode emits 0 host video frames), preventing false `video.watchdog`
+ * stall recovery and UDP video drought demotion.
+ */
+export function isVisualMutatingDesktopPointerInput(params: {
+  activeIsDesktop: boolean;
+  phase: "down" | "move" | "up";
+  pointerType: string;
+  buttons: number;
+  heldButtons: number;
+  relativeMouseLocked: boolean;
+  remoteCursorEmbedded: boolean;
+}): boolean {
+  const {
+    activeIsDesktop,
+    phase,
+    pointerType,
+    buttons,
+    heldButtons,
+    relativeMouseLocked,
+    remoteCursorEmbedded,
+  } = params;
+  if (
+    activeIsDesktop &&
+    phase === "move" &&
+    pointerType === "mouse" &&
+    (buttons & 0x1f) === 0 &&
+    (heldButtons & 0x1f) === 0 &&
+    !relativeMouseLocked &&
+    !remoteCursorEmbedded
+  ) {
+    return false;
+  }
+  return true;
 }

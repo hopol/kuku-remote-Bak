@@ -78,6 +78,7 @@ import {
   TERMINAL_STREAM_CHUNKS,
 } from "./terminalTranscript";
 import demoStrings from "./demoStrings.json";
+import { translateDirect } from "../i18n";
 
 const DEMO_EVENT_NAME = "kuku:readme-demo-event";
 
@@ -295,7 +296,7 @@ export function seedDemoLocalStorage(): void {
     ls.setItem(
       "kuku.remote.stagePrefs.v2",
       JSON.stringify({
-        keepConnectionOnStageExit: true,
+        keepConnectionOnStageExit: false,
         desktopStageWindowMode: "tabs",
         desktopSeparateStageWindow: true,
         stageTopBarMode: "auto",
@@ -327,7 +328,7 @@ let uiPrefsState: UiPreferencesView = {
   language: demoLanguageTag(),
   theme: demoThemeMode(),
   prefer_official_relay_only: false,
-  keep_connection_on_stage_exit: true,
+  keep_connection_on_stage_exit: false,
   mobile_auto_pip_on_background: true,
   preferred_self_hosted_relay_id: null,
   relay_sync_enabled: true,
@@ -783,6 +784,10 @@ export async function demoInvoke<T>(
           typeof args.guardBannerMode === "string" && args.guardBannerMode.trim()
             ? args.guardBannerMode
             : agentStatusState.guard_banner_mode,
+        mobile_guard_overlay_mode:
+          typeof args.mobileGuardOverlayMode === "string" && args.mobileGuardOverlayMode.trim()
+            ? args.mobileGuardOverlayMode
+            : agentStatusState.mobile_guard_overlay_mode,
       };
       return { ...agentStatusState } as unknown as T;
     }
@@ -820,6 +825,10 @@ export async function demoInvoke<T>(
           typeof args.guardBannerMode === "string" && args.guardBannerMode.trim()
             ? args.guardBannerMode
             : agentStatusState.guard_banner_mode,
+        mobile_guard_overlay_mode:
+          typeof args.mobileGuardOverlayMode === "string" && args.mobileGuardOverlayMode.trim()
+            ? args.mobileGuardOverlayMode
+            : agentStatusState.mobile_guard_overlay_mode,
       };
       return { ...agentStatusState } as unknown as T;
     }
@@ -873,6 +882,10 @@ export async function demoInvoke<T>(
           typeof args.mcpAllowGuiInput === "boolean"
             ? args.mcpAllowGuiInput
             : agentStatusState.mcp_allow_gui_input,
+        filesystem_scope:
+          typeof args.filesystemScope === "string" && args.filesystemScope.trim()
+            ? args.filesystemScope.trim()
+            : agentStatusState.filesystem_scope,
       };
       return { ...agentStatusState } as unknown as T;
     }
@@ -906,6 +919,58 @@ export async function demoInvoke<T>(
       };
       return { ...agentStatusState } as unknown as T;
     }
+
+    case "begin_mobile_host_antifraud_challenge": {
+      const reqLocale = String(args.locale ?? "").trim().toLowerCase();
+      const targetLocale = !reqLocale || reqLocale.startsWith("zh") ? "zh-CN" : "en-US";
+      return {
+        challenge_id: "demo-mafc-001",
+        stage_seconds: 15,
+        total_stages: 6,
+        required_phrase: translateDirect(targetLocale, "agentShield.mobileAntiFraudPhraseAndroid"),
+        mobile_self_account_only: true,
+        warnings: [1, 3, 5].map((step) => ({
+          step,
+          title: translateDirect(targetLocale, `agentShield.mobileAntiFraudWarn${step}Title`),
+          body: translateDirect(targetLocale, `agentShield.mobileAntiFraudWarn${step}Body`),
+        })),
+        quizzes: [2, 4, 6].map((step) => ({
+          step,
+          paired_warning_step: step - 1,
+          question: translateDirect(targetLocale, `agentShield.mobileAntiFraudQuiz${step}Question`),
+          options: [0, 1, 2, 3].map((idx) => ({
+            option_id: `demo-opt-${step}-${idx}`,
+            label: translateDirect(targetLocale, `agentShield.mobileAntiFraudQuiz${step}Opt${idx}`),
+          })),
+        })),
+      } as unknown as T;
+    }
+
+    case "advance_mobile_host_antifraud_step": {
+      const step = Number(args.step ?? 1);
+      return {
+        current_step: Math.min(6, step + 1),
+        total_stages: 6,
+        stage_seconds: 15,
+      } as unknown as T;
+    }
+
+    case "submit_mobile_host_antifraud_quiz": {
+      const step = Number(args.step ?? 2);
+      const optionId = String(args.optionId ?? "");
+      if (!optionId.endsWith("-0")) {
+        throw new Error("MOBILE_ANTIFRAUD_QUIZ_WRONG: demo quiz wrong");
+      }
+      return {
+        passed: true,
+        advanced: true,
+        next_step: Math.min(6, step + 1),
+        remaining_seconds: 0,
+      } as unknown as T;
+    }
+
+    case "cancel_mobile_host_antifraud_challenge":
+      return undefined as unknown as T;
 
     case "resume_agent_hosting":
       agentStatusState = { ...agentStatusState, listening: true, shield_paused: false };
@@ -1238,6 +1303,7 @@ export async function demoInvoke<T>(
     case "close_ephemeral_tunnel":
       return 0 as unknown as T;
 
+    case "force_official_update_check":
     case "check_app_update":
       return {
         current_version: DEMO_APP_VERSION,
@@ -1412,6 +1478,16 @@ export async function demoInvoke<T>(
         detail: "Demo mode",
       } satisfies LinuxPreloginStatus as unknown as T;
 
+    case "set_linux_close_portal_on_idle":
+      agentStatusState = {
+        ...agentStatusState,
+        linux_close_portal_on_idle: Boolean(args.enabled),
+      };
+      return { ...agentStatusState } as unknown as T;
+
+    case "set_native_system_key_capture":
+      return false as unknown as T;
+
     case "reset_linux_wayland_portal_token":
       return {
         supported: true,
@@ -1502,6 +1578,22 @@ export async function demoInvoke<T>(
       return renderSceneThumbnail(scene, maxWidth) as unknown as T;
     }
 
+    case "capture_target_thumbnail_if_changed": {
+      const hostId = String(args.hostId ?? "");
+      const maxWidth = Number(args.maxWidth ?? 384) || 384;
+      const dev = findDemoDevice(hostId);
+      const scene: DemoSceneKind = dev?.scene ?? "windows";
+      const dhashHex = `demo-${scene}-${maxWidth}`;
+      if (args.knownDhashHex && String(args.knownDhashHex) === dhashHex) {
+        return { unchanged: true, data_url: null, dhash_hex: dhashHex } as unknown as T;
+      }
+      return {
+        unchanged: false,
+        data_url: renderSceneThumbnail(scene, maxWidth),
+        dhash_hex: dhashHex,
+      } as unknown as T;
+    }
+
     case "list_connected_hosts":
       return Array.from(connectedHostsMap.values()) as unknown as T;
 
@@ -1509,6 +1601,20 @@ export async function demoInvoke<T>(
       const node = args.node as MeshNodeSummary | undefined;
       const devId = node?.device_id ?? String(args.targetDeviceId ?? "482913075");
       return connectDemoDeviceById(devId) as unknown as T;
+    }
+
+    case "probe_direct_endpoints": {
+      const addrs = Array.isArray(args.addrs) ? (args.addrs as string[]) : [];
+      return addrs.map((addr, idx) => ({
+        addr,
+        reachable: true,
+        rtt_ms: /^(192\.168|10\.|172\.(1[6-9]|2\d|3[01]))/.test(addr)
+          ? 2 + (idx % 4)
+          : /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(addr)
+          ? 12 + (idx % 6)
+          : 24 + (idx % 10),
+        error: null,
+      })) as unknown as T;
     }
 
     case "connect_cloud_relay_node":
@@ -1590,6 +1696,18 @@ export async function demoInvoke<T>(
     case "release_remote_modifiers":
     case "set_remote_auto_clipboard":
       return undefined as unknown as T;
+
+    case "set_remote_hybrid_gfx_mode":
+      return {
+        active_pipeline: "classic_video",
+        fallback_reason: "unsupported",
+      } as unknown as T;
+
+    case "get_host_hybrid_gfx_policy":
+      return true as unknown as T;
+
+    case "set_host_hybrid_gfx_policy":
+      return Boolean(args.allow) as unknown as T;
 
     case "set_remote_host_cursor_hidden":
       return "ok" as unknown as T;

@@ -1,9 +1,10 @@
-import { ArrowUpDown, ChevronsDown, Mouse, Move } from "lucide-react";
-import { touchMetrics } from "../utils/mobileMouseGestures";
+import { Mouse, X } from "lucide-react";
+import { touchMetrics, type WheelGesturePhase } from "../utils/mobileMouseGestures";
 import { Button } from "@/components/ui/button";
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -25,6 +26,7 @@ import {
   MOUSE_BODY_HEIGHT_PX,
   MOUSE_BODY_WIDTH_PX,
   SILENT_FAB_SIZE_PX,
+  WHEEL_CROSS_DRAG_SLOP_PX,
   clampExpandedMousePos,
   clampMousePanelPos,
   clampMouseToVideo,
@@ -32,13 +34,17 @@ import {
   computePalmQuickDragDelta,
   computeToggleMoveDelta,
   computeVirtualMouseEdgePan,
+  computeWheelCrossFrameStep,
+  computeWheelCrossPadOffset,
   computeWheelCrossVector,
+  cycleVirtualMouseDpi,
   expandedMousePosToRatio,
+  formatVirtualMouseDpiLabel,
   loadTouchVirtualMouseLayout,
   ratioToExpandedMousePos,
   ratioToSilentButtonPos,
-  resetZoom1EdgePan,
   resolveCursorTipRemoteNorm,
+  resolveWheelCrossLocalPoint,
   saveTouchVirtualMouseLayout,
   silentButtonPosToRatio,
   type TouchVirtualMouseSavedLayout,
@@ -54,13 +60,14 @@ export interface TouchVirtualMouseOverlayProps {
   isLandscapeStage: boolean;
   cssRotated90: boolean | 0 | 90 | -90;
   pointerSpeed: number;
+  onChangePointerSpeed?: (speed: number) => void;
   bottomObstaclePx?: number;
   stageWrapRef: RefObject<HTMLDivElement | null>;
   stageBoxRef: RefObject<HTMLDivElement | null>;
   viewportLiveRef: RefObject<ViewportTransform>;
   onApplyEdgeViewportPan?: (nextVp: ViewportTransform, commitState?: boolean) => void;
   onPointerEvent: (buttonsMask: number, normX: number, normY: number) => void;
-  onWheelDelta2D: (dx: number, dy: number) => void;
+  onWheelDelta2D: (dx: number, dy: number, phase?: WheelGesturePhase) => void;
   backInterceptorRef?: MutableRefObject<(() => boolean) | null>;
 }
 
@@ -71,9 +78,21 @@ const TOUCH_LOCK_STYLE: CSSProperties = {
   userSelect: "none",
 };
 
-// Symmetric 132x132 rounded 4-way cross path with 13px outer corners and 7px concave inner fillets.
-const WHEEL_CROSS_PATH =
+// Ergonomic mouse body contour inside 104x120: top dome rx~45, bottom palm contour rx~31.
+const MOUSE_BODY_PATH =
+  "M 46 1 H 58 C 82.8 1 103 21.2 103 46 V 88 C 103 105.1 89.1 119 72 119 H 32 C 14.9 119 1 105.1 1 88 V 46 C 1 21.2 21.2 1 46 1 Z";
+
+// 4-way scroll wheel cross pad contour inside 132x132.
+const CROSS_PAD_PATH =
   "M 56 4 H 76 A 13 13 0 0 1 89 17 V 36 A 7 7 0 0 0 96 43 H 115 A 13 13 0 0 1 128 56 V 76 A 13 13 0 0 1 115 89 H 96 A 7 7 0 0 0 89 96 V 115 A 13 13 0 0 1 76 128 H 56 A 13 13 0 0 1 43 115 V 96 A 7 7 0 0 0 36 89 H 17 A 13 13 0 0 1 4 76 V 56 A 13 13 0 0 1 17 43 H 36 A 7 7 0 0 0 43 36 V 17 A 13 13 0 0 1 56 4 Z";
+
+const ZERO_WHEEL_CROSS_VECTOR: WheelCrossVector = {
+  puckX: 0,
+  puckY: 0,
+  wheelDx: 0,
+  wheelDy: 0,
+  activeDir: null,
+};
 
 function clearAndroidGestureExclusion(): void {
   setMobileGestureExclusionRect(null);
@@ -117,7 +136,7 @@ function SplitWingPointerGraphic({
           position: "absolute",
           left: CURSOR_TIP_OFFSET_X_PX - 4,
           top: CURSOR_TIP_OFFSET_Y_PX - 3,
-          zIndex: 1,
+          zIndex: 2,
           pointerEvents: "none",
           filter: "drop-shadow(0 1.5px 2.5px rgba(0, 0, 0, 0.48))",
         }}
@@ -145,7 +164,7 @@ function SplitWingPointerGraphic({
         position: "absolute",
         left: CURSOR_TIP_OFFSET_X_PX - 2,
         top: CURSOR_TIP_OFFSET_Y_PX - 2,
-        zIndex: 1,
+        zIndex: 2,
         pointerEvents: "none",
         filter: "drop-shadow(0 1.5px 2.6px rgba(0, 0, 0, 0.50))",
       }}
@@ -181,12 +200,20 @@ function SplitWingPointerGraphic({
   );
 }
 
+type WheelPhase =
+  | "idle"
+  | "pill_pending"
+  | "cross_hold_slide"
+  | "cross_latched_puck"
+  | "cross_latched_arm";
+
 export function TouchVirtualMouseOverlay({
   t,
   visible,
   isLandscapeStage,
   cssRotated90,
   pointerSpeed,
+  onChangePointerSpeed,
   bottomObstaclePx = 0,
   stageWrapRef,
   stageBoxRef,
@@ -196,11 +223,15 @@ export function TouchVirtualMouseOverlay({
   onWheelDelta2D,
   backInterceptorRef,
 }: TouchVirtualMouseOverlayProps) {
+  const clipPathId = `kr-vmouse-body-${useId().replace(/:/g, "")}`;
   const [mode, setMode] = useState<TouchVirtualMouseMode>("silent");
   const [silentDragging, setSilentDragging] = useState(false);
+  const [toggleActive, setToggleActive] = useState(false);
+  const [toggleDragging, setToggleDragging] = useState(false);
   const [palmActive, setPalmActive] = useState(false);
   const [pressedMask, setPressedMask] = useState(0);
-  const [crossHighlightMask, setCrossHighlightMask] = useState<number>(0);
+  const [wheelPillActive, setWheelPillActive] = useState(false);
+  const [crossDirMask, setCrossDirMask] = useState(0);
   const [crossOffset, setCrossOffset] = useState<{ left: number; top: number }>({
     left: (MOUSE_BODY_WIDTH_PX - CROSS_PAD_SIZE_PX) / 2,
     top: (MOUSE_BODY_HEIGHT_PX - CROSS_PAD_SIZE_PX) / 2,
@@ -214,8 +245,15 @@ export function TouchVirtualMouseOverlay({
   const silentDomRef = useRef<HTMLButtonElement | null>(null);
   const activeClusterDomRef = useRef<HTMLDivElement | null>(null);
   const panelDomRef = useRef<HTMLDivElement | null>(null);
-  const crossDomRef = useRef<HTMLDivElement | null>(null);
+  const wheelPillDomRef = useRef<HTMLDivElement | null>(null);
+  const crossPadDomRef = useRef<HTMLDivElement | null>(null);
   const crossPuckDomRef = useRef<HTMLDivElement | null>(null);
+  const crossLatchedRef = useRef<boolean>(false);
+  const wheelCrossVecRef = useRef<WheelCrossVector>({ ...ZERO_WHEEL_CROSS_VECTOR });
+  const wheelCarryRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const wheelRafIdRef = useRef<number | null>(null);
+  const wheelLastFrameMsRef = useRef<number>(0);
+  const wheelCrossPhaseActiveRef = useRef<boolean>(false);
 
   const silentPosRef = useRef<{ leftPx: number; topPx: number }>({ leftPx: 300, topPx: 260 });
   const mousePosRef = useRef<{ leftPx: number; topPx: number }>({ leftPx: 220, topPx: 240 });
@@ -223,6 +261,7 @@ export function TouchVirtualMouseOverlay({
   const lastNormRef = useRef<{ nx: number; ny: number }>({ nx: 0.5, ny: 0.5 });
   const didEdgePanDuringDragRef = useRef<boolean>(false);
   const lastExclusionSyncMsRef = useRef<number>(0);
+  const collapsedViaPointerRef = useRef<boolean>(false);
 
   const silentGestureRef = useRef<{
     active: boolean;
@@ -246,22 +285,88 @@ export function TouchVirtualMouseOverlay({
     timerId: null,
   });
 
-  const bodyContacts = useRef(new Map<number, {
-    mask: number; x: number; y: number; startX: number; startY: number; dragging: boolean; slop: number;
-  }>());
+  const toggleGestureRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    lastClientX: number;
+    lastClientY: number;
+    dragging: boolean;
+    longReady: boolean;
+    timerId: number | null;
+  }>({
+    active: false,
+    pointerId: -1,
+    startClientX: 0,
+    startClientY: 0,
+    lastClientX: 0,
+    lastClientY: 0,
+    dragging: false,
+    longReady: false,
+    timerId: null,
+  });
+
+  const collapseBtnGestureRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    startY: number;
+  }>({
+    active: false,
+    pointerId: -1,
+    startX: 0,
+    startY: 0,
+  });
+
+  const bodyContacts = useRef(
+    new Map<
+      number,
+      {
+        mask: number;
+        x: number;
+        y: number;
+        startX: number;
+        startY: number;
+        dragging: boolean;
+        slop: number;
+      }
+    >()
+  );
   const driver = useRef<number | null>(null);
   const edgeTimer = useRef<number | undefined>(undefined);
   const edgeStep = useRef({ x: 0, y: 0 });
-  const wheelGestureRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
-  const wheelTimer = useRef<number | undefined>(undefined);
-  const crossVecRef = useRef<WheelCrossVector>({
-    puckX: 0, puckY: 0, wheelDx: 0, wheelDy: 0, activeDir: null,
+
+  const wheelGestureRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    phase: WheelPhase;
+    originClientX: number;
+    originClientY: number;
+    lastClientX: number;
+    lastClientY: number;
+    armBaseLocalX: number;
+    armBaseLocalY: number;
+    didSlide: boolean;
+    timerId: number | null;
+  }>({
+    active: false,
+    pointerId: -1,
+    phase: "idle",
+    originClientX: 0,
+    originClientY: 0,
+    lastClientX: 0,
+    lastClientY: 0,
+    armBaseLocalX: 0,
+    armBaseLocalY: 0,
+    didSlide: false,
+    timerId: null,
   });
 
-  const onWheelDelta2DRef = useRef(onWheelDelta2D);
-  onWheelDelta2DRef.current = onWheelDelta2D;
   const onPointerEventRef = useRef(onPointerEvent);
   onPointerEventRef.current = onPointerEvent;
+  const onWheelDelta2DRef = useRef(onWheelDelta2D);
+  onWheelDelta2DRef.current = onWheelDelta2D;
   const onApplyEdgeViewportPanRef = useRef(onApplyEdgeViewportPan);
   onApplyEdgeViewportPanRef.current = onApplyEdgeViewportPan;
 
@@ -345,50 +450,6 @@ export function TouchVirtualMouseOverlay({
     }
   }, []);
 
-  const computeClampedCrossOffset = useCallback(
-    (
-      bodyLeft: number,
-      bodyTop: number,
-      bounds: VirtualMouseContainerBounds
-    ): { left: number; top: number } => {
-      const idealWrapLeft =
-        bodyLeft + (MOUSE_BODY_WIDTH_PX - CROSS_PAD_SIZE_PX) / 2;
-      const idealWrapTop =
-        bodyTop + (MOUSE_BODY_HEIGHT_PX - CROSS_PAD_SIZE_PX) / 2;
-      const minWrapLeft = Math.max(4, bounds.safeLeft + 4);
-      const maxWrapLeft = Math.max(
-        minWrapLeft,
-        bounds.wrapWidth -
-          bounds.safeRight -
-          bounds.rightRailWidth -
-          CROSS_PAD_SIZE_PX -
-          4
-      );
-      const minWrapTop = Math.max(4, bounds.safeTop + 4);
-      const maxWrapTop = Math.max(
-        minWrapTop,
-        bounds.wrapHeight -
-          bounds.safeBottom -
-          bounds.bottomBarHeight -
-          CROSS_PAD_SIZE_PX -
-          4
-      );
-      const clampedWrapLeft = Math.min(
-        maxWrapLeft,
-        Math.max(minWrapLeft, idealWrapLeft)
-      );
-      const clampedWrapTop = Math.min(
-        maxWrapTop,
-        Math.max(minWrapTop, idealWrapTop)
-      );
-      return {
-        left: clampedWrapLeft - bodyLeft,
-        top: clampedWrapTop - bodyTop,
-      };
-    },
-    []
-  );
-
   const syncAndroidExclusionNow = useCallback(
     (force = false) => {
       if (!visible) {
@@ -403,8 +464,8 @@ export function TouchVirtualMouseOverlay({
         modeRef.current === "silent"
           ? silentDomRef.current
           : modeRef.current === "wheel_cross"
-          ? crossDomRef.current ?? activeClusterDomRef.current
-          : panelDomRef.current ?? activeClusterDomRef.current;
+            ? crossPadDomRef.current ?? activeClusterDomRef.current
+            : panelDomRef.current ?? activeClusterDomRef.current;
       updateAndroidGestureExclusionForElement(activeEl);
     },
     [visible]
@@ -419,19 +480,18 @@ export function TouchVirtualMouseOverlay({
       }
       const wrapRect = wrapEl.getBoundingClientRect();
       const stageRect = stageEl.getBoundingClientRect();
-      const vp = viewportLiveRef.current;
       const norm = resolveCursorTipRemoteNorm(
         mousePosRef.current.leftPx,
         mousePosRef.current.topPx,
         wrapRect,
         stageRect,
-        bottomObstaclePx > 0 ? vp : resetZoom1EdgePan(vp),
+        viewportLiveRef.current,
         cssRotated90
       );
       lastNormRef.current = norm;
       return norm;
     },
-    [stageWrapRef, stageBoxRef, viewportLiveRef, cssRotated90, bottomObstaclePx]
+    [stageWrapRef, stageBoxRef, viewportLiveRef, cssRotated90]
   );
 
   const saveCurrentSilentRatio = useCallback(() => {
@@ -476,25 +536,164 @@ export function TouchVirtualMouseOverlay({
     edgeStep.current = { x: 0, y: 0 };
   }, []);
 
-  const stopWheel = useCallback(() => {
-    window.clearTimeout(wheelTimer.current);
-    wheelTimer.current = undefined;
-    wheelGestureRef.current = null;
-    crossVecRef.current = { puckX: 0, puckY: 0, wheelDx: 0, wheelDy: 0, activeDir: null };
-    setCrossHighlightMask(0);
-    if (modeRef.current === "wheel_cross") setMode("expanded");
+  const stopWheelCrossLoop = useCallback((cancelled = false) => {
+    if (wheelRafIdRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(wheelRafIdRef.current);
+      wheelRafIdRef.current = null;
+    }
+    wheelLastFrameMsRef.current = 0;
+    wheelCarryRef.current = { x: 0, y: 0 };
+    wheelCrossVecRef.current = { ...ZERO_WHEEL_CROSS_VECTOR };
+    if (crossPuckDomRef.current) {
+      crossPuckDomRef.current.style.transform = "translate3d(0px, 0px, 0)";
+    }
+    setCrossDirMask(0);
+    if (wheelCrossPhaseActiveRef.current) {
+      wheelCrossPhaseActiveRef.current = false;
+      onWheelDelta2DRef.current(0, 0, cancelled ? "cancelled" : "ended");
+    }
   }, []);
+
+  const startWheelCrossLoop = useCallback(() => {
+    if (wheelRafIdRef.current !== null || typeof window === "undefined") return;
+    const tick = (nowMs: number) => {
+      const vec = wheelCrossVecRef.current;
+      if (modeRef.current !== "wheel_cross" || !vec.activeDir) {
+        wheelRafIdRef.current = null;
+        wheelLastFrameMsRef.current = 0;
+        wheelCarryRef.current = { x: 0, y: 0 };
+        if (wheelCrossPhaseActiveRef.current) {
+          wheelCrossPhaseActiveRef.current = false;
+          onWheelDelta2DRef.current(0, 0, "ended");
+        }
+        return;
+      }
+      const prevMs = wheelLastFrameMsRef.current;
+      wheelLastFrameMsRef.current = nowMs;
+      const dtMs = prevMs > 0 ? nowMs - prevMs : 16.67;
+      const step = computeWheelCrossFrameStep(
+        vec,
+        dtMs,
+        wheelCarryRef.current.x,
+        wheelCarryRef.current.y
+      );
+      wheelCarryRef.current = { x: step.nextCarryX, y: step.nextCarryY };
+      if (step.emitDx !== 0 || step.emitDy !== 0) {
+        const phase: WheelGesturePhase = wheelCrossPhaseActiveRef.current
+          ? "changed"
+          : "began";
+        wheelCrossPhaseActiveRef.current = true;
+        onWheelDelta2DRef.current(step.emitDx, step.emitDy, phase);
+      }
+      wheelRafIdRef.current = window.requestAnimationFrame(tick);
+    };
+    wheelLastFrameMsRef.current = 0;
+    wheelRafIdRef.current = window.requestAnimationFrame(tick);
+  }, []);
+
+  const applyWheelCrossVector = useCallback(
+    (vec: WheelCrossVector) => {
+      const prevDir = wheelCrossVecRef.current.activeDir;
+      wheelCrossVecRef.current = vec;
+      if (crossPuckDomRef.current) {
+        crossPuckDomRef.current.style.transform = `translate3d(${vec.puckX}px, ${vec.puckY}px, 0)`;
+      }
+      const nextMask =
+        vec.activeDir === "up"
+          ? 1
+          : vec.activeDir === "down"
+            ? 2
+            : vec.activeDir === "left"
+              ? 4
+              : vec.activeDir === "right"
+                ? 8
+                : 0;
+      setCrossDirMask((prev) => (prev === nextMask ? prev : nextMask));
+      if (vec.activeDir) {
+        if (prevDir !== vec.activeDir) {
+          wheelCarryRef.current = { x: 0, y: 0 };
+        }
+        startWheelCrossLoop();
+      } else {
+        wheelCarryRef.current = { x: 0, y: 0 };
+      }
+    },
+    [startWheelCrossLoop]
+  );
+
+  const enterWheelCross = useCallback(
+    (didSlide: boolean, haptic: "light" | "medium") => {
+      const wg = wheelGestureRef.current;
+      wg.phase = "cross_hold_slide";
+      wg.didSlide = didSlide;
+      crossLatchedRef.current = false;
+      const bounds = readContainerBounds();
+      setCrossOffset(
+        computeWheelCrossPadOffset(mousePosRef.current.leftPx, mousePosRef.current.topPx, bounds)
+      );
+      setWheelPillActive(false);
+      // Set ref synchronously before setMode so rAF does not bail on frame 1 prior to commit.
+      modeRef.current = "wheel_cross";
+      setMode("wheel_cross");
+      triggerHapticSafe(haptic);
+    },
+    [readContainerBounds]
+  );
+
+  const exitWheelCrossToExpanded = useCallback(
+    (haptic: boolean) => {
+      const wg = wheelGestureRef.current;
+      if (wg.timerId !== null) {
+        window.clearTimeout(wg.timerId);
+        wg.timerId = null;
+      }
+      wg.active = false;
+      wg.phase = "idle";
+      wg.didSlide = false;
+      crossLatchedRef.current = false;
+      stopWheelCrossLoop();
+      setWheelPillActive(false);
+      modeRef.current = "expanded";
+      setMode("expanded");
+      if (haptic) triggerHapticSafe("light");
+    },
+    [stopWheelCrossLoop]
+  );
 
   const releaseAllActiveInteractions = useCallback(() => {
     stopEdge();
-    stopWheel();
+    stopWheelCrossLoop(true);
+
     const silent = silentGestureRef.current;
     if (silent.timerId !== null) window.clearTimeout(silent.timerId);
     silent.timerId = null;
     silent.active = false;
     silent.repositioning = false;
+
+    const toggle = toggleGestureRef.current;
+    if (toggle.timerId !== null) window.clearTimeout(toggle.timerId);
+    toggle.timerId = null;
+    toggle.active = false;
+    toggle.dragging = false;
+    toggle.longReady = false;
+
+    const wg = wheelGestureRef.current;
+    if (wg.timerId !== null) window.clearTimeout(wg.timerId);
+    wg.timerId = null;
+    wg.active = false;
+    wg.phase = "idle";
+    wg.didSlide = false;
+    crossLatchedRef.current = false;
+
+    if (modeRef.current === "wheel_cross") {
+      modeRef.current = "expanded";
+      setMode("expanded");
+    }
+
+    collapseBtnGestureRef.current.active = false;
     bodyContacts.current.clear();
     driver.current = null;
+
     if (heldButtonsMaskRef.current !== 0) {
       heldButtonsMaskRef.current = 0;
       const { nx, ny } = lastNormRef.current;
@@ -504,94 +703,113 @@ export function TouchVirtualMouseOverlay({
       onApplyEdgeViewportPanRef.current?.(viewportLiveRef.current, true);
       didEdgePanDuringDragRef.current = false;
     }
+
     setSilentDragging(false);
+    setToggleActive(false);
+    setToggleDragging(false);
     setPalmActive(false);
     setPressedMask(0);
-  }, [stopEdge, stopWheel, viewportLiveRef]);
+    setWheelPillActive(false);
+  }, [stopEdge, stopWheelCrossLoop, viewportLiveRef]);
 
-  const applyMouseTranslation = useCallback(function translate(dx: number, dy: number) {
-    const wrapEl = stageWrapRef.current;
-    const stageEl = stageBoxRef.current ?? wrapEl;
-    if (!wrapEl || !stageEl || modeRef.current !== "expanded") {
-      stopEdge();
-      return;
-    }
-    const bounds = readContainerBounds();
-    const wrapRect = wrapEl.getBoundingClientRect();
-    const stageRect = stageEl.getBoundingClientRect();
-    if (!stageRect.width || !stageRect.height || !wrapRect.width || !wrapRect.height) {
-      stopEdge();
-      return;
-    }
-    const viewport = viewportLiveRef.current;
-    const tipBounds = bottomObstaclePx > bounds.safeBottom ? { ...bounds, safeBottom: bottomObstaclePx } : bounds;
-    const geometry = { viewport, bounds: tipBounds, wrapRect, stageRect, cssRotated90 };
-    const bodyLeftPx = mousePosRef.current.leftPx + dx;
-    const bodyTopPx = mousePosRef.current.topPx + dy;
-    const panel = clampMousePanelPos(bodyLeftPx, bodyTopPx, bounds);
-    // Only the part of this stroke beyond the panel can pan the video.
-    // A parked tip may already be past the panel when the finger reverses.
-    const overflow = (d: number, excess: number) =>
-      d > 0 ? Math.min(d, Math.max(0, excess)) : Math.max(d, Math.min(0, excess));
-    const overflowDxPx = overflow(dx, bodyLeftPx - panel.leftPx);
-    const overflowDyPx = overflow(dy, bodyTopPx - panel.topPx);
-    const next = bottomObstaclePx > 0 && viewport.zoom <= 1.005
-      ? viewport // Keep the keyboard's temporary clearance.
-      : computeVirtualMouseEdgePan({ ...geometry, bodyLeftPx, bodyTopPx, overflowDxPx, overflowDyPx });
-    const movedX = Math.abs(next.panX - viewport.panX) > 1e-7;
-    const movedY = Math.abs(next.panY - viewport.panY) > 1e-7;
-    if (movedX || movedY) {
-      didEdgePanDuringDragRef.current = next.zoom > 1.005;
-      onApplyEdgeViewportPanRef.current?.(next, next.zoom <= 1.005);
-    }
-    // Pan consumes part of the motion. The remaining distance moves the tip
-    // independently of the panel once the viewport reaches its limit.
-    const width = cssRotated90 ? stageRect.height : stageRect.width;
-    const height = cssRotated90 ? stageRect.width : stageRect.height;
-    const pos = clampMouseToVideo({ ...geometry, viewport: next,
-      bodyLeftPx: bodyLeftPx + (next.panX - viewport.panX) * width * next.zoom,
-      bodyTopPx: bodyTopPx + (next.panY - viewport.panY) * height * next.zoom,
-    });
-    mousePosRef.current = pos;
-    syncDomTransforms(bounds);
-    const norm = resolveCursorTipRemoteNorm(pos.leftPx, pos.topPx, wrapRect, stageRect, next, cssRotated90);
-    lastNormRef.current = norm;
-    onPointerEventRef.current(heldButtonsMaskRef.current, norm.nx, norm.ny);
-    syncAndroidExclusionNow(false);
+  const applyMouseTranslation = useCallback(
+    function translate(dx: number, dy: number) {
+      const wrapEl = stageWrapRef.current;
+      const stageEl = stageBoxRef.current ?? wrapEl;
+      if (!wrapEl || !stageEl || modeRef.current !== "expanded") {
+        stopEdge();
+        return;
+      }
+      const bounds = readContainerBounds();
+      const wrapRect = wrapEl.getBoundingClientRect();
+      const stageRect = stageEl.getBoundingClientRect();
+      if (!stageRect.width || !stageRect.height || !wrapRect.width || !wrapRect.height) {
+        stopEdge();
+        return;
+      }
+      const viewport = viewportLiveRef.current;
+      const tipBounds =
+        bottomObstaclePx > bounds.safeBottom ? { ...bounds, safeBottom: bottomObstaclePx } : bounds;
+      const geometry = { viewport, bounds: tipBounds, wrapRect, stageRect, cssRotated90 };
+      const bodyLeftPx = mousePosRef.current.leftPx + dx;
+      const bodyTopPx = mousePosRef.current.topPx + dy;
+      const panel = clampMousePanelPos(bodyLeftPx, bodyTopPx, bounds);
+      const overflow = (d: number, excess: number) =>
+        d > 0 ? Math.min(d, Math.max(0, excess)) : Math.max(d, Math.min(0, excess));
+      const overflowDxPx = overflow(dx, bodyLeftPx - panel.leftPx);
+      const overflowDyPx = overflow(dy, bodyTopPx - panel.topPx);
+      const next =
+        bottomObstaclePx > 0 && viewport.zoom <= 1.005
+          ? viewport
+          : computeVirtualMouseEdgePan({
+              ...geometry,
+              bodyLeftPx,
+              bodyTopPx,
+              overflowDxPx,
+              overflowDyPx,
+            });
+      const movedX = Math.abs(next.panX - viewport.panX) > 1e-7;
+      const movedY = Math.abs(next.panY - viewport.panY) > 1e-7;
+      if (movedX || movedY) {
+        didEdgePanDuringDragRef.current = next.zoom > 1.005;
+        onApplyEdgeViewportPanRef.current?.(next, next.zoom <= 1.005);
+      }
+      const width = cssRotated90 ? stageRect.height : stageRect.width;
+      const height = cssRotated90 ? stageRect.width : stageRect.height;
+      const pos = clampMouseToVideo({
+        ...geometry,
+        viewport: next,
+        bodyLeftPx: bodyLeftPx + (next.panX - viewport.panX) * width * next.zoom,
+        bodyTopPx: bodyTopPx + (next.panY - viewport.panY) * height * next.zoom,
+      });
+      mousePosRef.current = pos;
+      syncDomTransforms(bounds);
+      const norm = resolveCursorTipRemoteNorm(
+        pos.leftPx,
+        pos.topPx,
+        wrapRect,
+        stageRect,
+        next,
+        cssRotated90
+      );
+      lastNormRef.current = norm;
+      onPointerEventRef.current(heldButtonsMaskRef.current, norm.nx, norm.ny);
+      syncAndroidExclusionNow(false);
 
-    // One scheduled step at most. New input replaces the direction rather than
-    // enqueueing more work. A reverse stroke, release or exhausted axis stops it.
-    if (driver.current === null || next.zoom <= 1.005 || (!movedX && !movedY)) {
-      stopEdge();
-      return;
-    }
-    const step = 10 / (window.devicePixelRatio || 1);
-    edgeStep.current = {
-      x: movedX ? Math.sign(overflowDxPx) * step : 0,
-      y: movedY ? Math.sign(overflowDyPx) * step : 0,
-    };
-    if (edgeTimer.current === undefined) {
-      edgeTimer.current = window.setTimeout(() => {
-        edgeTimer.current = undefined;
-        if (driver.current !== null) translate(edgeStep.current.x, edgeStep.current.y);
-      }, 50);
-    }
-  }, [readContainerBounds, stageWrapRef, stageBoxRef, viewportLiveRef, cssRotated90,
-    bottomObstaclePx, syncAndroidExclusionNow, syncDomTransforms, stopEdge]);
+      if (driver.current === null || next.zoom <= 1.005 || (!movedX && !movedY)) {
+        stopEdge();
+        return;
+      }
+      const step = 10 / (window.devicePixelRatio || 1);
+      edgeStep.current = {
+        x: movedX ? Math.sign(overflowDxPx) * step : 0,
+        y: movedY ? Math.sign(overflowDyPx) * step : 0,
+      };
+      if (edgeTimer.current === undefined) {
+        edgeTimer.current = window.setTimeout(() => {
+          edgeTimer.current = undefined;
+          if (driver.current !== null) translate(edgeStep.current.x, edgeStep.current.y);
+        }, 50);
+      }
+    },
+    [
+      readContainerBounds,
+      stageWrapRef,
+      stageBoxRef,
+      viewportLiveRef,
+      cssRotated90,
+      bottomObstaclePx,
+      syncAndroidExclusionNow,
+      syncDomTransforms,
+      stopEdge,
+    ]
+  );
 
   const collapseToSilent = useCallback(() => {
     releaseAllActiveInteractions();
-    const curVp = viewportLiveRef.current;
-    if (
-      curVp &&
-      curVp.zoom <= 1.005 &&
-      (Math.abs(curVp.panX) > 0.001 || Math.abs(curVp.panY) > 0.001)
-    ) {
-      onApplyEdgeViewportPanRef.current?.(resetZoom1EdgePan(curVp), true);
-    }
     setMode("silent");
     triggerHapticSafe("light");
-  }, [releaseAllActiveInteractions, viewportLiveRef]);
+  }, [releaseAllActiveInteractions]);
 
   const expandFromSilent = useCallback(() => {
     const bounds = readContainerBounds();
@@ -599,8 +817,14 @@ export function TouchVirtualMouseOverlay({
     mousePosRef.current = expPos;
     setMode("expanded");
     triggerHapticSafe("light");
-    syncAndroidExclusionNow(true);
-  }, [readContainerBounds, orientKey, syncAndroidExclusionNow]);
+    if (typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        const norm = projectCurrentTipNorm();
+        onPointerEventRef.current(0, norm.nx, norm.ny);
+        syncAndroidExclusionNow(true);
+      });
+    }
+  }, [readContainerBounds, orientKey, projectCurrentTipNorm, syncAndroidExclusionNow]);
 
   useLayoutEffect(() => {
     if (!visible) return;
@@ -613,13 +837,6 @@ export function TouchVirtualMouseOverlay({
       layoutRef.current[orientKey].expanded,
       bounds
     );
-    setCrossOffset(
-      computeClampedCrossOffset(
-        mousePosRef.current.leftPx,
-        mousePosRef.current.topPx,
-        bounds
-      )
-    );
     syncDomTransforms(bounds);
     syncAndroidExclusionNow(true);
   }, [
@@ -627,27 +844,27 @@ export function TouchVirtualMouseOverlay({
     orientKey,
     cssRotated90,
     readContainerBounds,
-    computeClampedCrossOffset,
     syncDomTransforms,
     syncAndroidExclusionNow,
   ]);
 
-  // Sync DOM transforms and Android gesture exclusion whenever mode switches.
   useLayoutEffect(() => {
     if (!visible) {
       clearAndroidGestureExclusion();
       return;
     }
-    if (mode === "expanded" && !bodyContacts.current.size) applyMouseTranslation(0, 0);
+    if (mode === "expanded" && !bodyContacts.current.size && !toggleGestureRef.current.active) {
+      applyMouseTranslation(0, 0);
+    }
     const bounds = readContainerBounds();
     if (mode === "wheel_cross") {
       setCrossOffset(
-        computeClampedCrossOffset(
-          mousePosRef.current.leftPx,
-          mousePosRef.current.topPx,
-          bounds
-        )
+        computeWheelCrossPadOffset(mousePosRef.current.leftPx, mousePosRef.current.topPx, bounds)
       );
+      if (crossPuckDomRef.current) {
+        const v = wheelCrossVecRef.current;
+        crossPuckDomRef.current.style.transform = `translate3d(${v.puckX}px, ${v.puckY}px, 0)`;
+      }
     }
     syncDomTransforms(bounds);
     syncAndroidExclusionNow(true);
@@ -656,16 +873,20 @@ export function TouchVirtualMouseOverlay({
     mode,
     applyMouseTranslation,
     readContainerBounds,
-    computeClampedCrossOffset,
     syncDomTransforms,
     syncAndroidExclusionNow,
   ]);
 
-  // Re-clamp positions on viewport / foldable window metrics resize.
   useEffect(() => {
     if (!visible || typeof window === "undefined") return;
     const reclamp = () => {
-      if (bodyContacts.current.size || wheelGestureRef.current) releaseAllActiveInteractions();
+      if (
+        bodyContacts.current.size ||
+        wheelGestureRef.current.active ||
+        toggleGestureRef.current.active
+      ) {
+        releaseAllActiveInteractions();
+      }
       const bounds = readContainerBounds();
       silentPosRef.current = clampSilentButtonPos(
         silentPosRef.current.leftPx,
@@ -679,11 +900,7 @@ export function TouchVirtualMouseOverlay({
       );
       if (modeRef.current === "wheel_cross") {
         setCrossOffset(
-          computeClampedCrossOffset(
-            mousePosRef.current.leftPx,
-            mousePosRef.current.topPx,
-            bounds
-          )
+          computeWheelCrossPadOffset(mousePosRef.current.leftPx, mousePosRef.current.topPx, bounds)
         );
       }
       syncDomTransforms(bounds);
@@ -720,12 +937,10 @@ export function TouchVirtualMouseOverlay({
     stageWrapRef,
     releaseAllActiveInteractions,
     readContainerBounds,
-    computeClampedCrossOffset,
     syncDomTransforms,
     syncAndroidExclusionNow,
   ]);
 
-  // Cancel before the next target mounts so a stale timer cannot address that session.
   useLayoutEffect(() => {
     if (!visible) {
       releaseAllActiveInteractions();
@@ -778,10 +993,20 @@ export function TouchVirtualMouseOverlay({
   }, [visible, releaseAllActiveInteractions]);
 
   useEffect(() => {
-    if (!backInterceptorRef || !visible || mode !== "wheel_cross") return;
-    backInterceptorRef.current = () => { stopWheel(); return true; };
-    return () => { backInterceptorRef.current = null; };
-  }, [visible, mode, backInterceptorRef, stopWheel]);
+    if (!backInterceptorRef) return;
+    if (!visible || mode !== "wheel_cross") {
+      backInterceptorRef.current = null;
+      return;
+    }
+    backInterceptorRef.current = () => {
+      if (modeRef.current !== "wheel_cross") return false;
+      exitWheelCrossToExpanded(true);
+      return true;
+    };
+    return () => {
+      backInterceptorRef.current = null;
+    };
+  }, [backInterceptorRef, visible, mode, exitWheelCrossToExpanded]);
 
   if (!visible) {
     return null;
@@ -882,17 +1107,21 @@ export function TouchVirtualMouseOverlay({
     }
   };
 
-  // A single driver controls translation. The palm can take over a held
-  // button drag and hand it back without replaying either contact's travel.
-  const bodyDown = (e: ReactPointerEvent<HTMLButtonElement>, mask: number) => {
+  // Multi-finger body interaction: Left (0x01), Right (0x02), and Palm 0ms quick-drag (0x00).
+  const bodyDown = (e: ReactPointerEvent<HTMLDivElement>, mask: number) => {
     e.stopPropagation();
     e.preventDefault();
-    if (wheelGestureRef.current || bodyContacts.current.has(e.pointerId)) return;
+    if (wheelGestureRef.current.active || bodyContacts.current.has(e.pointerId)) return;
     capturePointerSafe(e.currentTarget, e.pointerId);
     stopEdge();
     bodyContacts.current.set(e.pointerId, {
-      mask, x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY,
-      slop: touchMetrics().slop, dragging: mask === 0,
+      mask,
+      x: e.clientX,
+      y: e.clientY,
+      startX: e.clientX,
+      startY: e.clientY,
+      slop: touchMetrics().slop,
+      dragging: mask === 0,
     });
     if (!mask || driver.current === null) driver.current = e.pointerId;
     if (mask) {
@@ -901,25 +1130,32 @@ export function TouchVirtualMouseOverlay({
       triggerHapticSafe("light");
       const norm = projectCurrentTipNorm();
       onPointerEvent(heldButtonsMaskRef.current, norm.nx, norm.ny);
-    } else setPalmActive(true);
+    } else {
+      setPalmActive(true);
+    }
   };
 
-  const bodyMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
+  const bodyMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
     const c = bodyContacts.current.get(e.pointerId);
     if (!c) return;
-    const { dx, dy } = computePalmQuickDragDelta(e.clientX - c.x, e.clientY - c.y, pointerSpeed, cssRotated90);
+    const { dx, dy } = computePalmQuickDragDelta(
+      e.clientX - c.x,
+      e.clientY - c.y,
+      pointerSpeed,
+      cssRotated90
+    );
     c.x = e.clientX;
     c.y = e.clientY;
     if (driver.current !== e.pointerId) return;
     if (!c.dragging) {
       if (Math.hypot(c.x - c.startX, c.y - c.startY) > c.slop) c.dragging = true;
-      return; // Establish a fresh baseline when the button becomes a drag.
+      return;
     }
     if (dx || dy) applyMouseTranslation(dx, dy);
   };
 
-  const bodyEnd = (e: ReactPointerEvent<HTMLButtonElement>) => {
+  const bodyEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
     const contacts = bodyContacts.current;
     const c = contacts.get(e.pointerId);
@@ -945,9 +1181,8 @@ export function TouchVirtualMouseOverlay({
       buttons |= active.mask;
       if (!active.mask) palm = true;
     }
-    // If a drag changes fingers, keep its button down until the palm lifts.
     if (c.mask && c.dragging && palm) {
-      const next = [...contacts.values()].find(active => !active.mask);
+      const next = [...contacts.values()].find((active) => !active.mask);
       if (next) {
         next.mask = c.mask;
         buttons |= c.mask;
@@ -971,56 +1206,360 @@ export function TouchVirtualMouseOverlay({
   };
 
   const bodyEvents = (mask: number) => ({
-    onPointerDown: (e: ReactPointerEvent<HTMLButtonElement>) => bodyDown(e, mask),
-    onPointerMove: bodyMove, onPointerUp: bodyEnd, onPointerCancel: bodyEnd, onLostPointerCapture: bodyEnd,
+    onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => bodyDown(e, mask),
+    onPointerMove: bodyMove,
+    onPointerUp: bodyEnd,
+    onPointerCancel: bodyEnd,
+    onLostPointerCapture: bodyEnd,
   });
 
-  const wheelDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
+  // --- Midline Center DPI Cycle / 1:1 Move Button Handlers ---
+  const handleTogglePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
     e.preventDefault();
-    if (bodyContacts.current.size || wheelGestureRef.current) return;
-    capturePointerSafe(activeClusterDomRef.current, e.pointerId);
-    const norm = projectCurrentTipNorm();
-    onPointerEvent(0, norm.nx, norm.ny);
-    wheelGestureRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
-    setMode("wheel_cross");
+    capturePointerSafe(e.currentTarget, e.pointerId);
+    if (toggleGestureRef.current.timerId !== null) {
+      window.clearTimeout(toggleGestureRef.current.timerId);
+    }
+    didEdgePanDuringDragRef.current = false;
+    const timerId = window.setTimeout(() => {
+      if (!toggleGestureRef.current.active) return;
+      toggleGestureRef.current.longReady = true;
+      triggerHapticSafe("light");
+    }, 200);
+
+    toggleGestureRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      lastClientX: e.clientX,
+      lastClientY: e.clientY,
+      dragging: false,
+      longReady: false,
+      timerId,
+    };
+    setToggleActive(true);
     triggerHapticSafe("light");
   };
 
-  const wheelMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const w = wheelGestureRef.current;
-    if (!w || w.pointerId !== e.pointerId) return;
+  const handleTogglePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
-    const vec = computeWheelCrossVector(e.clientX - w.x, e.clientY - w.y, cssRotated90, crossVecRef.current);
-    crossVecRef.current = vec;
-    if (crossPuckDomRef.current) {
-      crossPuckDomRef.current.style.transform = `translate3d(${vec.puckX}px,${vec.puckY}px,0)`;
+    const g = toggleGestureRef.current;
+    if (!g.active || g.pointerId !== e.pointerId) return;
+    const fromStart = computeToggleMoveDelta(
+      e.clientX - g.startClientX,
+      e.clientY - g.startClientY,
+      cssRotated90
+    );
+    const distFromStart = Math.hypot(fromStart.dx, fromStart.dy);
+    if (!g.dragging) {
+      if (distFromStart >= 6 || (g.longReady && distFromStart >= 1)) {
+        if (g.timerId !== null) {
+          window.clearTimeout(g.timerId);
+          g.timerId = null;
+        }
+        g.dragging = true;
+        setToggleDragging(true);
+        g.lastClientX = e.clientX;
+        g.lastClientY = e.clientY;
+        return;
+      }
+      return;
     }
-    setCrossHighlightMask(vec.activeDir ? { up: 1, down: 2, left: 4, right: 8 }[vec.activeDir] : 0);
-    if (!vec.activeDir) {
-      window.clearTimeout(wheelTimer.current);
-      wheelTimer.current = undefined;
-    } else if (wheelTimer.current === undefined) {
-      const tick = () => {
-        wheelTimer.current = undefined;
-        const { wheelDx, wheelDy } = crossVecRef.current;
-        if (!wheelGestureRef.current || (!wheelDx && !wheelDy)) return;
-        onWheelDelta2DRef.current(wheelDx, wheelDy);
-        wheelTimer.current = window.setTimeout(tick, 50);
-      };
-      tick();
-    }
-  };
-  const wheelEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (e.pointerId !== wheelGestureRef.current?.pointerId) return;
-    e.stopPropagation();
-    stopWheel();
+    const step = computePalmQuickDragDelta(
+      e.clientX - g.lastClientX,
+      e.clientY - g.lastClientY,
+      pointerSpeed,
+      cssRotated90
+    );
+    g.lastClientX = e.clientX;
+    g.lastClientY = e.clientY;
+    applyMouseTranslation(step.dx, step.dy);
   };
 
-  const upBright = (crossHighlightMask & 1) !== 0;
-  const downBright = (crossHighlightMask & 2) !== 0;
-  const leftBright = (crossHighlightMask & 4) !== 0;
-  const rightBright = (crossHighlightMask & 8) !== 0;
+  const handleTogglePointerEnd = (
+    e: ReactPointerEvent<HTMLDivElement>,
+    cancelled: boolean
+  ) => {
+    e.stopPropagation();
+    const g = toggleGestureRef.current;
+    if (!g.active || g.pointerId !== e.pointerId) return;
+    if (g.timerId !== null) {
+      window.clearTimeout(g.timerId);
+      g.timerId = null;
+    }
+    const fromStart = computeToggleMoveDelta(
+      e.clientX - g.startClientX,
+      e.clientY - g.startClientY,
+      cssRotated90
+    );
+    const distFromStart = Math.hypot(fromStart.dx, fromStart.dy);
+    const wasDragging = g.dragging;
+    g.active = false;
+    g.dragging = false;
+    g.longReady = false;
+    setToggleActive(false);
+    setToggleDragging(false);
+
+    if (cancelled) return;
+    if (!wasDragging && distFromStart < 6) {
+      onChangePointerSpeed?.(cycleVirtualMouseDpi(pointerSpeed));
+      triggerHapticSafe("light");
+    } else {
+      saveCurrentExpandedRatio();
+      if (didEdgePanDuringDragRef.current && viewportLiveRef.current) {
+        onApplyEdgeViewportPanRef.current?.(viewportLiveRef.current, true);
+        didEdgePanDuringDragRef.current = false;
+      }
+      syncAndroidExclusionNow(true);
+    }
+  };
+
+  // Scroll wheel pill & 4-way cross-wheel handlers:
+  // - Quick tap emits a single notch (+48 top half / -48 bottom half).
+  // - Dragging past slop OR holding 240ms enters the 4-way cross-wheel pad immediately.
+  const handleWheelPillPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (bodyContacts.current.size || wheelGestureRef.current.active) return;
+    // Capture on the persistent active cluster so switching expanded -> wheel_cross never drops capture.
+    capturePointerSafe(activeClusterDomRef.current ?? e.currentTarget, e.pointerId);
+    const tipNorm = projectCurrentTipNorm();
+    onPointerEvent(heldButtonsMaskRef.current, tipNorm.nx, tipNorm.ny);
+
+    if (wheelGestureRef.current.timerId !== null) {
+      window.clearTimeout(wheelGestureRef.current.timerId);
+    }
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const timerId = window.setTimeout(() => {
+      const wg = wheelGestureRef.current;
+      if (!wg.active || wg.phase !== "pill_pending") return;
+      wg.timerId = null;
+      enterWheelCross(false, "medium");
+    }, 240);
+
+    wheelGestureRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      phase: "pill_pending",
+      originClientX: startX,
+      originClientY: startY,
+      lastClientX: startX,
+      lastClientY: startY,
+      armBaseLocalX: 0,
+      armBaseLocalY: 0,
+      didSlide: false,
+      timerId,
+    };
+    setWheelPillActive(true);
+  };
+
+  const handleWheelCrossPadPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (modeRef.current !== "wheel_cross" || wheelGestureRef.current.active) return;
+    capturePointerSafe(activeClusterDomRef.current ?? e.currentTarget, e.pointerId);
+    const tipNorm = projectCurrentTipNorm();
+    onPointerEvent(heldButtonsMaskRef.current, tipNorm.nx, tipNorm.ny);
+
+    const padEl = crossPadDomRef.current;
+    const local = padEl
+      ? resolveWheelCrossLocalPoint(
+          e.clientX,
+          e.clientY,
+          padEl.getBoundingClientRect(),
+          cssRotated90
+        )
+      : { localX: 0, localY: 0 };
+
+    if (Math.hypot(local.localX, local.localY) <= 23) {
+      wheelGestureRef.current = {
+        active: true,
+        pointerId: e.pointerId,
+        phase: "cross_latched_puck",
+        originClientX: e.clientX,
+        originClientY: e.clientY,
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+        armBaseLocalX: 0,
+        armBaseLocalY: 0,
+        didSlide: false,
+        timerId: null,
+      };
+      triggerHapticSafe("light");
+      return;
+    }
+
+    const isHorizontal = Math.abs(local.localX) > Math.abs(local.localY);
+    const armX = isHorizontal ? (local.localX < 0 ? -26 : 26) : 0;
+    const armY = isHorizontal ? 0 : local.localY < 0 ? -26 : 26;
+    wheelGestureRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      phase: "cross_latched_arm",
+      originClientX: e.clientX,
+      originClientY: e.clientY,
+      lastClientX: e.clientX,
+      lastClientY: e.clientY,
+      armBaseLocalX: armX,
+      armBaseLocalY: armY,
+      didSlide: true,
+      timerId: null,
+    };
+    triggerHapticSafe("light");
+    applyWheelCrossVector(computeWheelCrossVector(armX, armY, false));
+  };
+
+  const handleWheelClusterPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const wg = wheelGestureRef.current;
+    if (!wg.active || wg.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+
+    if (wg.phase === "pill_pending") {
+      const off = computeToggleMoveDelta(
+        e.clientX - wg.originClientX,
+        e.clientY - wg.originClientY,
+        cssRotated90
+      );
+      if (Math.hypot(off.dx, off.dy) >= WHEEL_CROSS_DRAG_SLOP_PX) {
+        if (wg.timerId !== null) {
+          window.clearTimeout(wg.timerId);
+          wg.timerId = null;
+        }
+        enterWheelCross(true, "light");
+        wg.lastClientX = e.clientX;
+        wg.lastClientY = e.clientY;
+        const vec = computeWheelCrossVector(
+          e.clientX - wg.originClientX,
+          e.clientY - wg.originClientY,
+          cssRotated90,
+          wheelCrossVecRef.current
+        );
+        applyWheelCrossVector(vec);
+      }
+      return;
+    }
+
+    if (wg.phase === "cross_hold_slide" || wg.phase === "cross_latched_puck") {
+      wg.lastClientX = e.clientX;
+      wg.lastClientY = e.clientY;
+      const vec = computeWheelCrossVector(
+        e.clientX - wg.originClientX,
+        e.clientY - wg.originClientY,
+        cssRotated90,
+        wheelCrossVecRef.current
+      );
+      if (vec.activeDir !== null || Math.hypot(vec.puckX, vec.puckY) >= 6) {
+        wg.didSlide = true;
+      }
+      applyWheelCrossVector(vec);
+      return;
+    }
+
+    if (wg.phase === "cross_latched_arm") {
+      wg.lastClientX = e.clientX;
+      wg.lastClientY = e.clientY;
+      const delta = computeToggleMoveDelta(
+        e.clientX - wg.originClientX,
+        e.clientY - wg.originClientY,
+        cssRotated90
+      );
+      const vec = computeWheelCrossVector(
+        wg.armBaseLocalX + delta.dx,
+        wg.armBaseLocalY + delta.dy,
+        false,
+        wheelCrossVecRef.current
+      );
+      applyWheelCrossVector(vec);
+    }
+  };
+
+  const handleWheelClusterPointerEnd = (
+    e: ReactPointerEvent<HTMLDivElement>,
+    cancelled: boolean
+  ) => {
+    const wg = wheelGestureRef.current;
+    if (!wg.active || wg.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+
+    if (wg.timerId !== null) {
+      window.clearTimeout(wg.timerId);
+      wg.timerId = null;
+    }
+    const phase = wg.phase;
+    const didSlide = wg.didSlide;
+    wg.active = false;
+    wg.phase = "idle";
+    wg.didSlide = false;
+    setWheelPillActive(false);
+
+    if (cancelled) {
+      stopWheelCrossLoop(true);
+      if (phase === "cross_hold_slide") {
+        crossLatchedRef.current = false;
+        modeRef.current = "expanded";
+        setMode("expanded");
+      }
+      return;
+    }
+
+    if (phase === "pill_pending") {
+      let isTopHalf = true;
+      const pillEl = wheelPillDomRef.current;
+      if (pillEl) {
+        const local = resolveWheelCrossLocalPoint(
+          e.clientX,
+          e.clientY,
+          pillEl.getBoundingClientRect(),
+          cssRotated90
+        );
+        isTopHalf = local.localY <= 0;
+      }
+      triggerHapticSafe("light");
+      const notchDy = isTopHalf ? 48 : -48;
+      onWheelDelta2DRef.current(0, notchDy, "began");
+      onWheelDelta2DRef.current(0, 0, "ended");
+      return;
+    }
+
+    if (phase === "cross_hold_slide") {
+      stopWheelCrossLoop();
+      if (didSlide) {
+        crossLatchedRef.current = false;
+        modeRef.current = "expanded";
+        setMode("expanded");
+      } else {
+        crossLatchedRef.current = true;
+      }
+      return;
+    }
+
+    if (phase === "cross_latched_puck") {
+      stopWheelCrossLoop();
+      if (!didSlide) {
+        crossLatchedRef.current = false;
+        modeRef.current = "expanded";
+        setMode("expanded");
+        triggerHapticSafe("light");
+      }
+      return;
+    }
+
+    if (phase === "cross_latched_arm") {
+      stopWheelCrossLoop();
+    }
+  };
+
+  const leftPressed = Boolean(pressedMask & 1);
+  const rightPressed = Boolean(pressedMask & 2);
+  const crossUpActive = (crossDirMask & 1) !== 0;
+  const crossDownActive = (crossDirMask & 2) !== 0;
+  const crossLeftActive = (crossDirMask & 4) !== 0;
+  const crossRightActive = (crossDirMask & 8) !== 0;
+  const dpiLabel = formatVirtualMouseDpiLabel(pointerSpeed);
+  const isCustomDpi = Math.abs((Number.isFinite(pointerSpeed) ? pointerSpeed : 1) - 1) >= 0.05;
 
   return (
     <div
@@ -1059,9 +1598,32 @@ export function TouchVirtualMouseOverlay({
         }}
       />
 
-      {/* Collapsed mouse */}
+      {/* Full-overlay transparent dismiss backdrop while 4-way scroll cross is open */}
+      {mode === "wheel_cross" && (
+        <div
+          className="kr-kuku-floating-ctl"
+          aria-hidden="true"
+          onContextMenu={(e) => e.preventDefault()}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            exitWheelCrossToExpanded(true);
+          }}
+          style={{
+            ...TOUCH_LOCK_STYLE,
+            position: "absolute",
+            inset: 0,
+            pointerEvents: "auto",
+            background: "transparent",
+          }}
+        />
+      )}
+
+      {/* Collapsed floating mouse button */}
       {mode === "silent" && (
-        <Button variant="ghost" size="icon"
+        <Button
+          variant="ghost"
+          size="icon"
           ref={silentDomRef}
           type="button"
           aria-label={t("kuku.vmouseSilentExpandAria")}
@@ -1101,16 +1663,16 @@ export function TouchVirtualMouseOverlay({
         </Button>
       )}
 
-      {/* Persistent Active Cluster for Expanded Mouse (Fig. 3/4/5/7/8) & 4-Way Wheel Cross (Fig. 6) */}
+      {/* Persistent Active Cluster for Ergonomic 104x120 Mouse & 4-Way Scroll Cross */}
       {mode !== "silent" && (
         <div
           ref={activeClusterDomRef}
           className="kr-kuku-floating-ctl"
           onContextMenu={(e) => e.preventDefault()}
-          onPointerMove={wheelMove}
-          onPointerUp={wheelEnd}
-          onPointerCancel={wheelEnd}
-          onLostPointerCapture={wheelEnd}
+          onPointerMove={handleWheelClusterPointerMove}
+          onPointerUp={(e) => handleWheelClusterPointerEnd(e, false)}
+          onPointerCancel={(e) => handleWheelClusterPointerEnd(e, true)}
+          onLostPointerCapture={(e) => handleWheelClusterPointerEnd(e, true)}
           style={{
             ...TOUCH_LOCK_STYLE,
             position: "absolute",
@@ -1126,38 +1688,309 @@ export function TouchVirtualMouseOverlay({
           {mode === "expanded" && (
             <>
               <SplitWingPointerGraphic
-                showMoveCross={palmActive}
-                leftPressed={Boolean(pressedMask & 1)}
-                rightPressed={Boolean(pressedMask & 2)}
+                showMoveCross={toggleDragging}
+                leftPressed={leftPressed}
+                rightPressed={rightPressed}
               />
-              <div ref={panelDomRef} className="kr-mouse-body" onPointerDown={(e) => e.stopPropagation()}>
-                <button type="button" aria-label={t("kuku.vmouseLeftBtnAria")}
-                  aria-pressed={Boolean(pressedMask & 1)} {...bodyEvents(1)}>L</button>
-                <button type="button" aria-label={t("kuku.vmouseWheelAria")} onPointerDown={wheelDown}>
-                  <ArrowUpDown size={20} />
-                </button>
-                <button type="button" aria-label={t("kuku.vmouseRightBtnAria")}
-                  aria-pressed={Boolean(pressedMask & 2)} {...bodyEvents(2)}>R</button>
-                <button type="button" aria-label={t("kuku.vmousePalmDragAria")}
-                  aria-pressed={palmActive} {...bodyEvents(0)}><Move size={20} /></button>
-                <button type="button" aria-label={t("desk.mouseMiddle")}
-                  aria-pressed={Boolean(pressedMask & 4)} {...bodyEvents(4)}>M</button>
-                <button type="button" aria-label={t("kuku.vmouseCollapseAria")}
+
+              {/* Ergonomic 104x120 Mouse Shell clamped cleanly inside glass */}
+              <div
+                ref={panelDomRef}
+                onPointerDown={(e) => e.stopPropagation()}
+                style={{
+                  ...TOUCH_LOCK_STYLE,
+                  position: "absolute",
+                  left: 0,
+                  top: 0,
+                  width: MOUSE_BODY_WIDTH_PX,
+                  height: MOUSE_BODY_HEIGHT_PX,
+                  pointerEvents: "none",
+                  willChange: "transform",
+                }}
+              >
+                <svg
+                  width={MOUSE_BODY_WIDTH_PX}
+                  height={MOUSE_BODY_HEIGHT_PX}
+                  viewBox={`0 0 ${MOUSE_BODY_WIDTH_PX} ${MOUSE_BODY_HEIGHT_PX}`}
+                  fill="none"
+                  aria-hidden="true"
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    top: 0,
+                    pointerEvents: "none",
+                    filter: "drop-shadow(0 8px 20px rgba(0, 0, 0, 0.34))",
+                  }}
+                >
+                  <defs>
+                    <clipPath id={clipPathId}>
+                      <path d={MOUSE_BODY_PATH} />
+                    </clipPath>
+                  </defs>
+
+                  <g clipPath={`url(#${clipPathId})`}>
+                    <rect
+                      x="0"
+                      y="0"
+                      width={MOUSE_BODY_WIDTH_PX}
+                      height={MOUSE_BODY_HEIGHT_PX}
+                      fill="rgb(245 245 245 / .95)"
+                    />
+                    {leftPressed && <rect x="0" y="0" width="52" height="60" fill="#a3a3a3" />}
+                    {rightPressed && <rect x="52" y="0" width="52" height="60" fill="#a3a3a3" />}
+                    {palmActive && <rect x="0" y="60" width="104" height="60" fill="#a3a3a3" />}
+                    <line x1="52" y1="1" x2="52" y2="60" stroke="#737373" strokeWidth="1.45" />
+                    <line x1="1" y1="60" x2="103" y2="60" stroke="#737373" strokeWidth="1.45" />
+                  </g>
+
+                  <path d={MOUSE_BODY_PATH} fill="none" stroke="#737373" strokeWidth="1.8" />
+
+                  {/* Top-center Scroll Wheel Pill (26x36, rx=10) */}
+                  <rect
+                    x="39"
+                    y="7"
+                    width="26"
+                    height="36"
+                    rx="10"
+                    fill={wheelPillActive ? "#a3a3a3" : "rgb(245 245 245 / .98)"}
+                    stroke="#737373"
+                    strokeWidth="1.5"
+                  />
+                  <path
+                    d="M 52 12.6 L 56.6 18.8 H 47.4 Z"
+                    fill={wheelPillActive ? "#171717" : "#525252"}
+                  />
+                  <path
+                    d="M 52 37.4 L 47.4 31.2 H 56.6 Z"
+                    fill={wheelPillActive ? "#171717" : "#525252"}
+                  />
+
+                  {/* Midline Center DPI Cycle & 1:1 Move Button (26x26, rx=7) */}
+                  <rect
+                    x="39"
+                    y="47"
+                    width="26"
+                    height="26"
+                    rx="7"
+                    fill={
+                      toggleActive
+                        ? "#a3a3a3"
+                        : isCustomDpi
+                          ? "#e5e5e5"
+                          : "rgb(245 245 245 / .98)"
+                    }
+                    stroke={isCustomDpi || toggleActive ? "#404040" : "#737373"}
+                    strokeWidth="1.5"
+                  />
+                  <text
+                    x="52"
+                    y="56.2"
+                    textAnchor="middle"
+                    fill={toggleActive ? "#262626" : "#737373"}
+                    fontSize="5.6"
+                    fontWeight="700"
+                    letterSpacing="0.4"
+                    style={{ pointerEvents: "none", userSelect: "none" }}
+                  >
+                    DPI
+                  </text>
+                  <text
+                    x="52"
+                    y="68.0"
+                    textAnchor="middle"
+                    fill={toggleActive || isCustomDpi ? "#171717" : "#404040"}
+                    fontSize="9.8"
+                    fontWeight="700"
+                    style={{
+                      pointerEvents: "none",
+                      userSelect: "none",
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    {dpiLabel}
+                  </text>
+                </svg>
+
+                {/* Hit Zone 1: Upper-Left Quadrant -> Left Mouse Button (0x01) */}
+                <div
+                  role="button"
+                  aria-label={t("kuku.vmouseLeftBtnAria")}
+                  aria-pressed={leftPressed}
+                  {...bodyEvents(1)}
+                  style={{
+                    ...TOUCH_LOCK_STYLE,
+                    position: "absolute",
+                    left: 0,
+                    top: 0,
+                    width: 52,
+                    height: 60,
+                    borderTopLeftRadius: 45,
+                    pointerEvents: "auto",
+                  }}
+                />
+
+                {/* Hit Zone 2: Upper-Right Quadrant -> Right Mouse Button (0x02) */}
+                <div
+                  role="button"
+                  aria-label={t("kuku.vmouseRightBtnAria")}
+                  aria-pressed={rightPressed}
+                  {...bodyEvents(2)}
+                  style={{
+                    ...TOUCH_LOCK_STYLE,
+                    position: "absolute",
+                    left: 52,
+                    top: 0,
+                    width: 52,
+                    height: 60,
+                    borderTopRightRadius: 45,
+                    pointerEvents: "auto",
+                  }}
+                />
+
+                {/* Hit Zone 3: Bottom Half -> 0ms Palm Quick-Drag Touchpad */}
+                <div
+                  role="button"
+                  aria-label={t("kuku.vmousePalmDragAria")}
+                  aria-pressed={palmActive}
+                  {...bodyEvents(0)}
+                  style={{
+                    ...TOUCH_LOCK_STYLE,
+                    position: "absolute",
+                    left: 0,
+                    top: 60,
+                    width: 104,
+                    height: 60,
+                    borderBottomLeftRadius: 31,
+                    borderBottomRightRadius: 31,
+                    pointerEvents: "auto",
+                  }}
+                />
+
+                {/* Hit Zone 4 (Higher Z): Top-Center Scroll Wheel Pill */}
+                <div
+                  ref={wheelPillDomRef}
+                  role="button"
+                  aria-label={t("kuku.vmouseWheelAria")}
+                  onPointerDown={handleWheelPillPointerDown}
+                  style={{
+                    ...TOUCH_LOCK_STYLE,
+                    position: "absolute",
+                    left: 37,
+                    top: 5,
+                    width: 30,
+                    height: 40,
+                    borderRadius: 11,
+                    pointerEvents: "auto",
+                  }}
+                />
+
+                {/* Hit Zone 5 (Higher Z): Midline Center DPI Cycle / Move Button */}
+                <div
+                  role="button"
+                  aria-label={t("kuku.vmouseDpiCycleAria", { speed: dpiLabel })}
+                  title={t("kuku.vmouseDpiCycleAria", { speed: dpiLabel })}
+                  aria-pressed={toggleActive}
+                  onPointerDown={handleTogglePointerDown}
+                  onPointerMove={handleTogglePointerMove}
+                  onPointerUp={(e) => handleTogglePointerEnd(e, false)}
+                  onPointerCancel={(e) => handleTogglePointerEnd(e, true)}
+                  onLostPointerCapture={(e) => handleTogglePointerEnd(e, true)}
+                  style={{
+                    ...TOUCH_LOCK_STYLE,
+                    position: "absolute",
+                    left: 37,
+                    top: 45,
+                    width: 30,
+                    height: 30,
+                    borderRadius: 8,
+                    pointerEvents: "auto",
+                  }}
+                />
+
+                {/* Dedicated Top-Right `×` Collapse Button */}
+                <button
+                  type="button"
+                  aria-label={t("kuku.vmouseCollapseAria")}
                   title={t("kuku.vmouseCollapseAria")}
-                  onClick={(e) => { e.stopPropagation(); collapseToSilent(); }}>
-                  <ChevronsDown size={20} />
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    collapsedViaPointerRef.current = false;
+                    collapseBtnGestureRef.current = {
+                      active: true,
+                      pointerId: e.pointerId,
+                      startX: e.clientX,
+                      startY: e.clientY,
+                    };
+                    capturePointerSafe(e.currentTarget, e.pointerId);
+                  }}
+                  onPointerMove={(e) => {
+                    e.stopPropagation();
+                  }}
+                  onPointerUp={(e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    const g = collapseBtnGestureRef.current;
+                    if (!g.active || g.pointerId !== e.pointerId) return;
+                    g.active = false;
+                    if (Math.hypot(e.clientX - g.startX, e.clientY - g.startY) <= 18) {
+                      collapsedViaPointerRef.current = true;
+                      collapseToSilent();
+                    }
+                  }}
+                  onPointerCancel={(e) => {
+                    e.stopPropagation();
+                    if (collapseBtnGestureRef.current.pointerId === e.pointerId) {
+                      collapseBtnGestureRef.current.active = false;
+                    }
+                  }}
+                  onLostPointerCapture={(e) => {
+                    e.stopPropagation();
+                    if (collapseBtnGestureRef.current.pointerId === e.pointerId) {
+                      collapseBtnGestureRef.current.active = false;
+                    }
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (collapsedViaPointerRef.current) {
+                      collapsedViaPointerRef.current = false;
+                      return;
+                    }
+                    collapseToSilent();
+                  }}
+                  style={{
+                    ...TOUCH_LOCK_STYLE,
+                    position: "absolute",
+                    right: -6,
+                    top: -6,
+                    width: 26,
+                    height: 26,
+                    padding: 0,
+                    borderRadius: 999,
+                    background: "rgb(23 23 23 / .92)",
+                    border: "1.5px solid rgba(255, 255, 255, 0.85)",
+                    color: "#ffffff",
+                    boxShadow: "0 2px 8px rgba(0, 0, 0, 0.45)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    pointerEvents: "auto",
+                    cursor: "pointer",
+                    zIndex: 6,
+                  }}
+                >
+                  <X className="size-3.5" strokeWidth={2.6} aria-hidden="true" />
                 </button>
               </div>
             </>
           )}
 
-          {/* Fig. 6: 132x132 4-Way Scroll Cross D-Pad */}
           {mode === "wheel_cross" && (
             <div
-              ref={crossDomRef}
+              ref={crossPadDomRef}
               role="group"
               aria-label={t("kuku.vmouseCrossPadAria")}
-              onPointerDown={(e) => e.stopPropagation()}
+              onPointerDown={handleWheelCrossPadPointerDown}
               style={{
                 ...TOUCH_LOCK_STYLE,
                 position: "absolute",
@@ -1182,52 +2015,47 @@ export function TouchVirtualMouseOverlay({
                   filter: "drop-shadow(0 10px 24px rgba(0, 0, 0, 0.45))",
                 }}
               >
-                {/* Outer gray halo ring + frosted #808080 body + inner crisp white ring */}
                 <path
-                  d={WHEEL_CROSS_PATH}
-                  fill="rgb(82 82 82 / .9)"
-                  stroke="rgb(38 38 38 / .94)"
-                  strokeWidth="3.2"
+                  d={CROSS_PAD_PATH}
+                  fill="rgba(38, 38, 42, 0.90)"
+                  stroke="rgba(23, 23, 23, 0.94)"
+                  strokeWidth="3.0"
                 />
                 <path
-                  d={WHEEL_CROSS_PATH}
+                  d={CROSS_PAD_PATH}
                   fill="none"
-                  stroke="rgba(255, 255, 255, 0.72)"
+                  stroke="rgba(255, 255, 255, 0.68)"
                   strokeWidth="1.35"
                 />
-
-                {/* Hollow directional arrows on the 4 arms */}
                 <polygon
                   points="66,14 73.5,25.5 58.5,25.5"
-                  fill={upBright ? "rgb(38 38 38 / .72)" : "none"}
-                  stroke={upBright ? "#FFFFFF" : "rgba(255, 255, 255, 0.72)"}
+                  fill={crossUpActive ? "rgba(255, 255, 255, 0.85)" : "none"}
+                  stroke={crossUpActive ? "#FFFFFF" : "rgba(255, 255, 255, 0.68)"}
                   strokeWidth="1.75"
                   strokeLinejoin="round"
                 />
                 <polygon
                   points="66,118 58.5,106.5 73.5,106.5"
-                  fill={downBright ? "rgb(38 38 38 / .72)" : "none"}
-                  stroke={downBright ? "#FFFFFF" : "rgba(255, 255, 255, 0.72)"}
+                  fill={crossDownActive ? "rgba(255, 255, 255, 0.85)" : "none"}
+                  stroke={crossDownActive ? "#FFFFFF" : "rgba(255, 255, 255, 0.68)"}
                   strokeWidth="1.75"
                   strokeLinejoin="round"
                 />
                 <polygon
                   points="14,66 25.5,58.5 25.5,73.5"
-                  fill={leftBright ? "rgb(38 38 38 / .72)" : "none"}
-                  stroke={leftBright ? "#FFFFFF" : "rgba(255, 255, 255, 0.72)"}
+                  fill={crossLeftActive ? "rgba(255, 255, 255, 0.85)" : "none"}
+                  stroke={crossLeftActive ? "#FFFFFF" : "rgba(255, 255, 255, 0.68)"}
                   strokeWidth="1.75"
                   strokeLinejoin="round"
                 />
                 <polygon
                   points="118,66 106.5,73.5 106.5,58.5"
-                  fill={rightBright ? "rgb(38 38 38 / .72)" : "none"}
-                  stroke={rightBright ? "#FFFFFF" : "rgba(255, 255, 255, 0.72)"}
+                  fill={crossRightActive ? "rgba(255, 255, 255, 0.85)" : "none"}
+                  stroke={crossRightActive ? "#FFFFFF" : "rgba(255, 255, 255, 0.68)"}
                   strokeWidth="1.75"
                   strokeLinejoin="round"
                 />
               </svg>
-
-              {/* 34px #a3a3a3 circular center joystick puck with 3px crisp white ring */}
               <div
                 ref={crossPuckDomRef}
                 aria-hidden="true"
@@ -1239,12 +2067,12 @@ export function TouchVirtualMouseOverlay({
                   height: 34,
                   boxSizing: "border-box",
                   borderRadius: 999,
-                  background: "#a3a3a3",
-                  border: "3px solid #FFFFFF",
-                  boxShadow: "0 3px 10px rgba(0, 0, 0, 0.36)",
+                  background: "rgb(245 245 245 / .96)",
+                  border: "2.5px solid #FFFFFF",
+                  boxShadow: "0 3px 10px rgba(0, 0, 0, 0.42)",
                   pointerEvents: "none",
                   willChange: "transform",
-                  transform: `translate3d(${crossVecRef.current.puckX}px, ${crossVecRef.current.puckY}px, 0)`,
+                  transform: `translate3d(${wheelCrossVecRef.current.puckX}px, ${wheelCrossVecRef.current.puckY}px, 0)`,
                 }}
               />
             </div>

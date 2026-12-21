@@ -7,6 +7,7 @@
  */
 import wasmUrl from "./assets/kuku_web_wasm.wasm?url";
 import type { LocalPackagePreview } from "../types/remote";
+import type { ExternalWasmTileDecoder, KukuTileMode } from "../utils/kukuTileDecoder";
 
 interface KukuWebWasmExports {
   memory: WebAssembly.Memory;
@@ -41,6 +42,20 @@ interface KukuWebWasmExports {
   krp_sha256_create(): number;
   krp_sha256_update(hid: number, ptr: number, len: number): number;
   krp_sha256_finalize(hid: number): number;
+  krp_tile_decoder_create?(): number;
+  krp_tile_decoder_destroy?(decId: number): number;
+  krp_tile_decode_rgba?(decId: number, srcPtr: number, srcLen: number): number;
+  krp_tile_output_ptr?(decId: number): number;
+  krp_tile_last_dims?(decId: number): number;
+  krp_tile_decode_strip_rgba?(
+    decId: number,
+    srcPtr: number,
+    srcLen: number,
+    runW: number,
+    runH: number,
+    tileCount: number
+  ): number;
+  krp_tile_strip_output_ptr?(decId: number): number;
   krp_inspect_apk(
     apkPtr: number,
     apkLen: number,
@@ -293,6 +308,141 @@ export class KukuWebWasmKernel {
       )
     );
     return JSON.parse(json) as LocalPackagePreview;
+  }
+
+  /**
+   * Allocates a reusable Rust WASM `kuku-gfx` tile decoder handle with zero-copy output views
+   * directly into WASM linear memory. Returns `null` if the loaded binary predates tile exports.
+   */
+  public createTileDecoder(): ExternalWasmTileDecoder | null {
+    if (
+      typeof this.exp.krp_tile_decoder_create !== "function" ||
+      typeof this.exp.krp_tile_decoder_destroy !== "function" ||
+      typeof this.exp.krp_tile_decode_rgba !== "function" ||
+      typeof this.exp.krp_tile_output_ptr !== "function" ||
+      typeof this.exp.krp_tile_last_dims !== "function"
+    ) {
+      return null;
+    }
+    const decId = this.exp.krp_tile_decoder_create() >>> 0;
+    if (decId === 0) return null;
+    const inCap = 262_144; // Fits full 4K 60-tile horizontal strips and worst-case 128x128x4 Raw tiles.
+    const inPtr = this.exp.wasm_alloc(inCap) >>> 0;
+    let disposed = false;
+    const exp = this.exp;
+    const hasStripApi =
+      typeof exp.krp_tile_decode_strip_rgba === "function" &&
+      typeof exp.krp_tile_strip_output_ptr === "function";
+    let cachedBuf: ArrayBuffer | null = null;
+    let cachedInView: Uint8Array | null = null;
+    let cachedOutPtr = exp.krp_tile_output_ptr!(decId) >>> 0;
+    let cachedOut64Clamped: Uint8ClampedArray | null = null;
+    let cachedOut64U8: Uint8Array | null = null;
+
+    const ensureMemoryViews = (buf: ArrayBuffer): void => {
+      if (buf !== cachedBuf || !cachedInView || cachedOutPtr === 0) {
+        cachedBuf = buf;
+        cachedInView = new Uint8Array(buf, inPtr, inCap);
+        cachedOutPtr = exp.krp_tile_output_ptr!(decId) >>> 0;
+        if (cachedOutPtr !== 0 && cachedOutPtr + 16384 <= buf.byteLength) {
+          cachedOut64Clamped = new Uint8ClampedArray(buf, cachedOutPtr, 16384);
+          cachedOut64U8 = new Uint8Array(buf, cachedOutPtr, 16384);
+        } else {
+          cachedOut64Clamped = null;
+          cachedOut64U8 = null;
+        }
+      }
+    };
+
+    return {
+      decode: (src: Uint8Array) => {
+        if (disposed || src.byteLength === 0 || src.byteLength > inCap) return null;
+        const buf = exp.memory.buffer;
+        ensureMemoryViews(buf);
+        if (!cachedInView || cachedOutPtr === 0) return null;
+        cachedInView.set(src, 0);
+        const byteLen = exp.krp_tile_decode_rgba!(decId, inPtr, src.byteLength) >>> 0;
+        if (byteLen === 0) return null;
+        const flags = src[0];
+        const dims = exp.krp_tile_last_dims!(decId) >>> 0;
+        const width = dims & 0xffff;
+        const height = dims >>> 16;
+        if (width === 0 || height === 0) return null;
+        const postBuf = exp.memory.buffer;
+        if (postBuf !== cachedBuf) {
+          ensureMemoryViews(postBuf);
+          if (cachedOutPtr === 0) return null;
+        }
+        const rgba =
+          byteLen === 16384 && cachedOut64Clamped
+            ? cachedOut64Clamped
+            : new Uint8ClampedArray(postBuf, cachedOutPtr, byteLen);
+        const rgbaU8 =
+          byteLen === 16384 && cachedOut64U8
+            ? cachedOut64U8
+            : new Uint8Array(postBuf, cachedOutPtr, byteLen);
+        return {
+          width,
+          height,
+          mode: ((flags >>> 3) & 0x07) as KukuTileMode,
+          hasAlpha: (flags & 0x04) !== 0,
+          compressed: (flags & 0x02) !== 0,
+          rgba,
+          rgbaU8,
+        };
+      },
+      decodeStrip: hasStripApi
+        ? (
+            runW: number,
+            runH: number,
+            tiles: ReadonlyArray<{ localX: number; payload: Uint8Array }>
+          ) => {
+            if (disposed || runW <= 0 || runH <= 0 || tiles.length === 0) return null;
+            let totalBytes = 0;
+            for (let i = 0; i < tiles.length; i++) {
+              const pLen = tiles[i].payload.byteLength;
+              if (pLen <= 0 || pLen > 0xffff) return null;
+              totalBytes += 4 + pLen;
+            }
+            if (totalBytes > inCap) return null;
+            const buf = exp.memory.buffer;
+            ensureMemoryViews(buf);
+            if (!cachedInView) return null;
+            let pos = 0;
+            for (let i = 0; i < tiles.length; i++) {
+              const t = tiles[i];
+              const pLen = t.payload.byteLength;
+              cachedInView[pos] = t.localX & 0xff;
+              cachedInView[pos + 1] = (t.localX >>> 8) & 0xff;
+              cachedInView[pos + 2] = pLen & 0xff;
+              cachedInView[pos + 3] = (pLen >>> 8) & 0xff;
+              cachedInView.set(t.payload, pos + 4);
+              pos += 4 + pLen;
+            }
+            const outLen =
+              exp.krp_tile_decode_strip_rgba!(decId, inPtr, totalBytes, runW, runH, tiles.length) >>>
+              0;
+            if (outLen === 0) return null;
+            const postBuf = exp.memory.buffer;
+            if (postBuf !== cachedBuf) {
+              ensureMemoryViews(postBuf);
+            }
+            const stripPtr = exp.krp_tile_strip_output_ptr!(decId) >>> 0;
+            if (stripPtr === 0 || stripPtr + outLen > postBuf.byteLength) return null;
+            return new Uint8Array(postBuf, stripPtr, outLen);
+          }
+        : undefined,
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        cachedBuf = null;
+        cachedInView = null;
+        cachedOut64Clamped = null;
+        cachedOut64U8 = null;
+        exp.wasm_free(inPtr, inCap);
+        exp.krp_tile_decoder_destroy!(decId);
+      },
+    };
   }
 }
 

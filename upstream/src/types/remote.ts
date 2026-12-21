@@ -3,7 +3,9 @@ export type StreamQualityPreset =
   | "auto"
   | "p720"
   | "p1080"
+  | "p15k"
   | "p2k"
+  | "p3k"
   | "p4k"
   | "original"
   | "ultra"
@@ -15,12 +17,29 @@ export type StreamQualityPreset =
 export interface ResolveStreamQualityOptions {
   forceNative1To1?: boolean;
   isRelay?: boolean;
+  isSelfHostedRelay?: boolean;
+  isLan?: boolean;
+  dataSaver?: boolean | null;
   yuv444?: boolean | null;
   viewerPhysicalShortPx?: number;
   viewerPhysicalLongPx?: number;
+  stageViewportShortPx?: number | null;
+  stageViewportLongPx?: number | null;
   targetWidthPx?: number;
   targetHeightPx?: number;
   minAutoShortPx?: number;
+}
+
+const AUTO_RES_TIERS = [720, 1080, 1260, 1440, 1800, 2160, 2880, 4320] as const;
+
+function quantizeAutoShortPx(demandPx: number, maxPx: number): number {
+  const clamped = Math.max(720, Math.min(maxPx, Math.round(demandPx)));
+  for (const tier of AUTO_RES_TIERS) {
+    if (tier >= clamped && tier <= maxPx) {
+      return tier;
+    }
+  }
+  return Math.max(720, Math.min(4320, maxPx));
 }
 
 export function resolveStreamQualityWire(
@@ -39,8 +58,12 @@ export function resolveStreamQualityWire(
     case "p1080":
     case "balanced":
       return { wirePreset: "balanced", maxHeightPx: 1080 };
+    case "p15k":
+      return { wirePreset: "balanced", maxHeightPx: 1260 };
     case "p2k":
       return { wirePreset: "ultra", maxHeightPx: 1440 };
+    case "p3k":
+      return { wirePreset: "ultra", maxHeightPx: 1800 };
     case "p4k":
     case "ultra":
       return { wirePreset: "ultra", maxHeightPx: 2160 };
@@ -48,32 +71,58 @@ export function resolveStreamQualityWire(
       return { wirePreset: "original", maxHeightPx: null };
     case "auto":
     default: {
-      if (options?.isRelay && options?.yuv444 !== true) {
-        return { wirePreset: "auto", maxHeightPx: null };
+      if (options?.dataSaver === true) {
+        return { wirePreset: "auto", maxHeightPx: 1080 };
       }
       if (options?.forceNative1To1) {
         return { wirePreset: "original", maxHeightPx: null };
       }
-      const viewerShort = Math.max(0, Math.round(options?.viewerPhysicalShortPx ?? 0));
-      const viewerLong = Math.max(0, Math.round(options?.viewerPhysicalLongPx ?? 0));
-      const tW = Math.max(0, Math.round(options?.targetWidthPx ?? 0));
-      const tH = Math.max(0, Math.round(options?.targetHeightPx ?? 0));
-      const tShort = tW > 0 && tH > 0 ? Math.min(tW, tH) : 0;
-      const minAutoShort = Math.max(0, Math.round(options?.minAutoShortPx ?? 0));
-      if (viewerShort >= 1320 || viewerLong >= 2400) {
-        const desiredShort = Math.min(
-          2160,
-          Math.max(
-            1440,
-            viewerShort,
-            tShort > 1440 ? Math.min(2160, tShort) : 0,
-            minAutoShort
-          )
-        );
-        return { wirePreset: "auto", maxHeightPx: desiredShort };
+      const tw = options?.targetWidthPx ?? 0;
+      const th = options?.targetHeightPx ?? 0;
+      const hostShort = tw > 0 && th > 0 ? Math.min(tw, th) : 0;
+      const hostLong = tw > 0 && th > 0 ? Math.max(tw, th) : 0;
+      const rawVpShort =
+        options?.stageViewportShortPx && options.stageViewportShortPx > 0
+          ? options.stageViewportShortPx
+          : options?.viewerPhysicalShortPx ?? 0;
+      const rawVpLong =
+        options?.stageViewportLongPx && options.stageViewportLongPx > 0
+          ? options.stageViewportLongPx
+          : options?.viewerPhysicalLongPx ?? 0;
+      const vpShort = Number.isFinite(rawVpShort) && rawVpShort > 0 ? rawVpShort : 0;
+      const vpLong = Number.isFinite(rawVpLong) && rawVpLong > 0 ? rawVpLong : 0;
+      const minShort =
+        typeof options?.minAutoShortPx === "number" &&
+        Number.isFinite(options.minAutoShortPx) &&
+        options.minAutoShortPx > 0
+          ? Math.round(options.minAutoShortPx)
+          : 0;
+
+      // Viewport × Host native 2D balancing:
+      // - 2K host (1440p) + 2K window (>= 86% of 1440p) -> 1440p crisp 1:1 immediately even over relay.
+      // - 4K host (2160p) + 2K window (1440p) -> 1440p (avoids wasting bitrate/encode on unseen pixels).
+      if (hostShort > 0 && vpShort > 0) {
+        const cappedHostShort = Math.min(4320, hostShort);
+        const scale =
+          vpLong > 0 && hostLong > 0
+            ? Math.min(1, vpShort / hostShort, vpLong / hostLong)
+            : Math.min(1, vpShort / hostShort);
+        const fittedShort = Math.round(hostShort * scale);
+        const demandShort = Math.max(fittedShort, minShort);
+        if (demandShort >= Math.round(cappedHostShort * 0.86)) {
+          return { wirePreset: "auto", maxHeightPx: cappedHostShort };
+        }
+        return {
+          wirePreset: "auto",
+          maxHeightPx: quantizeAutoShortPx(demandShort, cappedHostShort),
+        };
       }
-      if (minAutoShort >= 720) {
-        return { wirePreset: "auto", maxHeightPx: Math.min(2160, minAutoShort) };
+      if (vpShort > 0 || minShort > 0) {
+        const fallbackDemand = Math.max(1080, vpShort, minShort);
+        return {
+          wirePreset: "auto",
+          maxHeightPx: quantizeAutoShortPx(fallbackDemand, 4320),
+        };
       }
       return { wirePreset: "auto", maxHeightPx: null };
     }
@@ -146,7 +195,11 @@ export function isRelayTransportKind(kind?: TransportPathKind | string | null): 
   return kind === "official_relay" || kind === "self_hosted_relay";
 }
 
-export type DirectNetwork = "lan" | "routed_lan" | "wan" | "other";
+export function isMeteredRelayTransportKind(kind?: TransportPathKind | string | null): boolean {
+  return kind === "official_relay";
+}
+
+export type DirectNetwork = "lan" | "routed_lan" | "overlay" | "wan" | "other";
 
 export type RelayLinkMode = "auto" | "https_stream" | "https_poll";
 
@@ -191,6 +244,25 @@ export type RelayTransportMode = "auto" | "tcp_ws_only";
 
 export type DeviceRouteModeOverride = "inherit" | "p2p_first" | "force_relay";
 
+export type DeviceEndpointKind = "lan" | "overlay" | "ipv6" | "wan" | "custom";
+
+export interface DeviceEndpointCandidate {
+  /** Canonical dial string (e.g. `192.168.1.10:17582`, `[2408::1]:17582`, or hostname). */
+  addr: string;
+  /** Clean display string (default port stripped when redundant; custom port kept). */
+  displayAddr: string;
+  kind: DeviceEndpointKind;
+  isActive?: boolean;
+  isCustom?: boolean;
+}
+
+export interface DirectEndpointProbeResult {
+  addr: string;
+  reachable: boolean;
+  rtt_ms: number | null;
+  error?: string | null;
+}
+
 export interface BossKeyStatusView {
   enabled: boolean;
   shortcut: string;
@@ -217,12 +289,16 @@ export interface UiPreferencesView {
   boss_key_shortcut?: string;
   boss_key_mute_audio?: boolean;
   boss_key_hide_tray?: boolean;
+  hide_dock_when_in_tray?: boolean;
   connection_route_mode?: ConnectionRouteMode | string;
   relay_transport_mode?: RelayTransportMode | string;
   relay_disable_dscp?: boolean;
   direct_encryption_mode?: DirectCipherMode | string;
   allow_wan_p2p_unencrypted?: boolean;
   host_min_direct_encryption_mode?: DirectCipherMode | string;
+  clipboard_file_sync_enabled?: boolean;
+  experimental_hybrid_gfx?: boolean;
+  hybrid_gfx_max_patch_kbps?: number;
 }
 
 export type NetworkProxyMode = "system" | "custom" | "direct";
@@ -244,12 +320,32 @@ export interface NetworkProxyTestResult {
   error?: string | null;
 }
 
+export interface SelfHostedRelayProbeResult {
+  reachable: boolean;
+  rtt_ms?: number | null;
+  server_version?: string | null;
+  protocol_version?: number | null;
+  relay_mode?: string | null;
+  server_pubkey_hex?: string | null;
+  pubkey_verified: boolean;
+  observed_ip?: string | null;
+}
+
 export interface PrivateCloudStatusView {
   enabled: boolean;
   ws_url: string;
   has_key: boolean;
   peer_code: string;
   device_id: string;
+  relay_node_id?: string | null;
+  node_name?: string | null;
+  connection_state?: string;
+  last_error?: string | null;
+  server_version?: string | null;
+  server_pubkey_hex?: string | null;
+  pubkey_pinned?: boolean;
+  rtt_ms?: number | null;
+  mobile_controller_only?: boolean;
 }
 
 export interface BuildFlavorInfo {
@@ -258,6 +354,7 @@ export interface BuildFlavorInfo {
   application_id: string;
   supports_controller_ui: boolean;
   supports_agent_target: boolean;
+  supports_cloud?: boolean;
   supports_trackpad_gestures?: boolean;
   os_platform: string;
   cpu_arch?: string;
@@ -399,6 +496,7 @@ export interface WakeRemoteDeviceResult {
   peer_forwarded_count: number;
   dispatched_peer_ids: string[];
   cloud_error?: string | null;
+  tun_active?: boolean;
 }
 
 export interface AndroidTargetCapabilities {
@@ -644,6 +742,11 @@ export interface TargetCapabilities {
     supports_yuv444: boolean;
     supports_audio_capture: boolean;
     max_refresh_rate: number;
+    supports_mic_uplink?: boolean;
+    mic_uplink_codecs?: string[];
+    mic_sample_rates?: number[];
+    supports_hybrid_gfx_v1?: boolean;
+    supports_pure_tile_lite?: boolean;
   };
   input: {
     multitouch_slots: number;
@@ -726,7 +829,16 @@ export interface DiscoveredPeer {
     requires_pin: boolean;
     target_count: number;
     running_count: number;
+    candidate_addrs?: string[];
   };
+}
+
+export type SavedHostEndpointScope = "local_lan" | "overlay_mesh" | "custom";
+
+export interface SavedHostEndpoint {
+  addr: string;
+  scope: SavedHostEndpointScope;
+  last_ok_ms?: number;
 }
 
 export interface SavedHostBookmark {
@@ -736,6 +848,7 @@ export interface SavedHostBookmark {
   security_pin?: string | null;
   peer_code?: string | null;
   updated_at_ms?: number;
+  endpoints?: SavedHostEndpoint[];
 }
 
 /**
@@ -833,6 +946,26 @@ export function formatBookmarkAddressLabel(
   return addr;
 }
 
+function mergeBookmarkEndpoints(
+  newer?: SavedHostEndpoint[],
+  older?: SavedHostEndpoint[]
+): SavedHostEndpoint[] | undefined {
+  const combined = [...(newer ?? []), ...(older ?? [])];
+  if (combined.length === 0) return undefined;
+  const seen = new Map<string, SavedHostEndpoint>();
+  for (const ep of combined) {
+    const cleanAddr = (ep.addr ?? "").trim();
+    if (!cleanAddr) continue;
+    const prev = seen.get(cleanAddr);
+    if (!prev) {
+      seen.set(cleanAddr, { ...ep, addr: cleanAddr });
+    } else if ((ep.last_ok_ms ?? 0) > (prev.last_ok_ms ?? 0)) {
+      seen.set(cleanAddr, { ...prev, ...ep, addr: cleanAddr });
+    }
+  }
+  return seen.size > 0 ? [...seen.values()] : undefined;
+}
+
 export function dedupeBookmarks(list: SavedHostBookmark[]): SavedHostBookmark[] {
   const merged: SavedHostBookmark[] = [];
   for (const item of list) {
@@ -854,6 +987,7 @@ export function dedupeBookmarks(list: SavedHostBookmark[]): SavedHostBookmark[] 
     const itemTs = item.updated_at_ms ?? 0;
     const newer = itemTs >= prevTs ? item : prev;
     const older = itemTs >= prevTs ? prev : item;
+    const endpoints = mergeBookmarkEndpoints(newer.endpoints, older.endpoints);
     merged[existingIdx] = {
       ...older,
       ...newer,
@@ -863,6 +997,7 @@ export function dedupeBookmarks(list: SavedHostBookmark[]): SavedHostBookmark[] 
       security_pin: newer.security_pin ?? older.security_pin ?? null,
       peer_code: newer.peer_code || older.peer_code || null,
       updated_at_ms: Math.max(prevTs, itemTs) || undefined,
+      ...(endpoints ? { endpoints } : {}),
     };
   }
   return merged;
@@ -970,16 +1105,24 @@ export interface RemoteFilesListing {
 
 export interface FileTransferJob {
   id: string;
+  transferId?: string;
+  hostId?: string;
+  targetId?: string;
   direction: "upload" | "download";
   fileName: string;
   sizeBytes: number;
+  transferredBytes?: number;
+  totalBytes?: number;
+  percent?: number;
+  phase?: "preparing" | "transferring" | "reconnecting";
   fromPath: string;
   toPath: string;
-  status: "running" | "done" | "error";
+  status: "queued" | "running" | "reconnecting" | "done" | "error";
   detail?: string;
   dedupHit?: boolean;
   speedBps?: number;
   elapsedMs?: number;
+  startedAtMs?: number;
 }
 
 export interface BuiltinKeymapSummary {
@@ -1030,7 +1173,14 @@ export interface AgentHostStatusView {
   shield_paused: boolean;
   krp_port: number;
   lan_only_mode?: boolean;
+  lan_allow_overlay_mesh?: boolean;
   guard_banner_mode?: "lan_silent" | "always_show" | "always_silent" | string;
+  mobile_guard_overlay_mode?: "expanded" | "collapsed" | "keep_alive_mini" | string;
+  allow_mic_uplink?: boolean;
+  mic_uplink_supported?: boolean;
+  mic_uplink_active?: boolean;
+  mic_uplink_muted_by_host?: boolean;
+  mic_uplink_controller_name?: string | null;
   local_lan_ips?: string[];
   hosting_remembered?: boolean;
   remember_hosting_state?: boolean;
@@ -1039,6 +1189,7 @@ export interface AgentHostStatusView {
   silent_autostart?: boolean;
   headless_virtual_display?: boolean;
   linux_prefer_drm_capture?: boolean;
+  linux_close_portal_on_idle?: boolean;
   active_controllers?: ActiveControllerSessionView[];
   requires_pin?: boolean;
   has_static_pin?: boolean;
@@ -1048,6 +1199,12 @@ export interface AgentHostStatusView {
   dynamic_token_expires_at_ms?: number;
   manual_approval_enabled?: boolean;
   require_verify_for_same_account?: boolean;
+  require_piv_hardware_controller?: boolean;
+  agent_only_mode_enabled?: boolean;
+  mobile_self_account_only?: boolean;
+  mobile_antifraud_acked?: boolean;
+  mobile_antifraud_required?: boolean;
+  observed_client_country?: string | null;
   self_hosted_security_enforced?: boolean;
   pending_approval?: PendingControlApprovalView | null;
   pending_approvals?: PendingControlApprovalView[];
@@ -1064,6 +1221,8 @@ export interface AgentHostStatusView {
   launched_packages: string[];
   allow_remote_terminal?: boolean;
   allow_guest_power_control?: boolean;
+  filesystem_scope?: "full_filesystem" | "user_home" | "sandbox_shared" | string;
+  all_files_access_granted?: boolean;
   mcp_allowed?: boolean;
   mcp_allow_terminal_exec?: boolean;
   mcp_allow_file_read?: boolean;
@@ -1073,6 +1232,13 @@ export interface AgentHostStatusView {
   active_pty_sessions?: number;
   host_identity_pubkey_hex?: string | null;
   trusted_controller_count?: number;
+  host_totp_enabled?: boolean;
+  host_totp_mode?: HostTotpMode;
+  host_totp_pending_setup?: boolean;
+  host_totp_recovery_codes_remaining?: number;
+  require_totp_for_trusted?: boolean;
+  require_totp_even_with_piv?: boolean;
+  allow_host_hybrid_gfx?: boolean;
   allow_port_mapping?: boolean;
   port_mapping_scope?: string;
   active_port_mapping_streams?: number;
@@ -1088,6 +1254,47 @@ export interface AgentHostStatusView {
   wol_verified_at_ms?: number;
   wol_verified_macs?: string[];
   wol_verified_os_ready?: boolean;
+}
+
+export interface MobileAntiFraudWarningView {
+  step: number;
+  title: string;
+  body: string;
+}
+
+export interface MobileAntiFraudQuizOptionView {
+  option_id: string;
+  label: string;
+}
+
+export interface MobileAntiFraudQuizView {
+  step: number;
+  paired_warning_step: number;
+  question: string;
+  options: MobileAntiFraudQuizOptionView[];
+}
+
+export interface MobileAntiFraudStepAdvanceView {
+  current_step: number;
+  total_stages: number;
+  stage_seconds: number;
+}
+
+export interface MobileAntiFraudQuizSubmitView {
+  passed: boolean;
+  advanced: boolean;
+  next_step: number;
+  remaining_seconds: number;
+}
+
+export interface MobileHostAntiFraudChallengeView {
+  challenge_id: string;
+  stage_seconds: number;
+  total_stages: number;
+  required_phrase: string;
+  mobile_self_account_only: boolean;
+  warnings: MobileAntiFraudWarningView[];
+  quizzes: MobileAntiFraudQuizView[];
 }
 
 export interface LocalWolAdapterInfo {
@@ -1209,6 +1416,7 @@ export interface CloudFeedbackSubmitRequest {
   app_version?: string | null;
   system_info?: FeedbackSystemDiagnostics | null;
   contact_email?: string | null;
+  email_notify?: boolean | null;
   screenshots: FeedbackScreenshotUpload[];
   diagnostic_log?: string | null;
   consented_fields: string[];
@@ -1320,6 +1528,12 @@ export interface DynamicNetworkProfile {
   win_prefer_hw_mft: boolean;
 }
 
+export interface LocalNetworkProfileOverride {
+  lan_auto_bitrate_kbps?: number | null;
+  wan_p2p_auto_bitrate_kbps?: number | null;
+  relay_auto_bitrate_kbps?: number | null;
+}
+
 export interface HotUiBootDescriptor {
   active: boolean;
   version: string;
@@ -1347,6 +1561,35 @@ export interface AppUpdateCheckView {
   target_changelog?: PublicChangelogEntry | null;
 }
 
+export type HostTotpMode = "off" | "totp_only" | "password_and_totp";
+
+export interface HostTotpStatusView {
+  enabled: boolean;
+  mode: HostTotpMode;
+  pending_setup: boolean;
+  recovery_codes_remaining: number;
+  require_totp_for_trusted: boolean;
+  require_totp_even_with_piv: boolean;
+}
+
+export interface HostTotpSetupView {
+  secret_base32: string;
+  otpauth_uri: string;
+  digits: number;
+  period: number;
+}
+
+export interface HostTotpConfirmView {
+  enabled: boolean;
+  mode: HostTotpMode;
+  recovery_codes: string[];
+}
+
+export interface HostTotpRecoveryCodesView {
+  recovery_codes: string[];
+  recovery_codes_remaining: number;
+}
+
 export interface RemoteAuthPendingEvent {
   attempt_id: string;
   host_id: string;
@@ -1355,6 +1598,7 @@ export interface RemoteAuthPendingEvent {
   timeout_secs: number;
   credential_accepted: boolean;
   manual_approval_active: boolean;
+  host_totp_mode?: HostTotpMode;
 }
 
 export interface AppUpdateProgressEvent {
@@ -1365,6 +1609,24 @@ export interface AppUpdateProgressEvent {
   percent: number;
   speed_bps: number;
   detail?: string | null;
+  run_id?: number;
+  seq?: number;
+}
+
+export interface PersistedOtaFailure {
+  version: string;
+  stage: string;
+  error: string;
+  mirror_errors: string[];
+  platform_slot: string;
+  timestamp_ms: number;
+}
+
+export interface AppUpdateStateView {
+  in_flight: boolean;
+  run_id: number;
+  latest_progress?: AppUpdateProgressEvent | null;
+  last_failure?: PersistedOtaFailure | null;
 }
 
 export interface RemoteMcpGatewayStatus {
@@ -1657,4 +1919,72 @@ export interface RollbackFeedbackInput {
   userNote: string;
   includeDiagLog: boolean;
   anonymous: boolean;
+}
+
+export type SshFallbackAuthKind = "password" | "private_key";
+
+export interface DeviceSshFallbackSummary {
+  device_id: string;
+  enabled: boolean;
+  auto_fallback: boolean;
+  host: string;
+  port: number;
+  username: string;
+  auth_kind: SshFallbackAuthKind;
+  has_password: boolean;
+  has_private_key: boolean;
+  has_private_key_passphrase: boolean;
+  host_key_fingerprint_sha256?: string | null;
+  startup_command?: string | null;
+  updated_at_ms: number;
+  storage_scope: "local" | "cloud_e2ee" | string;
+}
+
+export interface DeviceSshFallbackSaveInput {
+  device_id: string;
+  enabled: boolean;
+  auto_fallback?: boolean;
+  host: string;
+  port: number;
+  username: string;
+  auth_kind: SshFallbackAuthKind;
+  password?: string | null;
+  clear_password?: boolean;
+  private_key_pem?: string | null;
+  clear_private_key?: boolean;
+  private_key_passphrase?: string | null;
+  clear_private_key_passphrase?: boolean;
+  host_key_fingerprint_sha256?: string | null;
+  clear_host_key_fingerprint?: boolean;
+  startup_command?: string | null;
+  sync_passphrase?: string | null;
+}
+
+export interface E2eeSyncVaultStatus {
+  signed_in: boolean;
+  unlocked: boolean;
+  has_remote_keyring: boolean;
+  sync_policy: "piv_or_passphrase" | "hardware_only" | string;
+  keyring_version: number;
+  last_sync_at_ms: number;
+  storage_mode: "local" | "cloud_e2ee" | string;
+  error?: string | null;
+}
+
+export interface DeviceSshFallbackListView {
+  vault_status: E2eeSyncVaultStatus;
+  items: DeviceSshFallbackSummary[];
+}
+
+export interface SshFallbackTestResult {
+  ok: boolean;
+  rtt_ms: number;
+  host_key_fingerprint_sha256: string;
+  host_key_algorithm: string;
+}
+
+export interface WallThumbnailCaptureResult {
+  unchanged: boolean;
+  data_url?: string | null;
+  dhash_hex?: string | null;
 }

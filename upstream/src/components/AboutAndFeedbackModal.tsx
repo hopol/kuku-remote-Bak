@@ -5,8 +5,10 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Switch } from "@/components/ui/switch";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { isIosClient, isIpadClient, listenHostEvent, remoteApi } from "../api/remote";
+import { CLOUD_COMPILED_IN, isCloudEnabled } from "../config/cloudFeature";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import { useBackdropClose } from "./RemoteModals";
 import { KrSelect } from "./KrSelect";
@@ -160,7 +162,10 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     hasActiveRemoteSession = false,
   } = props;
 
-  const [tab, setTab] = useState<"about" | "feedback" | "history">(initialTab);
+  const cloudEnabled = CLOUD_COMPILED_IN && isCloudEnabled(flavorInfo);
+  const [tab, setTab] = useState<"about" | "feedback" | "history">(
+    cloudEnabled ? initialTab : "about"
+  );
   const [remoteChangelogs, setRemoteChangelogs] = useState<PublicChangelogEntry[] | null>(null);
   const changelogs = useMemo<PublicChangelogEntry[]>(() => {
     if (remoteChangelogs && remoteChangelogs.length > 0) return remoteChangelogs;
@@ -200,6 +205,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const [consentSystem, setConsentSystem] = useState(false);
   const [consentLogs, setConsentLogs] = useState(true);
   const [consentEmail, setConsentEmail] = useState(false);
+  const [emailNotify, setEmailNotify] = useState(false);
   const [consentAccount, setConsentAccount] = useState(true);
   const [contactEmail, setContactEmail] = useState(accountEmail ?? "");
   const [submitting, setSubmitting] = useState(false);
@@ -248,16 +254,22 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
   useEffect(() => {
     if (!open) return;
-    setTab(initialTab);
+    setTab(cloudEnabled ? initialTab : "about");
     if (initialCategory) {
       setCategory(initialCategory);
-      if (initialCategory === "bug" || initialCategory === "connection" || initialCategory === "performance") {
+      if (
+        initialCategory === "bug" ||
+        initialCategory === "connection" ||
+        initialCategory === "performance" ||
+        initialCategory === "kuku_gfx"
+      ) {
         setConsentLogs(true);
       }
     }
     if (accountEmail && !contactEmail) {
       setContactEmail(accountEmail);
     }
+    if (!cloudEnabled) return;
     remoteApi
       .fetchAppChangelogs()
       .then((list) => {
@@ -266,7 +278,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         }
       })
       .catch(() => {});
-  }, [open, initialTab, initialCategory, accountEmail]);
+  }, [open, initialTab, initialCategory, accountEmail, cloudEnabled]);
 
   useEffect(() => {
     if (open && (tab === "about" || tab === "feedback")) {
@@ -275,6 +287,10 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   }, [open, tab, logWarnOnly]);
 
   const refreshHistory = async (tkList = tickets) => {
+    if (!cloudEnabled) {
+      setHistoryItems([]);
+      return;
+    }
     if (!isSignedIn && tkList.length === 0) {
       setHistoryItems([]);
       return;
@@ -378,9 +394,26 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     }
   };
 
+  const handleToggleEmailNotify = (next: boolean) => {
+    setEmailNotify(next);
+    if (next) {
+      setConsentEmail(true);
+      if (!contactEmail.trim() && accountEmail) {
+        setContactEmail(accountEmail);
+      }
+    } else {
+      setConsentEmail(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!description.trim() || submitting) return;
+    const trimmedEmail = contactEmail.trim();
+    if (emailNotify && (!trimmedEmail || !trimmedEmail.includes("@"))) {
+      onShowToast(t("app.fbEmailNotifyMissingEmailToast"));
+      return;
+    }
     setSubmitting(true);
     try {
       const latestSnap = consentLogs
@@ -388,11 +421,13 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         : null;
       const diagText = consentLogs && latestSnap?.log_text?.trim() ? latestSnap.log_text : null;
 
+      const shouldShareEmail = (emailNotify || consentEmail) && trimmedEmail.length > 0;
       const consented: string[] = [];
       if (consentVersion) consented.push("app_version");
       if (consentSystem) consented.push("system_info");
       if (diagText) consented.push("diagnostic_log");
-      if (consentEmail && contactEmail.trim()) consented.push("contact_email");
+      if (shouldShareEmail) consented.push("contact_email");
+      if (emailNotify) consented.push("email_notify");
       if (screenshots.length > 0) consented.push("screenshots");
       if (isSignedIn && consentAccount) consented.push("account_identity");
 
@@ -404,7 +439,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         // Strictly omit any field the user did not consent to share
         app_version: consentVersion ? appVersion : null,
         system_info: consentSystem ? sysPreview : null,
-        contact_email: consentEmail && contactEmail.trim() ? contactEmail.trim() : null,
+        contact_email: shouldShareEmail ? trimmedEmail : null,
+        email_notify: emailNotify,
         screenshots,
         diagnostic_log: diagText,
         consented_fields: consented,
@@ -418,6 +454,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       setTickets(updatedTickets);
       setDescription("");
       setScreenshots([]);
+      setEmailNotify(false);
+      setConsentEmail(false);
       onShowToast(t("app.fbSubmittedToast"));
       setTab("history");
       void refreshHistory(updatedTickets);
@@ -540,19 +578,23 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         <Tabs className="min-h-0 flex-1 gap-4" value={tab} onValueChange={v => setTab(v as typeof tab)}>
           <TabsList className="w-full shrink-0" aria-label={t("app.aboutModalTitle")}>
             <TabsTrigger value="about">{t("app.aboutTabInfo")}</TabsTrigger>
-            <TabsTrigger value="feedback">{t("app.aboutTabFeedback")}</TabsTrigger>
-            <TabsTrigger value="history">{t("app.aboutTabHistory", { count: Math.max(historyItems.length, tickets.length) })}</TabsTrigger>
+            {cloudEnabled && <TabsTrigger value="feedback">{t("app.aboutTabFeedback")}</TabsTrigger>}
+            {cloudEnabled && (
+              <TabsTrigger value="history">{t("app.aboutTabHistory", { count: Math.max(historyItems.length, tickets.length) })}</TabsTrigger>
+            )}
           </TabsList>
           <TabsContent value={tab} key={tab} className="kr-modal-scroll kr-scroll">
           {tab === "about" && (
             <>
-              <AppUpdateCard
-                currentVersion={appVersion}
-                language={language}
-                t={t}
-                onShowToast={onShowToast}
-                hasActiveRemoteSession={hasActiveRemoteSession}
-              />
+              {cloudEnabled && (
+                <AppUpdateCard
+                  currentVersion={appVersion}
+                  language={language}
+                  t={t}
+                  onShowToast={onShowToast}
+                  hasActiveRemoteSession={hasActiveRemoteSession}
+                />
+              )}
 
               <div
                 style={{
@@ -592,13 +634,15 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     </Button>
                   </div>
                 </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => setTab("feedback")}
-                >
-                  {t("app.aboutFeedbackEntryBtn")}
-                </Button>
+                {cloudEnabled && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => setTab("feedback")}
+                  >
+                    {t("app.aboutFeedbackEntryBtn")}
+                  </Button>
+                )}
               </div>
 
               <div
@@ -688,40 +732,44 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 )}
               </div>
 
-              <div style={{ fontSize: 13, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {changelogs.map((cl) => {
-                  const title = isZh ? cl.title_zh : cl.title_en;
-                  const items = isZh ? cl.items_zh : cl.items_en;
-                  return (
-                    <div
-                      key={cl.version}
-                      style={{
-                        padding: "10px 12px",
-                        borderRadius: 9,
-                        background: "var(--bg-elevated)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <span style={{ fontWeight: 700, fontSize: 13 }}>
-                          v{cl.version} · {title}
-                        </span>
-                        {cl.date && (
-                          <span style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
-                            {cl.date}
-                          </span>
-                        )}
-                      </div>
-                      <ul style={{ margin: "6px 0 0", paddingLeft: 18, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
-                        {items.map((line, idx) => (
-                          <li key={idx}>{line}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  );
-                })}
-              </div>
+              {cloudEnabled && (
+                <>
+                  <div style={{ fontSize: 13, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    {changelogs.map((cl) => {
+                      const title = isZh ? cl.title_zh : cl.title_en;
+                      const items = isZh ? cl.items_zh : cl.items_en;
+                      return (
+                        <div
+                          key={cl.version}
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: 9,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                            <span style={{ fontWeight: 700, fontSize: 13 }}>
+                              v{cl.version} · {title}
+                            </span>
+                            {cl.date && (
+                              <span style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                                {cl.date}
+                              </span>
+                            )}
+                          </div>
+                          <ul style={{ margin: "6px 0 0", paddingLeft: 18, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+                            {items.map((line, idx) => (
+                              <li key={idx}>{line}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
             </>
           )}
 
@@ -738,7 +786,12 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                   value={category}
                   onChange={(nextCat) => {
                     setCategory(nextCat);
-                    if (nextCat === "bug" || nextCat === "connection" || nextCat === "performance") {
+                    if (
+                      nextCat === "bug" ||
+                      nextCat === "connection" ||
+                      nextCat === "performance" ||
+                      nextCat === "kuku_gfx"
+                    ) {
                       setConsentLogs(true);
                     }
                   }}
@@ -746,6 +799,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     { value: "bug", label: t("app.fbCatBug") },
                     { value: "connection", label: t("app.fbCatConnection") },
                     { value: "performance", label: t("app.fbCatPerformance") },
+                    { value: "kuku_gfx", label: t("app.fbCatKukuGfx") },
                     { value: "feature", label: t("app.fbCatFeature") },
                     { value: "account", label: t("app.fbCatAccount") },
                     { value: "other", label: t("app.fbCatOther") },
@@ -841,6 +895,59 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                       </div>
                     ))}
                   </div>
+                )}
+              </div>
+
+              {/* Email Reply Notification Opt-In (Off by default) */}
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 9,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                  <label
+                    htmlFor="ku-fb-email-notify"
+                    style={{ display: "flex", flexDirection: "column", gap: 2, cursor: "pointer", flex: 1 }}
+                  >
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)" }}>
+                      {t("app.fbEmailNotifyLabel")}
+                    </span>
+                    <span id="ku-fb-email-notify-hint" style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4 }}>
+                      {t("app.fbEmailNotifyHint")}
+                    </span>
+                  </label>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 600,
+                        color: emailNotify ? "var(--accent, var(--primary))" : "var(--text-muted)",
+                      }}
+                    >
+                      {emailNotify ? t("app.fbEmailNotifyStatusOn") : t("app.fbEmailNotifyStatusOff")}
+                    </span>
+                    <Switch
+                      id="ku-fb-email-notify"
+                      aria-describedby="ku-fb-email-notify-hint"
+                      checked={emailNotify}
+                      onCheckedChange={handleToggleEmailNotify}
+                    />
+                  </div>
+                </div>
+                {emailNotify && (
+                  <Input
+                    type="email"
+                    aria-label={t("app.fbEmailPlaceholder")}
+                    value={contactEmail}
+                    onChange={(e) => setContactEmail(e.target.value)}
+                    placeholder={t("app.fbEmailPlaceholder")}
+                  />
                 )}
               </div>
 
@@ -951,12 +1058,16 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
                   <Checkbox
                     checked={consentEmail}
-                    onCheckedChange={(checked) => setConsentEmail(checked === true)}
+                    onCheckedChange={(checked) => {
+                      const next = checked === true;
+                      setConsentEmail(next);
+                      if (!next) setEmailNotify(false);
+                    }}
                   />
                   <span>{t("app.fbConsentEmail")}</span>
                 </label>
 
-                {consentEmail && (
+                {consentEmail && !emailNotify && (
                   <Input
                     type="email"
                     aria-label={t("app.fbEmailPlaceholder")}

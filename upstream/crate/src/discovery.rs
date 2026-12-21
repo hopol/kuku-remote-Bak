@@ -217,7 +217,7 @@ pub struct PhysicalLanIfaceV4 {
     pub if_idx: Option<u32>,
 }
 
-/// Enumerates all active non-TUN physical Ethernet/Wi-Fi IPv4 LAN interfaces (up to 6 NICs),
+/// Enumerates all active non-TUN physical Ethernet/Wi-Fi IPv4 LAN interfaces (up to 12 NICs),
 /// ordered with primary gateway/Ethernet/Wi-Fi adapters first.
 pub fn collect_all_physical_lan_ifaces_v4() -> Vec<PhysicalLanIfaceV4> {
     #[cfg(unix)]
@@ -227,9 +227,7 @@ pub fn collect_all_physical_lan_ifaces_v4() -> Vec<PhysicalLanIfaceV4> {
             !e.is_p2p
                 && !is_virtual_unix_iface_name(&e.name)
                 && !is_mobile_cellular_unix_iface_name(&e.name)
-                && (e.name.starts_with("en")
-                    || e.name.starts_with("eth")
-                    || e.name.starts_with("wl"))
+                && is_physical_unix_lan_iface_name(&e.name)
                 && is_clash_or_singbox_tun_ipv4(e.ip)
         });
         let mut ranked: Vec<(u8, PhysicalLanIfaceV4)> = Vec::new();
@@ -268,11 +266,11 @@ pub fn collect_all_physical_lan_ifaces_v4() -> Vec<PhysicalLanIfaceV4> {
             }
         }
         ranked.sort_by_key(|(r, _)| *r);
-        let mut out: Vec<PhysicalLanIfaceV4> = Vec::with_capacity(ranked.len().min(6));
+        let mut out: Vec<PhysicalLanIfaceV4> = Vec::with_capacity(ranked.len().min(12));
         for (_, item) in ranked {
             if !out.iter().any(|x| x.ip == item.ip) {
                 out.push(item);
-                if out.len() >= 6 {
+                if out.len() >= 12 {
                     break;
                 }
             }
@@ -292,7 +290,7 @@ pub fn collect_all_physical_lan_ifaces_v4() -> Vec<PhysicalLanIfaceV4> {
             })
             .collect();
         adapters.sort_by_key(|a| (!a.has_gateway, a.ipv4_metric));
-        let mut out: Vec<PhysicalLanIfaceV4> = Vec::with_capacity(adapters.len().min(6));
+        let mut out: Vec<PhysicalLanIfaceV4> = Vec::with_capacity(adapters.len().min(12));
         for ad in adapters {
             if !out.iter().any(|x| x.ip == ad.ip) {
                 let mask = if u32::from_be_bytes(ad.mask.octets()) == 0 {
@@ -305,7 +303,7 @@ pub fn collect_all_physical_lan_ifaces_v4() -> Vec<PhysicalLanIfaceV4> {
                     mask,
                     if_idx: (ad.if_index > 0).then_some(ad.if_index),
                 });
-                if out.len() >= 6 {
+                if out.len() >= 12 {
                     break;
                 }
             }
@@ -785,25 +783,37 @@ async fn emit_lan_discovery_probe_wave(
     ports: [u16; 2],
     unicast_hints: &[std::net::Ipv4Addr],
     arp_neighbors: &[std::net::Ipv4Addr],
+    allow_overlay: bool,
 ) {
-    let virtual_bcasts = collect_virtual_lan_broadcast_targets_v4();
+    let virtual_bcasts = if allow_overlay {
+        collect_virtual_lan_broadcast_targets_v4()
+    } else {
+        Vec::new()
+    };
     for target_port in ports {
         let _ = wildcard
             .send_to(DISCOVERY_PROBE_MAGIC, ("127.0.0.1", target_port))
             .await;
 
-        // 1. Explicit hint LAN IPs (survives AP broadcast isolation & multi-VLAN L3 routing)
+        // 1. Explicit hint LAN IPs (survives AP broadcast isolation & multi-VLAN L3 routing).
+        // Overlay/Tailscale IPs (e.g. 100.64.0.0/10) must NOT be sent through sockets pinned to
+        // physical LAN adapters (`phys_socks`), which blackhole overlay traffic; send them via
+        // the OS-routed `wildcard` socket instead (#71).
         for &v4 in unicast_hints {
-            let mut sent_phys = false;
-            for (iface, ps) in phys_socks {
-                if iface_matches_target_v4(iface, v4) {
-                    let _ = ps.send_to(DISCOVERY_PROBE_MAGIC, (v4, target_port)).await;
-                    sent_phys = true;
+            let is_overlay_v4 = is_cgnat_or_sdwan_ipv4(v4)
+                || crate::vault::is_overlay_ip(std::net::IpAddr::V4(v4));
+            if !is_overlay_v4 {
+                let mut sent_phys = false;
+                for (iface, ps) in phys_socks {
+                    if iface_matches_target_v4(iface, v4) {
+                        let _ = ps.send_to(DISCOVERY_PROBE_MAGIC, (v4, target_port)).await;
+                        sent_phys = true;
+                    }
                 }
-            }
-            if !sent_phys {
-                for (_, ps) in phys_socks {
-                    let _ = ps.send_to(DISCOVERY_PROBE_MAGIC, (v4, target_port)).await;
+                if !sent_phys {
+                    for (_, ps) in phys_socks {
+                        let _ = ps.send_to(DISCOVERY_PROBE_MAGIC, (v4, target_port)).await;
+                    }
                 }
             }
             let _ = wildcard
@@ -858,13 +868,46 @@ async fn emit_lan_discovery_probe_wave(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn extract_lan_unicast_hint_v4s(
     unicast_hints: &[String],
     tun_active: bool,
 ) -> Vec<std::net::Ipv4Addr> {
+    extract_lan_unicast_hint_v4s_with_policy(unicast_hints, tun_active, true)
+}
+
+#[cfg(test)]
+pub(crate) fn extract_lan_unicast_hint_v4s_with_policy(
+    unicast_hints: &[String],
+    tun_active: bool,
+    allow_overlay: bool,
+) -> Vec<std::net::Ipv4Addr> {
+    let state = cached_local_172_19_nic_state();
+    extract_lan_unicast_hint_v4s_with_context(
+        unicast_hints,
+        tun_active,
+        allow_overlay,
+        &state.phys_ifaces,
+        &state.tun_ips,
+    )
+}
+
+pub(crate) fn extract_lan_unicast_hint_v4s_with_context(
+    unicast_hints: &[String],
+    tun_active: bool,
+    allow_overlay: bool,
+    phys_ifaces: &[PhysicalLanIfaceV4],
+    tun_172_19_ips: &[std::net::Ipv4Addr],
+) -> Vec<std::net::Ipv4Addr> {
     let mut hint_v4s: Vec<std::net::Ipv4Addr> = Vec::new();
     for raw in unicast_hints {
-        let stripped = raw.trim().strip_prefix("udp://").unwrap_or(raw.trim());
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let stripped = if lower.starts_with("udp://") || lower.starts_with("tcp://") {
+            trimmed[6..].trim()
+        } else {
+            trimmed
+        };
         if stripped.is_empty() {
             continue;
         }
@@ -886,12 +929,22 @@ pub(crate) fn extract_lan_unicast_hint_v4s(
             && !v4.is_loopback()
             && !v4.is_link_local()
             && !v4.is_unspecified()
-            && !(tun_active && is_clash_or_singbox_tun_ipv4(v4))
-            && (v4.is_private() || is_cgnat_or_sdwan_ipv4(v4))
+            && !is_clash_tun_ipv4_rejected_with_context(
+                v4,
+                tun_active,
+                phys_ifaces,
+                tun_172_19_ips,
+                &[],
+            )
+            && (v4.is_private()
+                || (allow_overlay
+                    && (is_cgnat_or_sdwan_ipv4(v4)
+                        || crate::vault::is_overlay_ip(std::net::IpAddr::V4(v4)))))
+            && (allow_overlay || !crate::vault::is_overlay_ip(std::net::IpAddr::V4(v4)))
             && !hint_v4s.contains(&v4)
         {
             hint_v4s.push(v4);
-            if hint_v4s.len() >= 32 {
+            if hint_v4s.len() >= 64 {
                 break;
             }
         }
@@ -902,12 +955,16 @@ pub(crate) fn extract_lan_unicast_hint_v4s(
 /// Actively probes `127.0.0.1`, all physical Ethernet/Wi-Fi NIC CIDR broadcasts, live OS ARP
 /// neighbors, and optional unicast LAN/CGNAT `unicast_hints` (for cross-subnet routed campus LANs
 /// such as `10.0.x.x <-> 10.1.x.x`) on `DEFAULT_DISCOVERY_UDP_PORT` (`+1`), returning all unique
-/// responding `KuKuVM` hosts and `kuku-remote` agents within `timeout_ms`.
-pub async fn scan_lan_peers_with_hints(
+/// responding `KuKuVM` hosts and `kuku-remote` agents within `timeout_ms`, optionally ignoring
+/// beacons emitted by `exclude_host_id` and gating virtual/overlay probes via `allow_overlay`.
+pub async fn scan_lan_peers_with_hints_excluding_self_with_policy(
     discovery_port: u16,
     timeout_ms: u64,
     unicast_hints: &[String],
+    exclude_host_id: Option<&str>,
+    allow_overlay: bool,
 ) -> Vec<DiscoveredPeer> {
+    let clean_exclude = exclude_host_id.map(str::trim).filter(|s| !s.is_empty());
     let port = if discovery_port == 0 {
         DEFAULT_DISCOVERY_UDP_PORT
     } else {
@@ -921,16 +978,49 @@ pub async fn scan_lan_peers_with_hints(
     let phys_socks = bind_all_physical_lan_probe_udps();
     let ifaces: Vec<PhysicalLanIfaceV4> = phys_socks.iter().map(|(i, _)| *i).collect();
     let arp_neighbors = read_local_arp_lan_neighbors_v4(&ifaces);
-    let hint_v4s = extract_lan_unicast_hint_v4s(unicast_hints, is_any_tun_adapter_active());
+    let state_172_19 = cached_local_172_19_nic_state();
+    let mut hint_phys_ifaces = ifaces.clone();
+    for iface in &state_172_19.phys_ifaces {
+        if !hint_phys_ifaces.iter().any(|existing| existing.ip == iface.ip) {
+            hint_phys_ifaces.push(*iface);
+        }
+    }
+    let hint_v4s = extract_lan_unicast_hint_v4s_with_context(
+        unicast_hints,
+        is_any_tun_adapter_active(),
+        allow_overlay,
+        &hint_phys_ifaces,
+        &state_172_19.tun_ips,
+    );
     let ports = [port, port.saturating_add(1)];
 
-    emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors).await;
+    emit_lan_discovery_probe_wave(
+        &sock,
+        &phys_socks,
+        ports,
+        &hint_v4s,
+        &arp_neighbors,
+        allow_overlay,
+    )
+    .await;
 
     let mut by_host_id: HashMap<String, DiscoveredPeer> = HashMap::new();
     let clamped_ms = timeout_ms.clamp(80, 3_000);
     let mut deadline = Instant::now() + Duration::from_millis(clamped_ms);
+    let has_overlay_hints = allow_overlay
+        && hint_v4s.iter().any(|&v4| {
+            is_cgnat_or_sdwan_ipv4(v4) || crate::vault::is_overlay_ip(std::net::IpAddr::V4(v4))
+        });
     let mut second_wave_at = if clamped_ms >= 110 {
         Some(Instant::now() + Duration::from_millis(55))
+    } else {
+        None
+    };
+    // Cross-LAN Tailscale/WireGuard handshakes woken by wave 1 typically finish in 120–200ms,
+    // dropping wave 2 (55ms) in WireGuard's staging queue; send a 3rd wave at 220ms for overlay
+    // hints so remote-LAN Tailscale peers answer reliably (#71).
+    let mut third_wave_at = if has_overlay_hints && clamped_ms >= 320 {
+        Some(Instant::now() + Duration::from_millis(220))
     } else {
         None
     };
@@ -945,13 +1035,45 @@ pub async fn scan_lan_peers_with_hints(
             && now >= sw
         {
             second_wave_at = None;
-            emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors)
-                .await;
+            emit_lan_discovery_probe_wave(
+                &sock,
+                &phys_socks,
+                ports,
+                &hint_v4s,
+                &arp_neighbors,
+                allow_overlay,
+            )
+            .await;
         }
-        let wait_until = match second_wave_at {
-            Some(sw) if sw < deadline => sw,
-            _ => deadline,
-        };
+        if let Some(tw) = third_wave_at
+            && now >= tw
+        {
+            third_wave_at = None;
+            let overlay_only: Vec<std::net::Ipv4Addr> = hint_v4s
+                .iter()
+                .copied()
+                .filter(|&v4| {
+                    is_cgnat_or_sdwan_ipv4(v4)
+                        || crate::vault::is_overlay_ip(std::net::IpAddr::V4(v4))
+                })
+                .collect();
+            for target_port in ports {
+                for &ov in &overlay_only {
+                    let _ = sock.send_to(DISCOVERY_PROBE_MAGIC, (ov, target_port)).await;
+                }
+            }
+        }
+        let mut wait_until = deadline;
+        if let Some(sw) = second_wave_at
+            && sw < wait_until
+        {
+            wait_until = sw;
+        }
+        if let Some(tw) = third_wave_at
+            && tw < wait_until
+        {
+            wait_until = tw;
+        }
         let rem = wait_until.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             continue;
@@ -960,11 +1082,21 @@ pub async fn scan_lan_peers_with_hints(
         match recv_res {
             Ok(Ok((payload, src_addr))) => {
                 if let Ok(beacon) = serde_json::from_slice::<LanDiscoveryBeacon>(&payload) {
-                    let connect_addr = SocketAddr::new(src_addr.ip(), beacon.krp_port).to_string();
-                    // Prefer non-loopback LAN address when both loopback and LAN reply for the same host_id.
+                    if clean_exclude
+                        .is_some_and(|ex| beacon.host_id.trim().eq_ignore_ascii_case(ex))
+                    {
+                        continue;
+                    }
+                    let src_ip = src_addr.ip();
+                    if !allow_overlay && crate::vault::is_overlay_ip(src_ip) {
+                        continue;
+                    }
+                    let connect_addr = SocketAddr::new(src_ip, beacon.krp_port).to_string();
+                    // Prefer non-loopback physical LAN address over loopback or virtual overlay
+                    // (e.g. Tailscale 100.64/10) when multiple paths reply for the same host_id.
                     let replace = by_host_id
                         .get(&beacon.host_id)
-                        .map(|prev| prev.addr.starts_with("127."))
+                        .map(|prev| should_replace_discovered_peer_addr(&prev.addr, src_ip))
                         .unwrap_or(true);
                     if replace {
                         by_host_id.insert(
@@ -975,10 +1107,12 @@ pub async fn scan_lan_peers_with_hints(
                             },
                         );
                     }
-                    // Once local/LAN peers respond, collect stragglers for at most 120ms instead of blocking full timeout.
-                    if !tightened_after_hit {
+                    // Once a non-loopback remote peer responds, collect stragglers (longer grace
+                    // when overlay/Tailscale hints exist so cross-LAN DERP replies aren't truncated).
+                    if !tightened_after_hit && !src_ip.to_canonical().is_loopback() {
                         tightened_after_hit = true;
-                        deadline = deadline.min(Instant::now() + Duration::from_millis(120));
+                        let grace_ms = if has_overlay_hints { 650 } else { 450 };
+                        deadline = deadline.min(Instant::now() + Duration::from_millis(grace_ms));
                     }
                 }
             }
@@ -992,6 +1126,35 @@ pub async fn scan_lan_peers_with_hints(
     let mut out: Vec<DiscoveredPeer> = by_host_id.into_values().collect();
     out.sort_by(|a, b| a.beacon.host_name.cmp(&b.beacon.host_name));
     out
+}
+
+/// Scans for local peers using explicit unicast hints and excludes `exclude_host_id`.
+pub async fn scan_lan_peers_with_hints_excluding_self(
+    discovery_port: u16,
+    timeout_ms: u64,
+    unicast_hints: &[String],
+    exclude_host_id: Option<&str>,
+) -> Vec<DiscoveredPeer> {
+    scan_lan_peers_with_hints_excluding_self_with_policy(
+        discovery_port,
+        timeout_ms,
+        unicast_hints,
+        exclude_host_id,
+        true,
+    )
+    .await
+}
+
+/// Actively probes `127.0.0.1`, all physical Ethernet/Wi-Fi NIC CIDR broadcasts, live OS ARP
+/// neighbors, and optional unicast LAN/CGNAT `unicast_hints` (for cross-subnet routed campus LANs
+/// such as `10.0.x.x <-> 10.1.x.x`) on `DEFAULT_DISCOVERY_UDP_PORT` (`+1`), returning all unique
+/// responding `KuKuVM` hosts and `kuku-remote` agents within `timeout_ms`.
+pub async fn scan_lan_peers_with_hints(
+    discovery_port: u16,
+    timeout_ms: u64,
+    unicast_hints: &[String],
+) -> Vec<DiscoveredPeer> {
+    scan_lan_peers_with_hints_excluding_self(discovery_port, timeout_ms, unicast_hints, None).await
 }
 
 /// Actively probes `127.0.0.1`, all physical Ethernet/Wi-Fi NIC CIDR broadcasts, and live OS ARP
@@ -1033,16 +1196,18 @@ pub async fn probe_lan_peer_instant(
     let first_hint_v4 = hint_v4s
         .iter()
         .copied()
-        .find(|v4| v4.is_private() || is_cgnat_or_sdwan_ipv4(*v4));
+        .find(|v4| v4.is_private())
+        .or_else(|| hint_v4s.iter().copied().find(|v4| is_cgnat_or_sdwan_ipv4(*v4)));
     let phys_socks = bind_all_physical_lan_probe_udps();
     let ifaces: Vec<PhysicalLanIfaceV4> = phys_socks.iter().map(|(i, _)| *i).collect();
     let arp_neighbors = read_local_arp_lan_neighbors_v4(&ifaces);
     let ports = [port, port.saturating_add(1)];
 
-    emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors).await;
+    emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors, true).await;
 
     let clamped_ms = timeout_ms.clamp(20, 600);
-    let deadline = Instant::now() + Duration::from_millis(clamped_ms);
+    let mut deadline = Instant::now() + Duration::from_millis(clamped_ms);
+    let mut overlay_fallback: Option<String> = None;
     let mut second_wave_at = if clamped_ms >= 90 {
         Some(Instant::now() + Duration::from_millis(45))
     } else {
@@ -1058,8 +1223,15 @@ pub async fn probe_lan_peer_instant(
             && now >= sw
         {
             second_wave_at = None;
-            emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors)
-                .await;
+            emit_lan_discovery_probe_wave(
+                &sock,
+                &phys_socks,
+                ports,
+                &hint_v4s,
+                &arp_neighbors,
+                true,
+            )
+            .await;
         }
         let wait_until = match second_wave_at {
             Some(sw) if sw < deadline => sw,
@@ -1083,14 +1255,41 @@ pub async fn probe_lan_peer_instant(
                     } else {
                         src_addr.ip()
                     };
-                    return Some(SocketAddr::new(ip, beacon.krp_port).to_string());
+                    let addr_str = SocketAddr::new(ip, beacon.krp_port).to_string();
+                    if !crate::vault::is_overlay_ip(ip) {
+                        return Some(addr_str);
+                    }
+                    // Warm Tailscale/overlay replies can arrive 1-2ms ahead of physical LAN on
+                    // reconnect; hold briefly (80ms) so physical LAN wins deterministically.
+                    if overlay_fallback.is_none() {
+                        overlay_fallback = Some(addr_str);
+                        deadline = deadline.min(Instant::now() + Duration::from_millis(80));
+                    }
                 }
             }
             Ok(Err(_)) => continue,
             Err(_) => continue,
         }
     }
-    None
+    overlay_fallback
+}
+
+/// Returns `true` when `new_ip` should replace `prev_addr` in LAN peer discovery:
+/// always prefer non-loopback physical LAN over loopback and virtual overlay IPs
+/// (such as Tailscale `100.64.0.0/10` or `fd7a:115c::/32`).
+#[inline]
+pub(crate) fn should_replace_discovered_peer_addr(
+    prev_addr: &str,
+    new_ip: std::net::IpAddr,
+) -> bool {
+    if prev_addr.starts_with("127.") {
+        return true;
+    }
+    let prev_is_overlay = prev_addr
+        .parse::<SocketAddr>()
+        .map(|sa| crate::vault::is_overlay_ip(sa.ip()))
+        .unwrap_or(false);
+    prev_is_overlay && !crate::vault::is_overlay_ip(new_ip)
 }
 
 #[cfg(unix)]
@@ -1158,6 +1357,21 @@ fn is_tun_proxy_unix_iface_name(name: &str) -> bool {
     ]
     .iter()
     .any(|pfx| lower.starts_with(pfx))
+}
+
+#[cfg(unix)]
+fn is_physical_unix_lan_iface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("en")
+        || lower.starts_with("eth")
+        || lower.starts_with("wl")
+        || lower.starts_with("swlan")
+        || lower.starts_with("rndis")
+        || lower.starts_with("ncm")
+        || lower.starts_with("usb")
+        || (lower.starts_with("ap")
+            && lower.len() > 2
+            && lower[2..].bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -1371,10 +1585,202 @@ pub fn is_mobile_cellular_unix_iface_name(name: &str) -> bool {
     .any(|pfx| lower.starts_with(pfx))
 }
 
+/// Returns `true` when `ip` sits in `172.19.0.0/16` (the default Clash/Mihomo/sing-box TUN pool).
 #[inline]
-fn is_clash_or_singbox_tun_ipv4(ip: std::net::Ipv4Addr) -> bool {
+pub(crate) fn is_clash_or_singbox_tun_ipv4(ip: std::net::Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 172 && o[1] == 19
+}
+
+#[derive(Debug, Clone, Default)]
+struct Local17219NicState {
+    tun_active: bool,
+    phys_ifaces: Vec<PhysicalLanIfaceV4>,
+    tun_ips: Vec<std::net::Ipv4Addr>,
+}
+
+static LOCAL_172_19_NIC_STATE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(Instant, Local17219NicState)>>,
+> = std::sync::OnceLock::new();
+
+fn compute_local_172_19_nic_state() -> Local17219NicState {
+    #[cfg(unix)]
+    {
+        let (entries, tun_detected) = collect_unix_ipv4_ifaces_and_tun_state();
+        let mut phys_ifaces = Vec::new();
+        let mut tun_ips = Vec::new();
+        for e in entries {
+            if !is_clash_or_singbox_tun_ipv4(e.ip) {
+                continue;
+            }
+            if !e.is_p2p
+                && !is_virtual_unix_iface_name(&e.name)
+                && !is_mobile_cellular_unix_iface_name(&e.name)
+                && is_physical_unix_lan_iface_name(&e.name)
+            {
+                let mask = if u32::from_be_bytes(e.mask.octets()) == 0 {
+                    std::net::Ipv4Addr::new(255, 255, 255, 0)
+                } else {
+                    e.mask
+                };
+                if !phys_ifaces.iter().any(|p: &PhysicalLanIfaceV4| p.ip == e.ip) {
+                    phys_ifaces.push(PhysicalLanIfaceV4 {
+                        ip: e.ip,
+                        mask,
+                        if_idx: e.if_idx,
+                    });
+                }
+            } else if (e.is_p2p
+                || is_tun_proxy_unix_iface_name(&e.name)
+                || is_virtual_unix_iface_name(&e.name))
+                && !tun_ips.contains(&e.ip)
+            {
+                tun_ips.push(e.ip);
+            }
+        }
+        Local17219NicState {
+            tun_active: tun_detected,
+            phys_ifaces,
+            tun_ips,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let (adapters, _, tun_flag) = collect_windows_adapters();
+        let tun_active = tun_flag || adapters.iter().any(|a| a.is_tun_proxy);
+        let mut phys_ifaces = Vec::new();
+        let mut tun_ips = Vec::new();
+        for ad in adapters {
+            if !is_clash_or_singbox_tun_ipv4(ad.ip) {
+                continue;
+            }
+            if !ad.is_virtual && !ad.is_tun_proxy {
+                let mask = if u32::from_be_bytes(ad.mask.octets()) == 0 {
+                    std::net::Ipv4Addr::new(255, 255, 255, 0)
+                } else {
+                    ad.mask
+                };
+                if !phys_ifaces.iter().any(|p: &PhysicalLanIfaceV4| p.ip == ad.ip) {
+                    phys_ifaces.push(PhysicalLanIfaceV4 {
+                        ip: ad.ip,
+                        mask,
+                        if_idx: (ad.if_index > 0).then_some(ad.if_index),
+                    });
+                }
+            } else if (ad.is_tun_proxy || ad.is_virtual) && !tun_ips.contains(&ad.ip) {
+                tun_ips.push(ad.ip);
+            }
+        }
+        Local17219NicState {
+            tun_active,
+            phys_ifaces,
+            tun_ips,
+        }
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
+    {
+        Local17219NicState::default()
+    }
+}
+
+fn cached_local_172_19_nic_state() -> Local17219NicState {
+    let cache = LOCAL_172_19_NIC_STATE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, ref cached)) = *guard
+        && ts.elapsed() < TUN_PHYS_EGRESS_CACHE_TTL
+    {
+        return cached.clone();
+    }
+    let state = compute_local_172_19_nic_state();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), state.clone()));
+    }
+    state
+}
+
+/// Returns `true` when `v4` (`172.19.*.*`) should be filtered out as a Clash/sing-box TUN
+/// address given explicit `tun_active` state, physical non-TUN `172.19.*.*` interfaces,
+/// local TUN-owned `172.19.*.*` IPs, and optional local non-TUN `/24` LAN prefixes.
+pub(crate) fn is_clash_tun_ipv4_rejected_with_context(
+    v4: std::net::Ipv4Addr,
+    tun_active: bool,
+    phys_ifaces: &[PhysicalLanIfaceV4],
+    tun_172_19_ips: &[std::net::Ipv4Addr],
+    local_non_tun_v4_prefixes: &[[u8; 3]],
+) -> bool {
+    if !is_clash_or_singbox_tun_ipv4(v4) || !tun_active {
+        return false;
+    }
+    if tun_172_19_ips.contains(&v4) && !phys_ifaces.iter().any(|iface| iface.ip == v4) {
+        return true;
+    }
+    if phys_ifaces
+        .iter()
+        .any(|iface| is_clash_or_singbox_tun_ipv4(iface.ip) && iface_matches_target_v4(iface, v4))
+    {
+        return false;
+    }
+    if phys_ifaces
+        .iter()
+        .any(|iface| is_clash_or_singbox_tun_ipv4(iface.ip))
+    {
+        return false;
+    }
+    if local_non_tun_v4_prefixes
+        .iter()
+        .any(|pfx| pfx[0] == 172 && pfx[1] == 19)
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` when `v4` (`172.19.*.*`) is an unowned Clash/sing-box TUN address on the
+/// live local host (i.e. `tun_active == true` and either `v4` is owned by a local TUN/virtual
+/// interface or no physical non-TUN NIC on this host owns a `172.19.*.*` LAN interface).
+pub(crate) fn is_active_clash_tun_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    if !is_clash_or_singbox_tun_ipv4(v4) {
+        return false;
+    }
+    let state = cached_local_172_19_nic_state();
+    is_clash_tun_ipv4_rejected_with_context(
+        v4,
+        state.tun_active,
+        &state.phys_ifaces,
+        &state.tun_ips,
+        &[],
+    )
+}
+
+/// Variant of [`is_active_clash_tun_ipv4`] for `cloud.rs` candidate filtering that also honors
+/// caller-supplied `local_non_tun_v4_prefixes` while still rejecting any `172.19.*.*` IP
+/// explicitly assigned to a local TUN/virtual interface.
+pub(crate) fn is_clash_tun_ipv4_for_local_prefixes(
+    v4: std::net::Ipv4Addr,
+    tun_active: bool,
+    local_non_tun_v4_prefixes: &[[u8; 3]],
+) -> bool {
+    if !is_clash_or_singbox_tun_ipv4(v4) || !tun_active {
+        return false;
+    }
+    let state = cached_local_172_19_nic_state();
+    is_clash_tun_ipv4_rejected_with_context(
+        v4,
+        tun_active,
+        &state.phys_ifaces,
+        &state.tun_ips,
+        local_non_tun_v4_prefixes,
+    )
+}
+
+/// Returns `true` when `v4` (`172.19.*.*`) is explicitly assigned to a local TUN/virtual
+/// interface (and NOT to any physical non-TUN NIC on this host).
+pub(crate) fn is_local_tun_owned_172_19_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    if !is_clash_or_singbox_tun_ipv4(v4) {
+        return false;
+    }
+    let state = cached_local_172_19_nic_state();
+    state.tun_ips.contains(&v4) && !state.phys_ifaces.iter().any(|iface| iface.ip == v4)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1412,9 +1818,17 @@ fn classify_windows_adapter_names(is_hw_type: bool, desc_lower: &str, friendly_l
         "clash",
         "mihomo",
         "sing-tun",
+        "singtun",
         "singbox",
         "sing-box",
         "nekobox",
+        "nekoray",
+        "hiddify",
+        "karing",
+        "surfboard",
+        "sstap",
+        "netch",
+        "tun2socks",
         "flclash",
         "verge",
         "meta",
@@ -1423,7 +1837,6 @@ fn classify_windows_adapter_names(is_hw_type: bool, desc_lower: &str, friendly_l
         "hysteria",
         "shadowsocks",
         "outline",
-        "trusttun",
         "netfilter",
         "uu ",
         "uubooster",
@@ -1455,6 +1868,7 @@ fn classify_windows_adapter_names(is_hw_type: bool, desc_lower: &str, friendly_l
             "npcap",
             "loopback",
             "sangfor",
+            "trusttun",
             "astrill",
             "openvpn",
             "anyconnect",
@@ -1605,6 +2019,9 @@ fn collect_windows_adapters_full() -> (
                 }
                 let if_index = ad.Anonymous1.Anonymous.IfIndex;
 
+                let v4_start_idx = v4_out.len();
+                let v6_start_idx = v6_out.len();
+                let mut adapter_has_fake_tun_ip = false;
                 let mut uni = ad.FirstUnicastAddress.cast_const();
                 let mut uni_guard = 0usize;
                 while !uni.is_null() && uni_guard < 64 {
@@ -1624,6 +2041,9 @@ fn collect_windows_adapters_full() -> (
                                     && is_clash_or_singbox_tun_ipv4(ip);
                                 if fake_tun || clash_sing_tun {
                                     any_tun_proxy = true;
+                                }
+                                if fake_tun {
+                                    adapter_has_fake_tun_ip = true;
                                 }
                                 let mask = prefix_len_to_ipv4_mask(u.OnLinkPrefixLength);
                                 v4_out.push(WinIpv4AdapterEntry {
@@ -1649,6 +2069,7 @@ fn collect_windows_adapters_full() -> (
                             let segs = v6.segments();
                             if segs[0] == 0xfc00 || (segs[0] == 0xfdfe && segs[1] == 0xdcba) {
                                 any_tun_proxy = true;
+                                adapter_has_fake_tun_ip = true;
                             }
                             if scope == 0 && is_usable_direct_ipv6(v6) && !is_tun_proxy {
                                 let is_overlay_v6 = segs[0] == 0xfd7a && segs[1] == 0x115c;
@@ -1665,6 +2086,14 @@ fn collect_windows_adapters_full() -> (
                         }
                     }
                     uni = u.Next.cast_const();
+                }
+                if adapter_has_fake_tun_ip {
+                    any_tun_proxy = true;
+                    for entry in &mut v4_out[v4_start_idx..] {
+                        entry.is_virtual = true;
+                        entry.is_tun_proxy = true;
+                    }
+                    v6_out.truncate(v6_start_idx);
                 }
             }
             cur = ad.Next.cast_const();
@@ -2406,9 +2835,29 @@ pub fn rfc1918_campus_class_id(ip: std::net::Ipv4Addr) -> Option<u8> {
 }
 
 /// Returns `true` when outbound sockets to `v4` (public unicast OR L3-routed private RFC1918
-/// campus addresses not belonging to an explicit virtual NIC or VPN TUN pool) should bind to the
-/// primary physical egress NIC whenever a userspace VPN/proxy TUN adapter is active.
+/// campus addresses not belonging to an explicit virtual NIC or unowned VPN TUN pool) should bind
+/// to the primary physical egress NIC whenever a userspace VPN/proxy TUN adapter is active.
 pub fn should_bypass_tun_for_v4(v4: std::net::Ipv4Addr) -> bool {
+    if crate::ws::is_public_unicast_ipv4(v4) {
+        return true;
+    }
+    let state = cached_local_172_19_nic_state();
+    should_bypass_tun_for_v4_with_context(
+        v4,
+        state.tun_active,
+        &state.phys_ifaces,
+        &state.tun_ips,
+        find_local_virtual_nic_bind_v4(v4).is_some(),
+    )
+}
+
+pub(crate) fn should_bypass_tun_for_v4_with_context(
+    v4: std::net::Ipv4Addr,
+    tun_active: bool,
+    phys_ifaces: &[PhysicalLanIfaceV4],
+    tun_172_19_ips: &[std::net::Ipv4Addr],
+    has_virtual_route: bool,
+) -> bool {
     if crate::ws::is_public_unicast_ipv4(v4) {
         return true;
     }
@@ -2418,8 +2867,8 @@ pub fn should_bypass_tun_for_v4(v4: std::net::Ipv4Addr) -> bool {
         && !v4.is_link_local()
         && !(o[0] == 198 && (o[1] == 18 || o[1] == 19))
         && !is_cgnat_or_sdwan_ipv4(v4)
-        && !(is_clash_or_singbox_tun_ipv4(v4) && is_any_tun_adapter_active())
-        && find_local_virtual_nic_bind_v4(v4).is_none()
+        && !is_clash_tun_ipv4_rejected_with_context(v4, tun_active, phys_ifaces, tun_172_19_ips, &[])
+        && !has_virtual_route
 }
 
 /// Returns true when `ip` belongs to a virtual mesh overlay ULA (`fd7a:115c:a1e0::/48` or valid
@@ -2554,6 +3003,11 @@ pub fn invalidate_local_lan_ip_cache() {
     {
         *g = None;
     }
+    if let Some(lock_172_19) = LOCAL_172_19_NIC_STATE_CACHE.get()
+        && let Ok(mut g) = lock_172_19.lock()
+    {
+        *g = None;
+    }
 }
 
 fn probe_udp_route_v4(target: SocketAddr) -> Option<std::net::Ipv4Addr> {
@@ -2635,22 +3089,18 @@ fn collect_unix_lan_raw_ips() -> Vec<std::net::IpAddr> {
         !e.is_p2p
             && !is_virtual_unix_iface_name(&e.name)
             && !is_mobile_cellular_unix_iface_name(&e.name)
-            && (e.name.starts_with("en")
-                || e.name.starts_with("eth")
-                || e.name.starts_with("wlan")
-                || e.name.starts_with("wl"))
+            && is_physical_unix_lan_iface_name(&e.name)
             && is_clash_or_singbox_tun_ipv4(e.ip)
     });
     for e in v4_entries {
         let lower_name = e.name.to_ascii_lowercase();
-        let is_physical_iface = lower_name.starts_with("en")
-            || lower_name.starts_with("eth")
-            || lower_name.starts_with("wlan")
-            || lower_name.starts_with("wl");
+        let is_physical_iface = is_physical_unix_lan_iface_name(&e.name);
         let is_cellular_iface = is_mobile_cellular_unix_iface_name(&e.name);
-        let is_leaked_clash_tun = (tun_detected || is_virtual_unix_iface_name(&e.name) || e.is_p2p)
-            && !has_hw_172_19
-            && is_clash_or_singbox_tun_ipv4(e.ip);
+        let is_leaked_clash_tun = is_clash_or_singbox_tun_ipv4(e.ip)
+            && (is_tun_proxy_unix_iface_name(&e.name)
+                || e.is_p2p
+                || is_virtual_unix_iface_name(&e.name)
+                || (tun_detected && !has_hw_172_19));
         let is_sdwan_overlay = is_sdwan_overlay_unix_iface_name(&lower_name)
             && (e.ip.is_private() || is_cgnat_or_sdwan_ipv4(e.ip))
             && !is_leaked_clash_tun;
@@ -3128,6 +3578,7 @@ fn cached_local_global_ipv6_prefixes_64() -> Vec<[u16; 4]> {
     prefixes
 }
 
+#[cfg(test)]
 fn is_ipv4_on_local_lan_with_context(
     v4: std::net::Ipv4Addr,
     has_phys_subnet_match: bool,
@@ -3136,23 +3587,73 @@ fn is_ipv4_on_local_lan_with_context(
     raw_ips: &[std::net::IpAddr],
     tun_active: bool,
 ) -> bool {
+    is_ipv4_on_local_lan_with_tun_context(
+        v4,
+        has_phys_subnet_match,
+        has_virtual_route,
+        phys_ifaces,
+        raw_ips,
+        tun_active,
+        &[],
+    )
+}
+
+fn is_ipv4_on_local_lan_with_tun_context(
+    v4: std::net::Ipv4Addr,
+    has_phys_subnet_match: bool,
+    has_virtual_route: bool,
+    phys_ifaces: &[PhysicalLanIfaceV4],
+    raw_ips: &[std::net::IpAddr],
+    tun_active: bool,
+    tun_172_19_ips: &[std::net::Ipv4Addr],
+) -> bool {
     if v4.is_loopback() {
         return true;
     }
     let o = v4.octets();
-    if (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-        || is_cgnat_or_sdwan_ipv4(v4)
-        || (is_clash_or_singbox_tun_ipv4(v4) && tun_active)
-    {
+    if (o[0] == 198 && (o[1] == 18 || o[1] == 19)) || is_cgnat_or_sdwan_ipv4(v4) {
         return false;
     }
     if !v4.is_private() && !v4.is_link_local() {
+        return false;
+    }
+    if tun_active
+        && is_clash_or_singbox_tun_ipv4(v4)
+        && tun_172_19_ips.contains(&v4)
+        && !phys_ifaces.iter().any(|iface| iface.ip == v4)
+    {
         return false;
     }
     if has_phys_subnet_match {
         return true;
     }
     if has_virtual_route {
+        return false;
+    }
+    let raw_172_19_prefixes: Vec<[u8; 3]> = if phys_ifaces.is_empty() {
+        raw_ips
+            .iter()
+            .filter_map(|ip| match ip {
+                std::net::IpAddr::V4(local_v4)
+                    if is_clash_or_singbox_tun_ipv4(*local_v4)
+                        && !tun_172_19_ips.contains(local_v4) =>
+                {
+                    let lo = local_v4.octets();
+                    Some([lo[0], lo[1], lo[2]])
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if is_clash_tun_ipv4_rejected_with_context(
+        v4,
+        tun_active,
+        phys_ifaces,
+        tun_172_19_ips,
+        &raw_172_19_prefixes,
+    ) {
         return false;
     }
     if let Some(peer_class) = rfc1918_campus_class_id(v4) {
@@ -3163,7 +3664,13 @@ fn is_ipv4_on_local_lan_with_context(
         }
         return raw_ips.iter().any(|ip| match ip {
             std::net::IpAddr::V4(local_v4) => {
-                let is_tun_v4 = tun_active && is_clash_or_singbox_tun_ipv4(*local_v4);
+                let is_tun_v4 = is_clash_tun_ipv4_rejected_with_context(
+                    *local_v4,
+                    tun_active,
+                    phys_ifaces,
+                    tun_172_19_ips,
+                    &raw_172_19_prefixes,
+                );
                 !is_cgnat_or_sdwan_ipv4(*local_v4)
                     && !is_tun_v4
                     && (rfc1918_campus_class_id(*local_v4) == Some(peer_class)
@@ -3175,7 +3682,13 @@ fn is_ipv4_on_local_lan_with_context(
     if phys_ifaces.is_empty() {
         return raw_ips.iter().any(|ip| match ip {
             std::net::IpAddr::V4(local_v4) => {
-                let is_tun_v4 = tun_active && is_clash_or_singbox_tun_ipv4(*local_v4);
+                let is_tun_v4 = is_clash_tun_ipv4_rejected_with_context(
+                    *local_v4,
+                    tun_active,
+                    phys_ifaces,
+                    tun_172_19_ips,
+                    &raw_172_19_prefixes,
+                );
                 !is_cgnat_or_sdwan_ipv4(*local_v4)
                     && !is_tun_v4
                     && local_v4.octets()[..3] == o[..3]
@@ -3190,7 +3703,8 @@ pub fn is_ipv4_on_local_lan(v4: std::net::Ipv4Addr) -> bool {
     if v4.is_loopback() {
         return true;
     }
-    let tun_active = is_any_tun_adapter_active();
+    let state = cached_local_172_19_nic_state();
+    let tun_active = state.tun_active || is_any_tun_adapter_active();
     let has_phys_subnet_match = find_local_physical_lan_bind_v4(v4).is_some();
     let has_virtual_route = !has_phys_subnet_match && find_local_virtual_nic_bind_v4(v4).is_some();
     let phys_ifaces = if has_phys_subnet_match || has_virtual_route {
@@ -3203,13 +3717,14 @@ pub fn is_ipv4_on_local_lan(v4: std::net::Ipv4Addr) -> bool {
     } else {
         Vec::new()
     };
-    is_ipv4_on_local_lan_with_context(
+    is_ipv4_on_local_lan_with_tun_context(
         v4,
         has_phys_subnet_match,
         has_virtual_route,
         &phys_ifaces,
         &raw_ips,
         tun_active,
+        &state.tun_ips,
     )
 }
 
@@ -3292,20 +3807,28 @@ pub(crate) fn is_local_socket_peer(peer: IpAddr, local: Option<IpAddr>) -> bool 
     }
     match peer {
         IpAddr::V4(v4) => {
-            if find_local_physical_lan_bind_v4(v4)
-                .is_some_and(|(ip, _)| local.is_none_or(|src| src == IpAddr::V4(ip)))
+            if !is_local_tun_owned_172_19_ipv4(v4)
+                && find_local_physical_lan_bind_v4(v4)
+                    .is_some_and(|(ip, _)| local.is_none_or(|src| src == IpAddr::V4(ip)))
             {
                 return true;
             }
-            if let Some(peer_class) = rfc1918_campus_class_id(v4)
-                && !is_cgnat_or_sdwan_ipv4(v4)
-                && !(is_clash_or_singbox_tun_ipv4(v4) && is_any_tun_adapter_active())
+            if !is_cgnat_or_sdwan_ipv4(v4)
+                && !is_active_clash_tun_ipv4(v4)
                 && find_local_virtual_nic_bind_v4(v4).is_none()
             {
-                return collect_all_physical_lan_ifaces_v4().iter().any(|iface| {
-                    rfc1918_campus_class_id(iface.ip) == Some(peer_class)
-                        && local.is_none_or(|src| src == IpAddr::V4(iface.ip))
-                });
+                if let Some(peer_class) = rfc1918_campus_class_id(v4) {
+                    return collect_all_physical_lan_ifaces_v4().iter().any(|iface| {
+                        rfc1918_campus_class_id(iface.ip) == Some(peer_class)
+                            && local.is_none_or(|src| src == IpAddr::V4(iface.ip))
+                    });
+                }
+                if is_clash_or_singbox_tun_ipv4(v4) {
+                    return collect_all_physical_lan_ifaces_v4().iter().any(|iface| {
+                        is_clash_or_singbox_tun_ipv4(iface.ip)
+                            && local.is_none_or(|src| src == IpAddr::V4(iface.ip))
+                    });
+                }
             }
             false
         }
@@ -4187,6 +4710,14 @@ mod tests {
             classify_windows_adapter_names(true, "hyper-v virtual ethernet adapter", "vethernet (wsl)"),
             (true, false)
         );
+        assert_eq!(
+            classify_windows_adapter_names(false, "sangfor trusttun virtual adapter", "trusttun"),
+            (true, false)
+        );
+        assert_eq!(
+            classify_windows_adapter_names(false, "sangfor ssl vpn cs support system vnic", "sangfor"),
+            (true, false)
+        );
     }
 
     #[test]
@@ -4219,7 +4750,12 @@ mod tests {
             ("wintun userspace tunnel", "clash"),
             ("wintun userspace tunnel", "mihomo"),
             ("sing-tun tunnel adapter", "sing-box"),
+            ("wintun userspace tunnel", "singtun"),
             ("wintun userspace tunnel", "nekobox-tun"),
+            ("wintun userspace tunnel", "nekoray"),
+            ("wintun userspace tunnel", "hiddify"),
+            ("wintun userspace tunnel", "karing"),
+            ("wintun userspace tunnel", "tun2socks"),
             ("wintun userspace tunnel", "flclash"),
             ("meta tunnel", "clash verge"),
         ] {
@@ -4418,7 +4954,7 @@ mod tests {
         }
 
         if find_local_physical_lan_bind_v4(Ipv4Addr::new(172, 19, 0, 1)).is_none()
-            || is_any_tun_adapter_active()
+            || is_local_tun_owned_172_19_ipv4(Ipv4Addr::new(172, 19, 0, 1))
         {
             assert!(!is_endpoint_on_local_lan("172.19.0.1:17582", false));
             assert!(!is_endpoint_on_local_lan("udp://172.19.0.1:17582", false));
@@ -4727,5 +5263,235 @@ mod tests {
                 Ipv4Addr::new(192, 168, 10, 22),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn scan_lan_peers_excluding_self_ignores_self_beacon_and_avoids_early_truncation() {
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = responder.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            if let Ok((len, peer)) =
+                tokio::time::timeout(Duration::from_millis(500), responder.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+            {
+                assert!(buf[..len].starts_with(DISCOVERY_PROBE_MAGIC));
+                let self_beacon = LanDiscoveryBeacon {
+                    protocol_version: 1,
+                    host_id: "self-host-id".into(),
+                    host_name: "Self Host".into(),
+                    platform: "macos".into(),
+                    krp_port: 17582,
+                    requires_pin: false,
+                    target_count: 1,
+                    running_count: 1,
+                    account_id_hint: None,
+                    candidate_addrs: vec!["127.0.0.1:17582".into()],
+                };
+                let _ = responder
+                    .send_to(&serde_json::to_vec(&self_beacon).unwrap(), peer)
+                    .await;
+                // Wait past the old 120ms truncation threshold before replying for the remote peer.
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                let remote_beacon = LanDiscoveryBeacon {
+                    protocol_version: 1,
+                    host_id: "remote-peer-id".into(),
+                    host_name: "Remote Peer".into(),
+                    platform: "windows".into(),
+                    krp_port: 17582,
+                    requires_pin: false,
+                    target_count: 1,
+                    running_count: 1,
+                    account_id_hint: None,
+                    candidate_addrs: vec!["100.64.9.9:17582".into()],
+                };
+                let _ = responder
+                    .send_to(&serde_json::to_vec(&remote_beacon).unwrap(), peer)
+                    .await;
+            }
+        });
+
+        let peers = scan_lan_peers_with_hints_excluding_self(
+            port,
+            400,
+            &[],
+            Some("self-host-id"),
+        )
+        .await;
+        let _ = task.await;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].beacon.host_id, "remote-peer-id");
+        assert_eq!(
+            peers[0].beacon.candidate_addrs,
+            vec!["100.64.9.9:17582".to_owned()]
+        );
+    }
+
+    #[test]
+    fn physical_172_19_lan_preserved_and_tun_only_or_fake_ip_filtered_when_tun_active() {
+        let phys_172_19 = [PhysicalLanIfaceV4 {
+            ip: Ipv4Addr::new(172, 19, 5, 10),
+            mask: Ipv4Addr::new(255, 255, 255, 0),
+            if_idx: Some(3),
+        }];
+        let tun_172_19 = [Ipv4Addr::new(172, 19, 0, 1)];
+
+        // Physical NIC 172.19.x.x alongside active TUN (e.g. Tailscale/Clash) is preserved,
+        // while TUN-owned 172.19.0.1 and unowned 172.19.*.* (when no physical 172.19 NIC) stay rejected.
+        assert!(!is_clash_tun_ipv4_rejected_with_context(
+            Ipv4Addr::new(172, 19, 5, 20),
+            true,
+            &phys_172_19,
+            &tun_172_19,
+            &[],
+        ));
+        assert!(!is_clash_tun_ipv4_rejected_with_context(
+            Ipv4Addr::new(172, 19, 6, 20),
+            true,
+            &phys_172_19,
+            &tun_172_19,
+            &[],
+        ));
+        assert!(is_clash_tun_ipv4_rejected_with_context(
+            Ipv4Addr::new(172, 19, 0, 1),
+            true,
+            &phys_172_19,
+            &tun_172_19,
+            &[],
+        ));
+        assert!(is_clash_tun_ipv4_rejected_with_context(
+            Ipv4Addr::new(172, 19, 0, 1),
+            true,
+            &[],
+            &tun_172_19,
+            &[],
+        ));
+        assert!(is_clash_tun_ipv4_rejected_with_context(
+            Ipv4Addr::new(172, 19, 5, 20),
+            true,
+            &[],
+            &[],
+            &[],
+        ));
+
+        // Unicast discovery hints keep physical 172.19.5.20 when physical NIC owns 172.19,
+        // while still stripping TUN-owned 172.19.0.1 and Clash Fake-IP 198.18.0.5.
+        let hints = vec![
+            "172.19.5.20:17582".to_owned(),
+            "172.19.0.1:17582".to_owned(),
+            "198.18.0.5:17580".to_owned(),
+        ];
+        assert_eq!(
+            extract_lan_unicast_hint_v4s_with_context(
+                &hints,
+                true,
+                true,
+                &phys_172_19,
+                &tun_172_19,
+            ),
+            vec![Ipv4Addr::new(172, 19, 5, 20)]
+        );
+        assert!(
+            extract_lan_unicast_hint_v4s_with_context(&hints, true, true, &[], &tun_172_19)
+                .is_empty()
+        );
+
+        // TUN-bypass physical egress check allows 172.19.5.20 when physical NIC owns 172.19,
+        // but rejects TUN-owned 172.19.0.1, Fake-IP 198.18.0.5, and unowned 172.19.5.20.
+        assert!(should_bypass_tun_for_v4_with_context(
+            Ipv4Addr::new(172, 19, 5, 20),
+            true,
+            &phys_172_19,
+            &tun_172_19,
+            false,
+        ));
+        assert!(!should_bypass_tun_for_v4_with_context(
+            Ipv4Addr::new(172, 19, 0, 1),
+            true,
+            &phys_172_19,
+            &tun_172_19,
+            false,
+        ));
+        assert!(!should_bypass_tun_for_v4_with_context(
+            Ipv4Addr::new(198, 18, 0, 5),
+            true,
+            &phys_172_19,
+            &tun_172_19,
+            false,
+        ));
+        assert!(!should_bypass_tun_for_v4_with_context(
+            Ipv4Addr::new(172, 19, 5, 20),
+            true,
+            &[],
+            &[],
+            false,
+        ));
+
+        // Local-LAN classification accepts same-subnet physical 172.19.5.20 even with tun_active = true,
+        // while rejecting TUN-owned 172.19.0.1 and Fake-IP 198.18.0.1.
+        assert!(is_ipv4_on_local_lan_with_tun_context(
+            Ipv4Addr::new(172, 19, 5, 20),
+            true,
+            false,
+            &phys_172_19,
+            &[],
+            true,
+            &tun_172_19,
+        ));
+        assert!(!is_ipv4_on_local_lan_with_tun_context(
+            Ipv4Addr::new(172, 19, 0, 1),
+            true,
+            false,
+            &phys_172_19,
+            &[],
+            true,
+            &tun_172_19,
+        ));
+        assert!(!is_ipv4_on_local_lan_with_tun_context(
+            Ipv4Addr::new(198, 18, 0, 1),
+            true,
+            false,
+            &phys_172_19,
+            &[],
+            true,
+            &tun_172_19,
+        ));
+        assert!(is_ipv4_on_local_lan_with_tun_context(
+            Ipv4Addr::new(172, 19, 5, 20),
+            false,
+            false,
+            &[],
+            &[std::net::IpAddr::V4(Ipv4Addr::new(172, 19, 5, 10))],
+            true,
+            &tun_172_19,
+        ));
+    }
+
+    #[test]
+    fn discovered_peer_prefers_physical_lan_over_overlay_and_loopback() {
+        let lan_ip = std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+        let tailscale_v4 = std::net::IpAddr::V4(Ipv4Addr::new(100, 78, 1, 2));
+        let tailscale_v6 = std::net::IpAddr::V6("fd7a:115c:a1e0::2".parse().unwrap());
+
+        assert!(should_replace_discovered_peer_addr("127.0.0.1:17582", lan_ip));
+        assert!(should_replace_discovered_peer_addr("100.78.1.2:17582", lan_ip));
+        assert!(should_replace_discovered_peer_addr(
+            "[fd7a:115c:a1e0::2]:17582",
+            lan_ip
+        ));
+        // Overlay must NOT overwrite physical LAN or another overlay
+        assert!(!should_replace_discovered_peer_addr(
+            "192.168.1.20:17582",
+            tailscale_v4
+        ));
+        assert!(!should_replace_discovered_peer_addr(
+            "192.168.1.20:17582",
+            tailscale_v6
+        ));
+        assert!(!should_replace_discovered_peer_addr(
+            "100.78.1.2:17582",
+            tailscale_v6
+        ));
     }
 }

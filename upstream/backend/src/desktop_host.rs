@@ -374,6 +374,46 @@ pub(crate) fn resolve_win_ccd_target_rel(min_rel: i32, max_rel: i32, target_perc
     ((best_idx as i32) - (summary.rec_idx as i32)).clamp(min_rel, max_rel)
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn win_input_desktop_access_masks(write_access: bool) -> &'static [u32] {
+    if write_access {
+        // Prefer full access, then fall back to progressive minimal bind/input masks
+        // (`DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_HOOKCONTROL = 0x0089`,
+        // `DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS = 0x0081`) when Winlogon ACLs restrict GENERIC_ALL.
+        const WRITE_MASKS: [u32; 4] = [0x1000_0000, 0x01FF, 0x0089, 0x0081];
+        &WRITE_MASKS
+    } else {
+        // Querying desktop name only needs `DESKTOP_READOBJECTS (0x0001)` before wider fallbacks.
+        const READ_MASKS: [u32; 3] = [0x0001, 0x01FF, 0x1000_0000];
+        &READ_MASKS
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn should_emit_winlogon_click_wake_pulse(
+    is_system_worker: bool,
+    relative: bool,
+    btn_flags: u32,
+) -> bool {
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    is_system_worker && !relative && (btn_flags & MOUSEEVENTF_LEFTDOWN) != 0
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn should_respawn_bound_input_worker(
+    has_worker: bool,
+    bound_desktop: &str,
+    active_desktop: Option<&str>,
+) -> bool {
+    !has_worker
+        || bound_desktop.is_empty()
+        || active_desktop
+            .is_some_and(|d| !d.is_empty() && !bound_desktop.eq_ignore_ascii_case(d))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DesktopInputState {
     pub last_buttons: u8,
@@ -663,6 +703,79 @@ pub fn stabilize_win_busy_cursor_shape(
         *last_non_busy_shape = shape;
     }
     shape
+}
+
+/// Snapshot of Windows cursor visibility, pointer confinement, and recent remote pointer
+/// movement fed into [`WinSmartRelativeCursorDetector`] on each cursor poll tick.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WinSmartRelativeCursorSample {
+    pub now_ms: u64,
+    pub mouse_present: bool,
+    pub cursor_suppressed: bool,
+    pub cursor_showing: bool,
+    pub has_hcursor: bool,
+    pub is_tight_clip: bool,
+    pub is_sub_monitor_clip: bool,
+    pub last_remote_move_ms: u64,
+}
+
+/// Stateful hysteresis detector that identifies when a Windows host app (e.g., FPS/3D game)
+/// has entered relative pointer capture while ignoring typing auto-hide, video player idle hide,
+/// and headless/touch cursor suppression.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Default)]
+pub struct WinSmartRelativeCursorDetector {
+    active: bool,
+    hidden_since_ms: u64,
+    visible_since_ms: u64,
+    hidden_motion_seen: bool,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl WinSmartRelativeCursorDetector {
+    pub fn update(&mut self, sample: WinSmartRelativeCursorSample) -> bool {
+        if !sample.mouse_present || sample.cursor_suppressed {
+            *self = Self::default();
+            return false;
+        }
+        let cursor_hidden = !sample.cursor_showing || !sample.has_hcursor;
+        if !cursor_hidden {
+            self.hidden_since_ms = 0;
+            self.hidden_motion_seen = false;
+            if self.active {
+                if self.visible_since_ms == 0 {
+                    self.visible_since_ms = sample.now_ms.max(1);
+                }
+                if sample.now_ms.saturating_sub(self.visible_since_ms) >= 100 {
+                    self.active = false;
+                    self.visible_since_ms = 0;
+                }
+            }
+            return self.active;
+        }
+
+        self.visible_since_ms = 0;
+        if self.hidden_since_ms == 0 {
+            self.hidden_since_ms = sample.now_ms.max(1);
+        }
+        if sample.last_remote_move_ms >= self.hidden_since_ms
+            && sample.now_ms.saturating_sub(sample.last_remote_move_ms) <= 1500
+        {
+            self.hidden_motion_seen = true;
+        }
+        if !self.active {
+            let hidden_elapsed = sample.now_ms.saturating_sub(self.hidden_since_ms);
+            if (sample.is_tight_clip && hidden_elapsed >= 150)
+                || ((sample.is_sub_monitor_clip
+                    || (self.hidden_motion_seen && !sample.has_hcursor))
+                    && hidden_elapsed >= 180)
+            {
+                self.active = true;
+            }
+        }
+        self.active
+    }
 }
 
 /// Classifies a custom monochrome/ARGB cursor visibility mask (`vis.len() == w * h`) + hotspot
@@ -1129,7 +1242,18 @@ pub fn is_linux_prefer_drm_capture() -> bool {
 pub fn set_linux_prefer_drm_capture(enabled: bool) {
     LINUX_PREFER_DRM_CAPTURE.store(enabled, std::sync::atomic::Ordering::Release);
     #[cfg(target_os = "linux")]
-    platform::invalidate_monitor_cache();
+    platform::invalidate_linux_capture_caches();
+}
+
+static LINUX_CLOSE_PORTAL_ON_IDLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_linux_close_portal_on_idle() -> bool {
+    LINUX_CLOSE_PORTAL_ON_IDLE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_linux_close_portal_on_idle(enabled: bool) {
+    LINUX_CLOSE_PORTAL_ON_IDLE.store(enabled, std::sync::atomic::Ordering::Release);
 }
 
 /// Fast 4-lane ILP 64-bit word hash over a raw BGRA/RGBA frame buffer for zero-waste static-screen detection.
@@ -1169,9 +1293,57 @@ pub fn fast_hash_frame_u64(bytes: &[u8]) -> u64 {
     h ^ (bytes.len() as u64)
 }
 
-/// Fast 32-bit word BGRA -> RGBA swizzle (sets alpha = 255) for desktop framebuffer capture.
+/// Fast BGRA -> RGBA swizzle (sets alpha = 255) for desktop framebuffer capture.
+///
+/// Uses runtime-dispatched AVX2 (8 px/iter) or SSSE3 (4 px/iter) on `x86_64`, NEON (4 px/iter)
+/// on `aarch64`, and a 32-bit scalar word loop for any trailing pixels or fallback targets.
 pub fn bgra_to_rgba_u32(src: &[u8], dst: &mut [u8]) {
-    for (&s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+    let pixel_bytes = src.len().min(dst.len()) & !3;
+    if pixel_bytes == 0 {
+        return;
+    }
+    let src = &src[..pixel_bytes];
+    let dst = &mut dst[..pixel_bytes];
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime feature check confirmed AVX2 support on this CPU.
+            unsafe {
+                bgra_to_rgba_avx2(src, dst);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: Runtime feature check confirmed SSSE3 support on this CPU.
+            unsafe {
+                bgra_to_rgba_ssse3(src, dst);
+            }
+            return;
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on aarch64 targets with `neon` enabled.
+        unsafe {
+            bgra_to_rgba_neon(src, dst);
+        }
+        return;
+    }
+
+    #[allow(unreachable_code)]
+    bgra_to_rgba_scalar(src, dst);
+}
+
+#[inline]
+fn bgra_to_rgba_scalar(src: &[u8], dst: &mut [u8]) {
+    for (&s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
         let px = u32::from_le_bytes(s);
         let rgba = ((px & 0x0000_00FF) << 16)
             | (px & 0x0000_FF00)
@@ -1181,7 +1353,89 @@ pub fn bgra_to_rgba_u32(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Fast 2x2-averaged RGBA downscaler when `max_short_edge > 0` and the source exceeds it.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn bgra_to_rgba_ssse3(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_setr_epi8, _mm_shuffle_epi8,
+        _mm_storeu_si128,
+    };
+    let shuf = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    let alpha = _mm_set1_epi32(0xFF00_0000_u32 as i32);
+    let simd_len = src.len() & !15;
+    let mut offset = 0usize;
+    while offset < simd_len {
+        // SAFETY: `offset + 16 <= src.len()` and `dst.len()`; unaligned 128-bit load/store.
+        unsafe {
+            let v = _mm_loadu_si128(src.as_ptr().add(offset).cast::<__m128i>());
+            let swapped = _mm_shuffle_epi8(v, shuf);
+            let out = _mm_or_si128(swapped, alpha);
+            _mm_storeu_si128(dst.as_mut_ptr().add(offset).cast::<__m128i>(), out);
+        }
+        offset += 16;
+    }
+    if offset < src.len() {
+        bgra_to_rgba_scalar(&src[offset..], &mut dst[offset..]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bgra_to_rgba_avx2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32, _mm256_setr_epi8,
+        _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+    let shuf = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11,
+        14, 13, 12, 15,
+    );
+    let alpha = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
+    let simd_len = src.len() & !31;
+    let mut offset = 0usize;
+    while offset < simd_len {
+        // SAFETY: `offset + 32 <= src.len()` and `dst.len()`; unaligned 256-bit load/store.
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(offset).cast::<__m256i>());
+            let swapped = _mm256_shuffle_epi8(v, shuf);
+            let out = _mm256_or_si256(swapped, alpha);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(offset).cast::<__m256i>(), out);
+        }
+        offset += 32;
+    }
+    if offset < src.len() {
+        bgra_to_rgba_scalar(&src[offset..], &mut dst[offset..]);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn bgra_to_rgba_neon(src: &[u8], dst: &mut [u8]) {
+    use std::arch::aarch64::{uint8x16_t, vld1q_u8, vorrq_u8, vqtbl1q_u8, vst1q_u8};
+    let shuf_bytes: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+    let alpha_bytes: [u8; 16] = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+    // SAFETY: Fixed 16-byte stack arrays.
+    let (shuf, alpha): (uint8x16_t, uint8x16_t) =
+        unsafe { (vld1q_u8(shuf_bytes.as_ptr()), vld1q_u8(alpha_bytes.as_ptr())) };
+    let simd_len = src.len() & !15;
+    let mut offset = 0usize;
+    while offset < simd_len {
+        // SAFETY: `offset + 16 <= src.len()` and `dst.len()`.
+        unsafe {
+            let v = vld1q_u8(src.as_ptr().add(offset));
+            let swapped = vqtbl1q_u8(v, shuf);
+            let out = vorrq_u8(swapped, alpha);
+            vst1q_u8(dst.as_mut_ptr().add(offset), out);
+        }
+        offset += 16;
+    }
+    if offset < src.len() {
+        bgra_to_rgba_scalar(&src[offset..], &mut dst[offset..]);
+    }
+}
+
+/// Pixel-center bilinear RGBA downscaler (8-bit fixed-point weights,
+/// `pos = ((2*d + 1)*src * 128) / dst - 128`) when `max_short_edge > 0` and the source exceeds it.
 #[allow(dead_code)]
 pub fn downscale_rgba_short_edge(
     w: u32,
@@ -1206,27 +1460,50 @@ pub fn downscale_rgba_short_edge(
     if dst_w >= w && dst_h >= h {
         return None;
     }
+
+    let max_x_fp = (i64::from(w) - 1) * 256;
+    let max_y_fp = (i64::from(h) - 1) * 256;
+    let max_sx = (w - 1) as usize;
+    let max_sy = (h - 1) as usize;
+    let w_i64 = i64::from(w);
+    let h_i64 = i64::from(h);
+    let dst_w_i64 = i64::from(dst_w);
+    let dst_h_i64 = i64::from(dst_h);
+
+    let mut x_taps = Vec::with_capacity(dst_w as usize);
+    for dx in 0..dst_w {
+        let pos_x = (((2 * i64::from(dx) + 1) * w_i64 * 128) / dst_w_i64 - 128).clamp(0, max_x_fp);
+        let sx0 = (pos_x >> 8) as usize;
+        let sx1 = (sx0 + 1).min(max_sx);
+        let wx1 = (pos_x & 0xFF) as u32;
+        let wx0 = 256 - wx1;
+        x_taps.push((sx0 * 4, sx1 * 4, wx0, wx1));
+    }
+
     let mut out = vec![255u8; (dst_w as usize) * (dst_h as usize) * 4];
     let src_stride = (w as usize) * 4;
     let dst_stride = (dst_w as usize) * 4;
     for dy in 0..dst_h {
-        let sy0 = ((u64::from(dy) * u64::from(h)) / u64::from(dst_h)).min(u64::from(h - 1)) as usize;
-        let sy1 = (sy0 + 1).min((h - 1) as usize);
+        let pos_y = (((2 * i64::from(dy) + 1) * h_i64 * 128) / dst_h_i64 - 128).clamp(0, max_y_fp);
+        let sy0 = (pos_y >> 8) as usize;
+        let sy1 = (sy0 + 1).min(max_sy);
+        let wy1 = (pos_y & 0xFF) as u32;
+        let wy0 = 256 - wy1;
         let row0 = &rgba[sy0 * src_stride..(sy0 + 1) * src_stride];
         let row1 = &rgba[sy1 * src_stride..(sy1 + 1) * src_stride];
         let dst_row = &mut out[(dy as usize) * dst_stride..(dy as usize + 1) * dst_stride];
-        for dx in 0..dst_w {
-            let sx0 = ((u64::from(dx) * u64::from(w)) / u64::from(dst_w)).min(u64::from(w - 1)) as usize;
-            let sx1 = (sx0 + 1).min((w - 1) as usize);
-            let o00 = sx0 * 4;
-            let o10 = sx1 * 4;
-            let d = (dx as usize) * 4;
+        for (dx, &(o00, o10, wx0, wx1)) in x_taps.iter().enumerate() {
+            let w00 = wy0 * wx0;
+            let w10 = wy0 * wx1;
+            let w01 = wy1 * wx0;
+            let w11 = wy1 * wx1;
+            let d = dx * 4;
             for c in 0..3 {
-                let sum = u16::from(row0[o00 + c])
-                    + u16::from(row0[o10 + c])
-                    + u16::from(row1[o00 + c])
-                    + u16::from(row1[o10 + c]);
-                dst_row[d + c] = ((sum + 2) >> 2) as u8;
+                let acc = u32::from(row0[o00 + c]) * w00
+                    + u32::from(row0[o10 + c]) * w10
+                    + u32::from(row1[o00 + c]) * w01
+                    + u32::from(row1[o10 + c]) * w11;
+                dst_row[d + c] = ((acc + 32_768) >> 16) as u8;
             }
             dst_row[d + 3] = 255;
         }
@@ -1888,6 +2165,20 @@ pub fn poll_clipboard_seq_probe() -> u64 {
     platform::poll_clipboard_seq_probe()
 }
 
+/// Returns `true` when background clipboard polling can run passively without spawning helper
+/// windows or stealing compositor focus (always `true` on macOS/Windows and X11; on Wayland
+/// requires `zwlr_data_control_manager_v1` or `ext_data_control_manager_v1`).
+pub fn supports_passive_clipboard_poll() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        platform::supports_passive_clipboard_poll()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LocalDropTargetHint {
     pub target_kind: String,
@@ -2012,6 +2303,11 @@ pub fn test_clipboard_set(text: &str) -> Result<(), String> {
 
 #[cfg(test)]
 pub fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String> {
+    test_clipboard_get_bundle_ex(true)
+}
+
+#[cfg(test)]
+pub fn test_clipboard_get_bundle_ex(include_files: bool) -> Result<LocalClipboardBundle, String> {
     let g = test_clipboard_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -2020,7 +2316,7 @@ pub fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String> {
     }
     let updated_at_ms = g.updated_at_ms;
     let age_ms = clipboard_age_ms(updated_at_ms);
-    if !g.files.is_empty() {
+    if include_files && !g.files.is_empty() {
         Ok(LocalClipboardBundle {
             kind: "files".into(),
             text: String::new(),
@@ -2134,8 +2430,10 @@ pub use platform::{
     ensure_capture_started, ensure_headless_virtual_display_if_needed, get_clipboard,
     init_process_dpi_awareness, inspect_active_file_drag, inspect_ui_tree,
     is_virtual_display_ready, latest_capture_seq, latest_h264_seq, list_monitor_display_modes,
-    list_monitors, monitor_topology_epoch, permission_status, prepare_virtual_display_driver,
-    query_session_lock_state, read_local_clipboard_bundle, release_all_modifiers,
+    list_monitors, monitor_topology_epoch, open_files_and_folders_privacy_settings,
+    permission_status, prepare_virtual_display_driver, prepare_virtual_display_driver_with_preset,
+    query_session_lock_state,
+    read_local_clipboard_bundle, read_local_clipboard_bundle_ex, release_all_modifiers,
     release_single_instance_mutex, remove_virtual_display, request_h264_keyframe,
     request_permission, resolve_drop_target_at, restore_all_display_resolutions, send_key_combo,
     set_capture_fps, set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode,
@@ -2147,6 +2445,14 @@ pub use platform::{
     write_local_clipboard_image,
 };
 
+#[cfg(target_os = "macos")]
+pub use self::platform::{
+    activate_app_foreground, clear_local_event_suppression, has_any_active_capture_stream,
+    peek_lazy_idle_rgba, peek_lazy_idle_rgba_into, set_h264_quality_bounds,
+    start_relative_mouse_monitor, stop_relative_mouse_monitor, take_captured_video_with_dirty,
+    take_user_stopped_capture,
+};
+
 /// Triggers at most one macOS Screen Recording TCC registration/prompt per process without
 /// opening System Settings; no-op on non-macOS platforms.
 pub fn request_screen_capture_tcc_once() {
@@ -2156,10 +2462,32 @@ pub fn request_screen_capture_tcc_once() {
     }
 }
 
+pub fn pause_capture_on_disconnect() {
+    #[cfg(target_os = "linux")]
+    {
+        platform::pause_capture_on_disconnect();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        stop_capture();
+    }
+}
+
 pub fn shutdown_linux_portal_session() {
     #[cfg(target_os = "linux")]
     {
         crate::linux::pipewire_capture::shutdown_portal_session();
+    }
+}
+
+pub fn linux_desktop_has_capture_capability() -> bool {
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        platform::linux_desktop_has_capture_capability()
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        true
     }
 }
 
@@ -2335,8 +2663,8 @@ pub(crate) fn force_clear_all_cursor_cloak() {
     state.effective_applied = false;
 }
 
-pub fn set_privacy_blackout(enabled: bool) {
-    platform::set_privacy_blackout(enabled);
+pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
+    platform::set_privacy_blackout(enabled)?;
     #[cfg(target_os = "windows")]
     if !enabled {
         // Windows blackout enable transitions cloak asynchronously inside the curtain thread once
@@ -2346,6 +2674,32 @@ pub fn set_privacy_blackout(enabled: bool) {
     #[cfg(not(target_os = "windows"))]
     {
         set_blackout_cursor_cloak(enabled);
+    }
+    Ok(())
+}
+
+/// Registers a callback invoked when the host privacy curtain is dismissed locally via
+/// the hardware emergency escape hotkey (`Ctrl+Alt+Shift+B` or `Ctrl+Alt+Delete` on Linux).
+pub fn register_privacy_emergency_exit_callback<F>(cb: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    #[cfg(target_os = "linux")]
+    platform::register_privacy_emergency_exit_callback(std::sync::Arc::new(cb));
+    #[cfg(not(target_os = "linux"))]
+    let _ = cb;
+}
+
+/// Returns and clears whether the privacy curtain was dismissed locally via the emergency
+/// escape hotkey since the last poll or `set_privacy_blackout(true)` call.
+pub fn take_privacy_emergency_exited() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        platform::take_privacy_emergency_exited()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
     }
 }
 
@@ -2359,9 +2713,18 @@ pub use platform::{
     ensure_windows_firewall_rules_if_elevated, exclude_hwnd_from_capture,
     has_active_remote_session_flag, init_worker_dpi_and_timer, is_process_elevated,
     is_screen_off_virtual_takeover_active, last_capture_tenths_ms_for, latest_capture_seq_for,
-    latest_captured_rgba_arc, mark_system_desktop_worker_mode, query_active_input_desktop_name,
+    latest_captured_rgba_arc, latest_gpu_move_hint_for, mark_system_desktop_worker_mode,
+    query_active_input_desktop_name,
     recycle_rgba_arc, register_frame_notify, restore_auto_virtual_display_if_active,
 };
+
+#[cfg(target_os = "linux")]
+pub use platform::{
+    is_screen_capture_granted_fast, latest_captured_rgba_arc, recycle_rgba_arc,
+    register_frame_notify,
+};
+#[cfg(target_os = "linux")]
+pub(crate) use platform::{notify_capture_worker, take_pooled_rgba_vec};
 
 /// Returns `true` when `monitor` is a session virtual display created or adopted by KuKu Remote
 /// (rather than a pre-existing permanent third-party virtual display on Windows that KuKu did not
@@ -2384,10 +2747,10 @@ pub fn cleanup_orphaned_kuku_virtual_displays_on_startup() {
     platform::cleanup_orphaned_kuku_virtual_displays_on_startup();
 }
 
-/// Signals background desktop capture/audio threads to exit and release COM objects before
-/// process teardown so DLL/CRT unloading never races with live DXGI/WGC/WASAPI workers.
+/// Signals background desktop capture/audio/privacy threads to exit and release OS resources
+/// before process teardown so exits never leave displays dimmed, input grabbed, or COM active.
 pub fn shutdown_for_process_exit() {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     platform::shutdown_for_process_exit();
 }
 
@@ -2411,17 +2774,17 @@ where
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct HostGuardWorkRect {
+pub struct HostGuardWorkRect {
     pub left: i32,
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
 }
 
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn compute_host_guard_dodge_pos(
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+pub fn compute_host_guard_dodge_pos(
     work: HostGuardWorkRect,
     cur_pos: (i32, i32),
     win_size: (i32, i32),
@@ -2481,6 +2844,24 @@ pub(crate) fn compute_host_guard_dodge_pos(
     } else {
         (keep_x, max_y)
     }
+}
+
+/// Clears any temporary remote-pointer dodge state for `host-guard-banner` across desktop hosts.
+pub fn clear_host_guard_dodge_state() {
+    #[cfg(target_os = "windows")]
+    platform::clear_host_guard_dodge_state();
+    #[cfg(target_os = "macos")]
+    platform::clear_host_guard_dodge_state();
+    #[cfg(target_os = "linux")]
+    platform::clear_host_guard_dodge_state();
+}
+
+#[cfg(target_os = "linux")]
+pub fn register_linux_host_guard_dodge_hook<F>(cb: F)
+where
+    F: Fn(i32, i32) + Send + Sync + 'static,
+{
+    platform::register_linux_host_guard_dodge_hook(std::sync::Arc::new(cb));
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -2943,6 +3324,16 @@ mod tests {
         let mut rgba = vec![0u8; bgra.len()];
         bgra_to_rgba_u32(&bgra, &mut rgba);
         assert_eq!(rgba, vec![30, 20, 10, 255, 100, 150, 200, 255]);
+
+        // Verify SIMD chunk paths + trailing scalar pixels across multiple pixel counts.
+        for pixels in [0usize, 1, 3, 4, 7, 8, 9, 17, 65] {
+            let src: Vec<u8> = (0..(pixels * 4)).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect();
+            let mut simd_dst = vec![0u8; pixels * 4];
+            let mut ref_dst = vec![0u8; pixels * 4];
+            bgra_to_rgba_u32(&src, &mut simd_dst);
+            bgra_to_rgba_scalar(&src, &mut ref_dst);
+            assert_eq!(simd_dst, ref_dst, "mismatch for {pixels} pixels");
+        }
 
         let h1 = fast_hash_frame_u64(&bgra);
         let h2 = fast_hash_frame_u64(&bgra);
@@ -3526,6 +3917,43 @@ mod tests {
     }
 
     #[test]
+    fn host_guard_dodge_clears_maximized_browser_tab_bar_taps_macos_and_windows() {
+        let hits = |x: i32, y: i32, (w, h): (i32, i32), (px, py): (i32, i32)| -> bool {
+            px >= x - 8 && px <= x + w + 8 && py >= y - 8 && py <= y + h + 8
+        };
+
+        // macOS Retina 2x (work_top = 25 below menu bar), default anchored at work_top + 44*2
+        let mac_work = HostGuardWorkRect {
+            left: 0,
+            top: 25,
+            right: 1728,
+            bottom: 1080,
+        };
+        let mac_size = (952, 116);
+        let mac_home = (1728 - 952 - 32, 25 + 88);
+        let mac_tap = (mac_home.0 + 300, mac_home.1 + 24);
+        let (mx, my) = compute_host_guard_dodge_pos(mac_work, mac_home, mac_size, mac_tap);
+        assert!(!hits(mx, my, mac_size, mac_tap), "macOS dodged rect still intersects tap");
+        assert!(mx >= mac_work.left && mx + mac_size.0 <= mac_work.right);
+        assert!(my >= mac_work.top && my + mac_size.1 <= mac_work.bottom);
+
+        // Windows 1080p (work_top = 0), touch tap lands directly inside banner
+        let win_work = HostGuardWorkRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let win_size = (476, 58);
+        let win_home = (1920 - 476 - 16, 44);
+        let win_tap = (win_home.0 + 240, win_home.1 + 18);
+        let (wx, wy) = compute_host_guard_dodge_pos(win_work, win_home, win_size, win_tap);
+        assert!(!hits(wx, wy, win_size, win_tap), "Windows dodged rect still intersects tap");
+        assert!(wx >= win_work.left && wx + win_size.0 <= win_work.right);
+        assert!(wy >= win_work.top && wy + win_size.1 <= win_work.bottom);
+    }
+
+    #[test]
     fn windows_relaunch_elevated_args_forwards_sanitized_data_dir_and_portable_flag() {
         assert_eq!(
             build_windows_relaunch_elevated_args(None, false),
@@ -3690,5 +4118,384 @@ mod tests {
             (1, 0, 2, 5),
             (1, 0, 2, 16),
         ]));
+    }
+
+    #[test]
+    fn win_smart_relative_detector_ignores_headless_and_touch_suppression() {
+        let mut det = WinSmartRelativeCursorDetector::default();
+        // Headless (`mouse_present = false`) never activates even with tight clip + hidden cursor.
+        for t in [100u64, 300, 600] {
+            assert!(!det.update(WinSmartRelativeCursorSample {
+                now_ms: t,
+                mouse_present: false,
+                cursor_suppressed: false,
+                cursor_showing: false,
+                has_hcursor: false,
+                is_tight_clip: true,
+                is_sub_monitor_clip: true,
+                last_remote_move_ms: t,
+            }));
+        }
+        // Touch-suppressed (`cursor_suppressed = true`) stays false and resets active state.
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 0,
+        }));
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 1160,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 0,
+        }));
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 1200,
+            mouse_present: true,
+            cursor_suppressed: true,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 1200,
+        }));
+    }
+
+    #[test]
+    fn win_smart_relative_detector_ignores_typing_and_video_idle_hide() {
+        let mut det = WinSmartRelativeCursorDetector::default();
+        // Video player / typing hides cursor with zero motion while hidden and no clip rect.
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 500,
+        }));
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 6000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 500,
+        }));
+        // Instant show on mouse move keeps detector false.
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 6010,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 6010,
+        }));
+    }
+
+    #[test]
+    fn win_smart_relative_detector_engages_on_tight_clip_and_hysteresis_exits() {
+        let mut det = WinSmartRelativeCursorDetector::default();
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 0,
+        }));
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 1149,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 0,
+        }));
+        // Engages at 150ms hidden with tight clip.
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 1150,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 0,
+        }));
+        // Remains locked during idle pause while hidden.
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 5000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 0,
+        }));
+        // Exits only after 100ms of visible cursor.
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 5100,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 5100,
+        }));
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 5199,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 5199,
+        }));
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 5200,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 5200,
+        }));
+    }
+
+    #[test]
+    fn win_smart_relative_detector_engages_on_sub_monitor_clip_or_hidden_motion() {
+        // 1. Sub-monitor clip engages at 180ms.
+        let mut det_clip = WinSmartRelativeCursorDetector::default();
+        assert!(!det_clip.update(WinSmartRelativeCursorSample {
+            now_ms: 2000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            last_remote_move_ms: 0,
+        }));
+        assert!(!det_clip.update(WinSmartRelativeCursorSample {
+            now_ms: 2179,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            last_remote_move_ms: 0,
+        }));
+        assert!(det_clip.update(WinSmartRelativeCursorSample {
+            now_ms: 2180,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            last_remote_move_ms: 0,
+        }));
+
+        // 2. UE4 ShowCursor(FALSE) with no clip rect but remote motion while hidden engages at 180ms.
+        let mut det_ue4 = WinSmartRelativeCursorDetector::default();
+        assert!(!det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 2900,
+        }));
+        assert!(!det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3179,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 3150,
+        }));
+        assert!(det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3180,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 3150,
+        }));
+        // Opening pause menu (`cursor_showing = true`, `has_hcursor = true`) exits after 100ms.
+        assert!(det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3200,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 3200,
+        }));
+        assert!(!det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3300,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 3300,
+        }));
+    }
+
+    #[test]
+    fn win_smart_relative_detector_ignores_unclipped_typing_or_mode_switch_hide_with_hcursor() {
+        let mut det = WinSmartRelativeCursorDetector::default();
+        for t in [1000u64, 1150, 1300, 1800, 2500] {
+            assert!(!det.update(WinSmartRelativeCursorSample {
+                now_ms: t,
+                mouse_present: true,
+                cursor_suppressed: false,
+                cursor_showing: false,
+                has_hcursor: true,
+                is_tight_clip: false,
+                is_sub_monitor_clip: false,
+                last_remote_move_ms: t,
+            }));
+        }
+        // Tight or sub-monitor clip still engages even if `has_hcursor == true`.
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 2600,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            last_remote_move_ms: 2600,
+        }));
+    }
+
+    #[test]
+    fn downscale_rgba_short_edge_uses_centered_bilinear_weights() {
+        // 300x300 -> 200x200 (1.5x non-integer ratio):
+        // At dx=0, dy=0: pos = (1 * 300 * 128) / 200 - 128 = 192 - 128 = 64 (0.25 px),
+        // weighting pixel(0,0) by 192/256 and neighbors by 64/256 instead of uncentered 50/50.
+        let (w, h) = (300u32, 300u32);
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let r = if x == 0 { 200 } else { 0 };
+                let g = if x + 1 == w { 200 } else { 0 };
+                src[idx] = r;
+                src[idx + 1] = g;
+                src[idx + 2] = 100;
+                src[idx + 3] = 255;
+            }
+        }
+        let (dw, dh, out) = super::downscale_rgba_short_edge(w, h, &src, 200).expect("downscaled");
+        assert_eq!((dw, dh), (200, 200));
+        // Leftmost pixel (dx=0) must be symmetrically mirrored by rightmost pixel (dx=199):
+        // 200 * 0.75 = 150 (whereas old uncentered top-left box gave 100 on left and 200 on right!).
+        let left_r = out[0];
+        let right_g = out[((dw - 1) * 4 + 1) as usize];
+        assert_eq!(left_r, 150);
+        assert_eq!(right_g, 150);
+        assert_eq!(out[2], 100);
+        assert_eq!(out[3], 255);
+    }
+
+    #[test]
+    fn windows_lockscreen_input_helpers_cover_fallback_masks_pulse_and_respawn() {
+        let write_masks = super::win_input_desktop_access_masks(true);
+        assert_eq!(write_masks, &[0x1000_0000, 0x01FF, 0x0089, 0x0081]);
+        let read_masks = super::win_input_desktop_access_masks(false);
+        assert_eq!(read_masks, &[0x0001, 0x01FF, 0x1000_0000]);
+
+        const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+        const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+        assert!(super::should_emit_winlogon_click_wake_pulse(
+            true,
+            false,
+            MOUSEEVENTF_LEFTDOWN
+        ));
+        assert!(!super::should_emit_winlogon_click_wake_pulse(
+            true,
+            true,
+            MOUSEEVENTF_LEFTDOWN
+        ));
+        assert!(!super::should_emit_winlogon_click_wake_pulse(
+            true,
+            false,
+            MOUSEEVENTF_LEFTUP
+        ));
+        assert!(!super::should_emit_winlogon_click_wake_pulse(
+            true,
+            false,
+            0
+        ));
+        assert!(!super::should_emit_winlogon_click_wake_pulse(
+            false,
+            false,
+            MOUSEEVENTF_LEFTDOWN
+        ));
+
+        assert!(super::should_respawn_bound_input_worker(
+            false,
+            "Winlogon",
+            Some("Winlogon")
+        ));
+        assert!(super::should_respawn_bound_input_worker(
+            true,
+            "",
+            Some("Winlogon")
+        ));
+        assert!(super::should_respawn_bound_input_worker(
+            true,
+            "Default",
+            Some("Winlogon")
+        ));
+        assert!(super::should_respawn_bound_input_worker(
+            true,
+            "Winlogon",
+            Some("Default")
+        ));
+        assert!(!super::should_respawn_bound_input_worker(
+            true,
+            "Winlogon",
+            Some("winlogon")
+        ));
+        assert!(!super::should_respawn_bound_input_worker(
+            true,
+            "Winlogon",
+            None
+        ));
     }
 }

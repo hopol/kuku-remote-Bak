@@ -15,7 +15,12 @@ const assert: NodeAssertStrict = (
   (await import(NODE_ASSERT_SPEC)) as { default: NodeAssertStrict }
 ).default;
 
-import { localizeRemoteError } from "./errorLocalizer.ts";
+import {
+  FORCE_OFFICIAL_UPDATE_EVENT,
+  isForceOfficialUpdateError,
+  localizeRemoteError,
+  localizeSelfHostedFallbackDetail,
+} from "./errorLocalizer.ts";
 
 const mockT = (key: string, params?: Record<string, string | number>): string =>
   params ? `${key}:${JSON.stringify(params)}` : key;
@@ -229,5 +234,186 @@ describe("errorLocalizer PIN vs non-PIN unauthorized errors", () => {
         "errors.invalidPinOrToken",
       true
     );
+  });
+});
+
+describe("errorLocalizer Agent-Only Mode errors", () => {
+  it("maps AGENT_ONLY_MODE_LOCKED, AGENT_ONLY_UNLOCK_PIN_REQUIRED, and AGENT_ONLY_UNLOCK_PIN_INVALID cleanly", () => {
+    assert.equal(
+      localizeRemoteError(
+        "AGENT_ONLY_MODE_LOCKED: outbound remote control is locked on this host",
+        mockT
+      ),
+      "errors.agentOnlyModeLocked"
+    );
+    assert.equal(
+      localizeRemoteError("agent_only_mode_locked", mockT),
+      "errors.agentOnlyModeLocked"
+    );
+    assert.equal(
+      localizeRemoteError(
+        "AGENT_ONLY_UNLOCK_PIN_REQUIRED: custom connection password is required",
+        mockT
+      ),
+      "errors.agentOnlyUnlockPinRequired"
+    );
+    assert.equal(
+      localizeRemoteError(
+        "AGENT_ONLY_UNLOCK_PIN_INVALID: invalid custom connection password",
+        mockT
+      ),
+      "errors.agentOnlyUnlockPinInvalid"
+    );
+  });
+});
+
+describe("errorLocalizer native IPC command mismatch", () => {
+  it("maps Tauri missing-command errors to errors.nativeCoreUpgradeRequired", () => {
+    assert.equal(
+      localizeRemoteError("Command begin_mobile_host_antifraud_challenge not found", mockT),
+      "errors.nativeCoreUpgradeRequired"
+    );
+    assert.equal(
+      localizeRemoteError("Error: Command some_new_ipc_cmd not found", mockT),
+      "errors.nativeCoreUpgradeRequired"
+    );
+  });
+
+  it("maps mobile anti-fraud quiz, step, and declaration errors", () => {
+    assert.equal(
+      localizeRemoteError("MOBILE_ANTIFRAUD_QUIZ_WRONG: wrong answer", mockT),
+      "errors.mobileAntiFraudQuizWrong"
+    );
+    assert.equal(
+      localizeRemoteError("MOBILE_ANTIFRAUD_STEP_INVALID: bad step", mockT),
+      "errors.mobileAntiFraudStepInvalid"
+    );
+    assert.equal(
+      localizeRemoteError("MOBILE_ANTIFRAUD_DECLARATION_MISMATCH: mismatch", mockT),
+      "errors.mobileAntiFraudDeclarationMismatch"
+    );
+  });
+});
+
+describe("errorLocalizer filesystem scope errors", () => {
+  it("maps FILESYSTEM_SCOPE_DENIED and @drives scope errors to errors.filesystemScopeDenied", () => {
+    assert.equal(
+      localizeRemoteError(
+        "FILESYSTEM_SCOPE_DENIED: @drives requires full_filesystem scope",
+        mockT
+      ),
+      "errors.filesystemScopeDenied"
+    );
+    assert.equal(
+      localizeRemoteError("@drives requires full_filesystem scope", mockT),
+      "errors.filesystemScopeDenied"
+    );
+    assert.equal(
+      localizeRemoteError(
+        "FILESYSTEM_SCOPE_DENIED: path is outside user_home allowed directories",
+        mockT
+      ),
+      "errors.filesystemScopeDenied"
+    );
+  });
+});
+
+describe("errorLocalizer LAN-Only Mode local vs remote host separation", () => {
+  it("maps local_lan_only_mode to errors.localLanOnlyBlocked ahead of hostLanOnlyRejected", () => {
+    assert.equal(
+      localizeRemoteError(
+        "local_lan_only_mode: non-LAN connection blocked while local LAN-Only Mode is active",
+        mockT
+      ),
+      "errors.localLanOnlyBlocked"
+    );
+    assert.equal(
+      localizeRemoteError("Error: LOCAL_LAN_ONLY_MODE: outbound WAN blocked", mockT),
+      "errors.localLanOnlyBlocked"
+    );
+  });
+
+  it("keeps remote lan_only_mode and Host is in LAN-Only Mode mapped to errors.hostLanOnlyRejected", () => {
+    assert.equal(
+      localizeRemoteError(
+        "lan_only_mode: Host is in LAN-Only Mode (only local LAN connections allowed)",
+        mockT
+      ),
+      "errors.hostLanOnlyRejected"
+    );
+    assert.equal(
+      localizeRemoteError("Host is in LAN-Only Mode", mockT),
+      "errors.hostLanOnlyRejected"
+    );
+  });
+});
+
+describe("errorLocalizer CN relay target-host vs local-client official update", () => {
+  it("does not treat target-host CN relay rejections as local forced update errors", () => {
+    const targetHostSamples = [
+      "OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY: \u76ee\u6807\u88ab\u63a7\u7aef\u7248\u672c\u8fc7\u4f4e\u6216\u672a\u901a\u8fc7\u5b98\u65b9\u6784\u5efa\u6821\u9a8c",
+      "OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY: host_tier_below_cn_threshold",
+      "OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY: host_oracle_flagged",
+    ];
+    for (const sample of targetHostSamples) {
+      assert.equal(isForceOfficialUpdateError(sample), false);
+      assert.equal(localizeRemoteError(sample, mockT), "errors.targetHostOfficialUpdateRequired");
+    }
+  });
+
+  it("still treats local controller CN relay rejections as forced official update errors", () => {
+    const localControllerSamples = [
+      "OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY: controller_tier_below_cn_threshold",
+      "OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY",
+    ];
+    for (const sample of localControllerSamples) {
+      assert.equal(isForceOfficialUpdateError(sample), true);
+      assert.equal(
+        localizeRemoteError(sample, mockT),
+        "errors.controllerOfficialUpdateRequiredForCnRelay"
+      );
+    }
+    assert.equal(typeof FORCE_OFFICIAL_UPDATE_EVENT, "string");
+  });
+});
+
+describe("errorLocalizer self-hosted community pool conflict errors", () => {
+  it("maps all three self-hosted pool conflict errors in both helpers", () => {
+    const unverified =
+      "self-hosted signal bridge failed (SELF_HOSTED_COMMUNITY_NODE_UNVERIFIED: not yet verified); skipping empty ephemeral room";
+    const conflict =
+      "self-hosted signal bridge failed (SELF_HOSTED_COMMUNITY_NODE_CONFLICT: already active)";
+    const pool =
+      "self-hosted signal bridge failed (official or community pool relay nodes cannot be bridged as self-hosted relays); skipping empty ephemeral room";
+
+    assert.equal(
+      localizeRemoteError(unverified, mockT),
+      "errors.selfHostedCommunityNodeUnverified"
+    );
+    assert.equal(
+      localizeSelfHostedFallbackDetail(unverified, mockT),
+      "errors.selfHostedCommunityNodeUnverified"
+    );
+    assert.equal(
+      localizeRemoteError(conflict, mockT),
+      "errors.selfHostedCommunityNodeConflict"
+    );
+    assert.equal(
+      localizeSelfHostedFallbackDetail(conflict, mockT),
+      "errors.selfHostedCommunityNodeConflict"
+    );
+    assert.equal(localizeRemoteError(pool, mockT), "errors.selfHostedPoolNodeConflict");
+    assert.equal(
+      localizeSelfHostedFallbackDetail(pool, mockT),
+      "errors.selfHostedPoolNodeConflict"
+    );
+  });
+
+  it("passes generic transport details through unchanged in fallback modal helper", () => {
+    assert.equal(
+      localizeSelfHostedFallbackDetail("  dial tcp 203.0.113.10:17690: i/o timeout  ", mockT),
+      "dial tcp 203.0.113.10:17690: i/o timeout"
+    );
+    assert.equal(localizeSelfHostedFallbackDetail("   ", mockT), "");
   });
 });

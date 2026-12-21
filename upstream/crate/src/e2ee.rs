@@ -54,8 +54,9 @@ pub fn is_relay_allowed_krp_ws_frame(frame: &[u8]) -> bool {
 
 /// Returns `true` strictly for high-throughput server->client media binary frames (`OP_VIDEO_FRAME`,
 /// `OP_CURSOR_SHAPE`, `OP_AUDIO_FRAME`) eligible for `Weak` (`0x7D`) or `None` (`0x7C`) direct offload.
-/// Input (`OP_INPUT_*`), PTY terminal (`OP_TERM_*`), and TCP port mapping (`OP_TUNNEL_*`) return `false`
-/// and ALWAYS remain inside `0x7F` Full AEAD.
+/// Input (`OP_INPUT_*`), microphone uplink (`OP_AUDIO_UPLINK_FRAME`, `docs/29` §2.5), PTY terminal
+/// (`OP_TERM_*`), and TCP port mapping (`OP_TUNNEL_*`) return `false` and ALWAYS remain inside
+/// `0x7F` Full AEAD.
 #[inline]
 pub fn is_direct_bulk_media_binary(payload: &[u8]) -> bool {
     matches!(
@@ -826,6 +827,16 @@ pub fn compute_pin_channel_binding(transcript_id: &[u8; 32], raw_secret: &str) -
     }
 }
 
+/// Computes a domain-separated transcript-bound proof (`HMAC-SHA256(transcript_id, "kuku-host-totp-v1:<NORMALIZED>")`)
+/// for per-host offline local Authenticator TOTP or recovery codes (`docs/32` §4).
+pub fn compute_host_totp_channel_binding(transcript_id: &[u8; 32], raw_code: &str) -> String {
+    let norm = crate::host_totp::normalize_host_totp_input(raw_code);
+    if norm.is_empty() || is_all_zero_32(transcript_id) {
+        return String::new();
+    }
+    compute_pin_channel_binding(transcript_id, &format!("kuku-host-totp-v1:{norm}"))
+}
+
 /// Verifies `proof` against an exact static Security Code (`expected_pin`).
 pub fn verify_exact_pin_channel_binding(
     transcript_id: &[u8; 32],
@@ -1455,7 +1466,7 @@ pub fn verify_controller_transcript_signature(
     verifying_key.verify(&msg, &sig).is_ok()
 }
 
-fn load_or_create_local_vault_key(data_dir: &std::path::Path) -> Result<[u8; 32], String> {
+pub(crate) fn load_or_create_local_vault_key(data_dir: &std::path::Path) -> Result<[u8; 32], String> {
     let _ = std::fs::create_dir_all(data_dir);
     let key_path = data_dir.join(".host_pin_master.key");
     if let Ok(mut raw) = std::fs::read(&key_path) {
@@ -1776,6 +1787,54 @@ impl TrustedControllerVault {
             self.persist_locked(&mut guard, now_ms);
         }
         removed
+    }
+
+    /// Merges extra trusted entries without losing keys enrolled in another data directory
+    /// (e.g. Linux `SystemHost` pre-login enrollments vs user GUI profile).
+    pub fn merge_entries(&self, extra: &[kuku_proto::TrustedControllerEntry], now_ms: u64) -> bool {
+        if extra.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let prev_len = guard.entries.len();
+        guard.entries.retain(|e| now_ms < e.expires_at_ms);
+        let mut changed = guard.entries.len() != prev_len;
+
+        for candidate in extra {
+            if now_ms >= candidate.expires_at_ms {
+                continue;
+            }
+            let clean_pk = candidate.pubkey_hex.trim().to_ascii_lowercase();
+            if clean_pk.len() != 64 || !clean_pk.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            if let Some(existing) = guard
+                .entries
+                .iter_mut()
+                .find(|e| constant_time_eq_str(&e.pubkey_hex, &clean_pk))
+            {
+                if candidate.last_used_at_ms > existing.last_used_at_ms {
+                    *existing = candidate.clone();
+                    existing.pubkey_hex = clean_pk;
+                    changed = true;
+                }
+            } else {
+                if guard.entries.len() >= 64 {
+                    guard.entries.sort_by_key(|e| e.last_used_at_ms);
+                    guard.entries.remove(0);
+                }
+                let mut inserted = candidate.clone();
+                inserted.pubkey_hex = clean_pk;
+                guard.entries.push(inserted);
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_locked(&mut guard, now_ms);
+        }
+        changed
     }
 
     pub fn clear_all(&self, now_ms: u64) -> usize {
@@ -2343,5 +2402,39 @@ mod tests {
         let mut bad_op_wire = h_tx.seal_bulk(0x09, &large_plain).unwrap();
         assert!(c_rx.open_in_place_with_auth_tier(&mut bad_op_wire).is_err());
         assert_eq!(c_rx.seq, seq_before_bad_op);
+    }
+
+    #[test]
+    fn mic_uplink_frame_is_never_direct_bulk_media_and_requires_full_aead() {
+        let mut mic_frame = vec![0u8; 320];
+        mic_frame[0] = kuku_proto::OP_AUDIO_UPLINK_FRAME;
+        assert!(
+            !is_direct_bulk_media_binary(&mic_frame),
+            "OP_AUDIO_UPLINK_FRAME must ALWAYS require 0x7F Full AEAD per docs/29 §2.5"
+        );
+        assert!(is_direct_bulk_media_binary(&[kuku_proto::OP_AUDIO_FRAME, 0]));
+
+        let (c_hs, c_init) = E2eeClientHandshake::start().unwrap();
+        let (h_reply, mut h_rx, _, _) = accept_client_e2ee_init(&c_init).unwrap();
+        let (mut c_tx, _, _) = c_hs.finish(&h_reply).unwrap();
+
+        // Even under Weak direct mode, attempting to send OP_AUDIO_UPLINK_FRAME inside 0x7D MUST fail.
+        c_tx.set_direct_cipher_mode(kuku_proto::DirectCipherMode::Weak)
+            .unwrap();
+        h_rx.set_direct_cipher_mode(kuku_proto::DirectCipherMode::Weak)
+            .unwrap();
+        let weak_mic = c_tx.seal_bulk(E2EE_INNER_BINARY, &mic_frame).unwrap();
+        assert!(h_rx.open_with_auth_tier(&weak_mic).is_err());
+
+        // Under 0x7F Full AEAD (fresh handshake pair so rx seq matches 0) it succeeds cleanly.
+        let (c_hs2, c_init2) = E2eeClientHandshake::start().unwrap();
+        let (h_reply2, mut h_rx2, _, _) = accept_client_e2ee_init(&c_init2).unwrap();
+        let (mut c_tx2, _, _) = c_hs2.finish(&h_reply2).unwrap();
+        let full_mic = c_tx2.seal(E2EE_INNER_BINARY, &mic_frame).unwrap();
+        assert_eq!(full_mic[0], E2EE_SEALED_FRAME_MAGIC);
+        let (op, plain, is_full) = h_rx2.open_with_auth_tier(&full_mic).unwrap();
+        assert_eq!(op, E2EE_INNER_BINARY);
+        assert!(is_full);
+        assert_eq!(plain, mic_frame);
     }
 }

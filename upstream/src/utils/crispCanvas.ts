@@ -1,8 +1,56 @@
 import {
   type DualYuv444Planes,
+  type HybridVideoMaskMeta,
   type Yuv420PlanarFrame,
   reconstructYuv444RgbaCpu,
 } from "./h264Decoder.ts";
+import {
+  HybridTileWatermarkTracker,
+  KukuTileDecoder,
+  type ParsedTilePatchBatch,
+} from "./kukuTileDecoder.ts";
+
+/**
+ * Validates and parses an uncompressed v1 `TileMode::Solid` tile header without decoding pixels,
+ * so WebGL2 FBO `scissor + clear` and Direct-2D `fillRect` can fill contiguous solid runs directly
+ * on the GPU. Malformed or compressed `Solid` headers return `null` so the full decoder still
+ * catches them and trips the `decode_error` circuit breaker.
+ */
+function tryParseSolidTileFast(
+  payload: Uint8Array
+): { width: number; height: number; r: number; g: number; b: number; a: number } | null {
+  if (payload.byteLength < 4) return null;
+  const flags = payload[0];
+  if ((flags >>> 6) !== 0) return null;
+  if (((flags >>> 3) & 7) !== 0) return null;
+  if ((flags & 2) !== 0) return null;
+  const hasAlpha = (flags & 4) !== 0;
+  const channels = hasAlpha ? 4 : 3;
+  const is64 = (flags & 1) !== 0;
+  let width: number;
+  let height: number;
+  let hdrLen: number;
+  if (is64) {
+    width = 64;
+    height = 64;
+    hdrLen = 1;
+  } else {
+    if (payload.byteLength < 3) return null;
+    width = payload[1] + 1;
+    height = payload[2] + 1;
+    hdrLen = 3;
+    if (width < 1 || width > 128 || height < 1 || height > 128) return null;
+  }
+  if (payload.byteLength !== hdrLen + channels) return null;
+  return {
+    width,
+    height,
+    r: payload[hdrLen],
+    g: payload[hdrLen + 1],
+    b: payload[hdrLen + 2],
+    a: hasAlpha ? payload[hdrLen + 3] : 255,
+  };
+}
 
 /**
  * HiDPI Retina + WebGL Contrast-Adaptive Sharpening framebuffer presenter for KuKu Remote.
@@ -69,6 +117,8 @@ export class CrispFrameRenderer {
   private texH = 0;
   private cssW = 0;
   private cssH = 0;
+  private devicePixelW = 0;
+  private devicePixelH = 0;
   private lastCssResizeAt = 0;
   private readonly d2dLayout = { targetW: 0, targetH: 0 };
   private readonly glLayout = { targetW: 0, targetH: 0, vx: 0, vy: 0, vw: 0, vh: 0 };
@@ -82,6 +132,45 @@ export class CrispFrameRenderer {
   private lastOffscreen2dBlitAt = 0;
   private glFailed = false;
   private webglTainted = false;
+  private hybridEnabled = false;
+  private onHybridCircuitBreak: ((reason: string) => void) | null = null;
+  private hybridDecoder: KukuTileDecoder | null = null;
+  private readonly hybridWatermarks = new HybridTileWatermarkTracker();
+  private hybridFbo: WebGLFramebuffer | null = null;
+  private hybridMoveReadFbo: WebGLFramebuffer | null = null;
+  private hybridVideoStageTex: WebGLTexture | null = null;
+  private hybridMaskTex: WebGLTexture | null = null;
+  private hybridMaskProgram: WebGLProgram | null = null;
+  private hybridMaskScreenPxLoc: WebGLUniformLocation | null = null;
+  private hybridMaskIsKfLoc: WebGLUniformLocation | null = null;
+  private hybridMaskVideoLoc: WebGLUniformLocation | null = null;
+  private hybridMaskTexLoc: WebGLUniformLocation | null = null;
+  private hybridStageW = 0;
+  private hybridStageH = 0;
+  private hybridMaskColsBytes = 0;
+  private hybridMaskRows = 0;
+  private hybridCanvasW = 0;
+  private hybridCanvasH = 0;
+  private hybridFboBoundW = 0;
+  private hybridFboBoundH = 0;
+  private hybridMoveFboBoundW = 0;
+  private hybridMoveFboBoundH = 0;
+  private hybridGlFailed = false;
+  private hybridTileDecodeEmaMs = 0;
+  private hybridDiagKeyframes = 0;
+  private hybridDiagMaskedFrames = 0;
+  private hybridDiagBatches = 0;
+  private hybridDiagTilesApplied = 0;
+  private hybridDiagStaleDropped = 0;
+  private hybridDiagMoveRects = 0;
+  private hybridDiagMaxDecodeMs = 0;
+  private hybrid2dPatchImageData: ImageData | null = null;
+  private hybridStripBuf: Uint8Array | null = null;
+  private hybrid2dStripImageData: ImageData | null = null;
+  private hybrid2dMoveScratchCanvas: HTMLCanvasElement | null = null;
+  private hybrid2dMoveScratchCtx: CanvasRenderingContext2D | null = null;
+  private hybrid2dTileStageCanvas: HTMLCanvasElement | null = null;
+  private hybrid2dTileStageCtx: CanvasRenderingContext2D | null = null;
   private onContextLostBound: ((e: Event) => void) | null = null;
   private onContextRestoredBound: () => void;
 
@@ -125,14 +214,31 @@ export class CrispFrameRenderer {
         if (entry) {
           const nextW = entry.contentRect.width;
           const nextH = entry.contentRect.height;
+          const dpBox = (
+            entry as ResizeObserverEntry & {
+              devicePixelContentBoxSize?: ReadonlyArray<ResizeObserverSize>;
+            }
+          ).devicePixelContentBoxSize?.[0];
+          const nextDpW = dpBox && dpBox.inlineSize > 0 ? Math.round(dpBox.inlineSize) : 0;
+          const nextDpH = dpBox && dpBox.blockSize > 0 ? Math.round(dpBox.blockSize) : 0;
+          const dpChanged =
+            nextDpW > 0 &&
+            nextDpH > 0 &&
+            (nextDpW !== this.devicePixelW || nextDpH !== this.devicePixelH);
           const sizeChanged =
-            Math.abs(nextW - this.cssW) > 0.25 || Math.abs(nextH - this.cssH) > 0.25;
+            dpChanged ||
+            Math.abs(nextW - this.cssW) > 0.25 ||
+            Math.abs(nextH - this.cssH) > 0.25;
           if (sizeChanged) {
             this.lastCssResizeAt =
               typeof performance !== "undefined" ? performance.now() : Date.now();
           }
           this.cssW = nextW;
           this.cssH = nextH;
+          if (nextDpW > 0 && nextDpH > 0) {
+            this.devicePixelW = nextDpW;
+            this.devicePixelH = nextDpH;
+          }
           const hasResidentGl = this.texW > 0 && this.texH > 0;
           const hasResident2d = this.last2dFrameW > 0 && this.last2dFrameH > 0;
           if ((hasResidentGl || hasResident2d) && !this.resizeRaf) {
@@ -152,7 +258,11 @@ export class CrispFrameRenderer {
           }
         }
       });
-      this.resizeObserver.observe(canvas);
+      try {
+        this.resizeObserver.observe(canvas, { box: "device-pixel-content-box" });
+      } catch {
+        this.resizeObserver.observe(canvas);
+      }
     }
     if (!this.preferDirect2dVideo) {
       this.onContextLostBound = (e: Event) => {
@@ -185,6 +295,24 @@ export class CrispFrameRenderer {
         this.yuvMainAllocatedMode = -1;
         this.yuvAuxAllocatedMode = -1;
         this.currentFilterNearest = false;
+        this.hybridFbo = null;
+        this.hybridMoveReadFbo = null;
+        this.hybridVideoStageTex = null;
+        this.hybridMaskTex = null;
+        this.hybridMaskProgram = null;
+        this.hybridStageW = 0;
+        this.hybridStageH = 0;
+        this.hybridMaskColsBytes = 0;
+        this.hybridMaskRows = 0;
+        this.hybridCanvasW = 0;
+        this.hybridCanvasH = 0;
+        this.hybridFboBoundW = 0;
+        this.hybridFboBoundH = 0;
+        this.hybridMoveFboBoundW = 0;
+        this.hybridMoveFboBoundH = 0;
+        if (this.hybridEnabled) {
+          this.tripHybridCircuitBreaker("compositor_error");
+        }
       };
       this.canvas.addEventListener("webglcontextlost", this.onContextLostBound, false);
       this.canvas.addEventListener("webglcontextrestored", this.onContextRestoredBound, false);
@@ -279,13 +407,31 @@ export class CrispFrameRenderer {
     const dpr =
       typeof window !== "undefined" ? Math.max(1, window.devicePixelRatio || 1) : 1;
     const rect = this.getCachedCssSize();
-    const physW = rect.width > 0 ? Math.max(1, Math.round(rect.width * dpr)) : w;
-    const physH = rect.height > 0 ? Math.max(1, Math.round(rect.height * dpr)) : h;
+    const physW =
+      this.devicePixelW > 0
+        ? this.devicePixelW
+        : rect.width > 0
+          ? Math.max(1, Math.round(rect.width * dpr))
+          : w;
+    const physH =
+      this.devicePixelH > 0
+        ? this.devicePixelH
+        : rect.height > 0
+          ? Math.max(1, Math.round(rect.height * dpr))
+          : h;
     const fitFill = this.canvas.dataset.fitFill === "1";
 
     let targetW: number;
     let targetH: number;
-    if (isPix || rect.width <= 0 || rect.height <= 0 || (physW >= w && physH >= h)) {
+    const forceNativeHybridDesktop =
+      this.hybridEnabled && !this.isIos && !this.isAndroid;
+    if (
+      isPix ||
+      forceNativeHybridDesktop ||
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      (physW >= w && physH >= h)
+    ) {
       targetW = w;
       targetH = h;
     } else {
@@ -412,8 +558,17 @@ export class CrispFrameRenderer {
     const isDownscaling = !isPix && (downX > 1.04 || downY > 1.04);
     const isNativeOneToOne =
       isPix || (Math.abs(vw - w) <= 2 && Math.abs(vh - h) <= 2);
+    // Attenuate CAS sharpening as KuKu-GFX converges to bit-exact lossless tiles so scaled/HiDPI
+    // ClearType glyphs never pick up artificial unsharp-mask ringing halos.
+    let hybridSharpenScale = 1.0;
+    if (this.hybridEnabled) {
+      const sharpPct = this.getHybridSharpCoveragePct();
+      hybridSharpenScale = sharpPct >= 95 ? 0.0 : Math.max(0.0, 1.0 - sharpPct / 95.0);
+    }
     const sharpenAmt =
-      sharpen && !isNativeOneToOne ? (isDownscaling ? 0.36 : 0.45) : 0.0;
+      sharpen && !isNativeOneToOne
+        ? (isDownscaling ? 0.36 : 0.45) * hybridSharpenScale
+        : 0.0;
     gl.uniform2f(this.uTexelSizeLoc, 1 / w, 1 / h);
     gl.uniform2f(this.uDownscaleLoc, downX, downY);
     gl.uniform1f(this.uSharpenLoc, sharpenAmt);
@@ -1008,14 +1163,1366 @@ export class CrispFrameRenderer {
    * preview if active), then IMMEDIATELY closes `frame` so bounded hardware decoder output pools
    * (`Android AImageReader maxImages=3`, `Windows D3D11VA`, `VideoToolbox`) are never starved.
    */
+  public isHybridGfxEnabled(): boolean {
+    return this.hybridEnabled;
+  }
+
+  private ensureHybridDecoder(): KukuTileDecoder {
+    if (!this.hybridDecoder) {
+      const dec = new KukuTileDecoder();
+      dec.requestWasmAcceleration();
+      this.hybridDecoder = dec;
+    }
+    return this.hybridDecoder;
+  }
+
+  public setHybridGfxEnabled(
+    enabled: boolean,
+    onCircuitBreak?: (reason: string) => void
+  ): void {
+    if (onCircuitBreak !== undefined) {
+      this.onHybridCircuitBreak = onCircuitBreak;
+    }
+    if (this.hybridEnabled === enabled) {
+      return;
+    }
+    this.hybridEnabled = enabled;
+    if (!enabled) {
+      this.hybridWatermarks.reset();
+      this.hybridCanvasW = 0;
+      this.hybridCanvasH = 0;
+      this.hybridTileDecodeEmaMs = 0;
+      this.resetHybridDiagCounters();
+      this.hybridDecoder?.dispose();
+      this.hybridDecoder = null;
+      this.hybrid2dPatchImageData = null;
+      this.hybridStripBuf = null;
+      this.hybrid2dStripImageData = null;
+      if (this.hybrid2dMoveScratchCanvas) {
+        this.hybrid2dMoveScratchCanvas.width = 0;
+        this.hybrid2dMoveScratchCanvas.height = 0;
+        this.hybrid2dMoveScratchCanvas = null;
+        this.hybrid2dMoveScratchCtx = null;
+      }
+    } else {
+      this.hybridGlFailed = false;
+      this.resetHybridDiagCounters();
+      this.ensureHybridDecoder();
+      if (
+        !this.preferDirect2dVideo &&
+        this.isWebGL2 &&
+        this.gl &&
+        !this.gl.isContextLost() &&
+        this.texture &&
+        this.texW > 0 &&
+        this.texH > 0
+      ) {
+        this.hybridCanvasW = this.texW;
+        this.hybridCanvasH = this.texH;
+        this.hybridWatermarks.onVideoFrame(this.texW, this.texH, 0, true, undefined, null);
+      } else if (this.last2dFrameW > 0 && this.last2dFrameH > 0) {
+        const offCtx = this.ensureOffscreen2dSurface(this.last2dFrameW, this.last2dFrameH);
+        if (offCtx && this.offscreen2dCanvas && !this.offscreen2dHasFrame) {
+          if (this.canvas.width > 0 && this.canvas.height > 0) {
+            try {
+              offCtx.drawImage(this.canvas, 0, 0, this.last2dFrameW, this.last2dFrameH);
+              this.offscreen2dHasFrame = true;
+            } catch {
+              // ignore transient canvas seed error
+            }
+          }
+        }
+        if (this.offscreen2dHasFrame) {
+          this.hybridCanvasW = this.last2dFrameW;
+          this.hybridCanvasH = this.last2dFrameH;
+          this.hybridWatermarks.onVideoFrame(
+            this.last2dFrameW,
+            this.last2dFrameH,
+            0,
+            true,
+            undefined,
+            null
+          );
+        }
+      }
+    }
+  }
+
+  public getHybridSharpCoveragePct(): number {
+    if (!this.hybridEnabled) return 0;
+    return this.hybridWatermarks.getSharpCoveragePct();
+  }
+
+  public getHybridTileDecodeMs(): number {
+    if (!this.hybridEnabled) return 0;
+    return Math.round(this.hybridTileDecodeEmaMs * 100) / 100;
+  }
+
+  private resetHybridDiagCounters(): void {
+    this.hybridDiagKeyframes = 0;
+    this.hybridDiagMaskedFrames = 0;
+    this.hybridDiagBatches = 0;
+    this.hybridDiagTilesApplied = 0;
+    this.hybridDiagStaleDropped = 0;
+    this.hybridDiagMoveRects = 0;
+    this.hybridDiagMaxDecodeMs = 0;
+  }
+
+  public takeHybridDiagSnapshot(resetWindow = true): {
+    enabled: boolean;
+    backend: "off" | "webgl2_fbo" | "canvas2d";
+    wasmAccel: boolean;
+    frameW: number;
+    frameH: number;
+    backingW: number;
+    backingH: number;
+    sharpPct: number;
+    decodeEmaMs: number;
+    maxDecodeMs: number;
+    keyframes: number;
+    maskedFrames: number;
+    batches: number;
+    tilesApplied: number;
+    staleDropped: number;
+    moveRects: number;
+  } {
+    const backend: "off" | "webgl2_fbo" | "canvas2d" = !this.hybridEnabled
+      ? "off"
+      : !this.preferDirect2dVideo && this.isWebGL2 && this.gl && !this.gl.isContextLost()
+      ? "webgl2_fbo"
+      : "canvas2d";
+    const snap = {
+      enabled: this.hybridEnabled,
+      backend,
+      wasmAccel: this.hybridDecoder?.isWasmAccelerated() ?? false,
+      frameW: this.hybridCanvasW,
+      frameH: this.hybridCanvasH,
+      backingW: this.canvas.width,
+      backingH: this.canvas.height,
+      sharpPct: Math.round(this.getHybridSharpCoveragePct() * 10) / 10,
+      decodeEmaMs: this.getHybridTileDecodeMs(),
+      maxDecodeMs: Math.round(this.hybridDiagMaxDecodeMs * 100) / 100,
+      keyframes: this.hybridDiagKeyframes,
+      maskedFrames: this.hybridDiagMaskedFrames,
+      batches: this.hybridDiagBatches,
+      tilesApplied: this.hybridDiagTilesApplied,
+      staleDropped: this.hybridDiagStaleDropped,
+      moveRects: this.hybridDiagMoveRects,
+    };
+    if (resetWindow) {
+      this.resetHybridDiagCounters();
+    }
+    return snap;
+  }
+
+  public presentHybridCanvas(): void {
+    if (!this.hybridEnabled) return;
+    const bw = this.hybridCanvasW;
+    const bh = this.hybridCanvasH;
+    if (bw <= 0 || bh <= 0) return;
+    const useGl2 =
+      !this.preferDirect2dVideo &&
+      this.isWebGL2 &&
+      this.gl &&
+      !this.gl.isContextLost() &&
+      this.texture &&
+      this.texW === bw &&
+      this.texH === bh;
+    if (useGl2) {
+      const gl2 = this.gl as unknown as WebGL2RenderingContext;
+      const isPix = this.resolveIsPixelated();
+      this.syncWebGLFilter(isPix);
+      const { targetW, targetH } = this.computeWebGLBackingViewport(bw, bh, isPix);
+      if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+        this.canvas.width = targetW;
+        this.canvas.height = targetH;
+      }
+      if (this.vbo) {
+        gl2.bindBuffer(gl2.ARRAY_BUFFER, this.vbo);
+        gl2.enableVertexAttribArray(0);
+        gl2.vertexAttribPointer(0, 2, gl2.FLOAT, false, 0, 0);
+      }
+      gl2.activeTexture(gl2.TEXTURE0);
+      gl2.bindTexture(gl2.TEXTURE_2D, this.texture);
+      this.drawWebGLQuad(this.gl!, bw, bh, isPix, true);
+      if (this.minimapCanvas) {
+        this.blitMinimapFromSource(this.canvas, bw, bh);
+      }
+      return;
+    }
+    const offCanvas = this.offscreen2dCanvas;
+    if (!offCanvas) return;
+    if (!this.ctx2d) {
+      this.ctx2d =
+        (this.canvas.getContext("2d", {
+          alpha: false,
+        } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+        this.canvas.getContext("2d");
+    }
+    if (this.ctx2d) {
+      const isPix = this.resolveIsPixelated();
+      const { targetW, targetH } = this.compute2dBackingSize(bw, bh, isPix);
+      if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+        this.canvas.width = targetW;
+        this.canvas.height = targetH;
+      }
+      const unscaledBlit = targetW === bw && targetH === bh;
+      this.ctx2d.imageSmoothingEnabled = !isPix && !unscaledBlit;
+      if (!isPix && !unscaledBlit) {
+        this.ctx2d.imageSmoothingQuality = this.isAndroid || this.isIos ? "medium" : "high";
+      }
+      this.ctx2d.drawImage(offCanvas, 0, 0, targetW, targetH);
+    }
+    if (this.minimapCanvas) {
+      this.blitMinimapFromSource(offCanvas, bw, bh, false);
+    }
+  }
+
+  private tripHybridCircuitBreaker(reason: string): void {
+    if (!this.hybridEnabled) return;
+    this.hybridEnabled = false;
+    this.hybridWatermarks.reset();
+    this.hybridCanvasW = 0;
+    this.hybridCanvasH = 0;
+    this.hybridDecoder?.dispose();
+    this.hybridDecoder = null;
+    this.hybrid2dPatchImageData = null;
+    this.hybridStripBuf = null;
+    this.hybrid2dStripImageData = null;
+    if (this.hybrid2dMoveScratchCanvas) {
+      this.hybrid2dMoveScratchCanvas.width = 0;
+      this.hybrid2dMoveScratchCanvas.height = 0;
+      this.hybrid2dMoveScratchCanvas = null;
+      this.hybrid2dMoveScratchCtx = null;
+    }
+    const cb = this.onHybridCircuitBreak;
+    if (cb) {
+      try {
+        cb(reason);
+      } catch {
+        // ignore listener failure
+      }
+    }
+  }
+
+  private initHybridGlCompositor(): boolean {
+    if (this.hybridMaskProgram && this.hybridFbo && this.hybridVideoStageTex && this.hybridMaskTex) {
+      return true;
+    }
+    if (this.hybridGlFailed || !this.isWebGL2 || !this.gl || this.gl.isContextLost()) {
+      return false;
+    }
+    const gl2 = this.gl as unknown as WebGL2RenderingContext;
+    // CRITICAL FBO UV: map NDC (-1,-1) -> texel (0,0) so tile (gx, gy) matches texSubImage2D!
+    const vsSrc = `#version 300 es
+layout(location = 0) in vec2 aPos;
+out vec2 v_uv;
+void main() {
+  v_uv = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}`;
+    const fsSrc = `#version 300 es
+precision highp float;
+precision highp usampler2D;
+in vec2 v_uv;
+uniform sampler2D u_video;
+uniform usampler2D u_mask;
+uniform uvec2 u_screen_px;
+uniform uint u_is_keyframe;
+out vec4 fragColor;
+void main() {
+  if (u_is_keyframe == 0u) {
+    uvec2 px = min(uvec2(v_uv * vec2(u_screen_px)), u_screen_px - 1u);
+    uvec2 tile_xy = px >> 6u;
+    uint byte_x = tile_xy.x >> 3u;
+    uint bit_idx = tile_xy.x & 7u;
+    uint mask_byte = texelFetch(u_mask, ivec2(int(byte_x), int(tile_xy.y)), 0).r;
+    if (((mask_byte >> bit_idx) & 1u) == 0u) {
+      discard;
+    }
+  }
+  fragColor = texture(u_video, v_uv);
+}`;
+    const compile = (type: number, src: string): WebGLShader | null => {
+      const sh = gl2.createShader(type);
+      if (!sh) return null;
+      gl2.shaderSource(sh, src);
+      gl2.compileShader(sh);
+      if (!gl2.getShaderParameter(sh, gl2.COMPILE_STATUS)) {
+        gl2.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    };
+    const vs = compile(gl2.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl2.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) {
+      if (vs) gl2.deleteShader(vs);
+      if (fs) gl2.deleteShader(fs);
+      this.hybridGlFailed = true;
+      return false;
+    }
+    const prog = gl2.createProgram();
+    if (!prog) {
+      gl2.deleteShader(vs);
+      gl2.deleteShader(fs);
+      this.hybridGlFailed = true;
+      return false;
+    }
+    gl2.attachShader(prog, vs);
+    gl2.attachShader(prog, fs);
+    gl2.linkProgram(prog);
+    gl2.deleteShader(vs);
+    gl2.deleteShader(fs);
+    if (!gl2.getProgramParameter(prog, gl2.LINK_STATUS)) {
+      gl2.deleteProgram(prog);
+      this.hybridGlFailed = true;
+      return false;
+    }
+    const fbo = gl2.createFramebuffer();
+    const stageTex = this.createNearestGlTexture(gl2 as unknown as WebGLRenderingContext);
+    const maskTex = this.createNearestGlTexture(gl2 as unknown as WebGLRenderingContext);
+    if (!fbo || !stageTex || !maskTex) {
+      if (fbo) gl2.deleteFramebuffer(fbo);
+      if (stageTex) gl2.deleteTexture(stageTex);
+      if (maskTex) gl2.deleteTexture(maskTex);
+      gl2.deleteProgram(prog);
+      this.hybridGlFailed = true;
+      return false;
+    }
+    // Initialize maskTex with a valid 1x1 R8UI texture so Keyframe 0 draws never fail
+    // WebGL2 integer sampler completeness checks.
+    gl2.activeTexture(gl2.TEXTURE1);
+    gl2.bindTexture(gl2.TEXTURE_2D, maskTex);
+    gl2.pixelStorei(gl2.UNPACK_ALIGNMENT, 1);
+    gl2.texImage2D(
+      gl2.TEXTURE_2D,
+      0,
+      gl2.R8UI,
+      1,
+      1,
+      0,
+      gl2.RED_INTEGER,
+      gl2.UNSIGNED_BYTE,
+      new Uint8Array([0xff])
+    );
+    gl2.activeTexture(gl2.TEXTURE0);
+    gl2.bindTexture(gl2.TEXTURE_2D, this.texture);
+    this.hybridMaskColsBytes = 1;
+    this.hybridMaskRows = 1;
+    this.hybridMaskProgram = prog;
+    this.hybridFbo = fbo;
+    this.hybridVideoStageTex = stageTex;
+    this.hybridMaskTex = maskTex;
+    this.hybridMaskScreenPxLoc = gl2.getUniformLocation(prog, "u_screen_px");
+    this.hybridMaskIsKfLoc = gl2.getUniformLocation(prog, "u_is_keyframe");
+    this.hybridMaskVideoLoc = gl2.getUniformLocation(prog, "u_video");
+    this.hybridMaskTexLoc = gl2.getUniformLocation(prog, "u_mask");
+    return true;
+  }
+
+  private isFullGridDirtyMask(w: number, h: number, mask: HybridVideoMaskMeta): boolean {
+    const cols = mask.gridCols > 0 ? mask.gridCols : Math.ceil(w / 64);
+    const rows = Math.ceil(h / 64);
+    if (cols <= 0 || rows <= 0) return false;
+    const rowBytes = (cols + 7) >>> 3;
+    const bm = mask.dirtyTileBitmap;
+    if (bm.byteLength < rowBytes * rows) return false;
+    const fullRowBytes = cols >>> 3;
+    const remBits = cols & 7;
+    const tailMask = remBits === 0 ? 0 : (1 << remBits) - 1;
+    for (let gy = 0; gy < rows; gy++) {
+      const rowBase = gy * rowBytes;
+      for (let bx = 0; bx < fullRowBytes; bx++) {
+        if (bm[rowBase + bx] !== 0xff) return false;
+      }
+      if (remBits > 0 && (bm[rowBase + fullRowBytes] & tailMask) !== tailMask) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private ensureHybrid2dTileStage(minW: number, minH: number): CanvasRenderingContext2D | null {
+    if (!this.hybrid2dTileStageCanvas) {
+      this.hybrid2dTileStageCanvas = document.createElement("canvas");
+      this.hybrid2dTileStageCtx = this.hybrid2dTileStageCanvas.getContext("2d");
+    }
+    const c = this.hybrid2dTileStageCanvas;
+    if (c.width < minW || c.height < minH) {
+      c.width = Math.max(c.width, minW);
+      c.height = Math.max(c.height, minH);
+    }
+    return this.hybrid2dTileStageCtx;
+  }
+
+  private drawHybrid2dMaskedFrame(
+    frame: VideoFrame,
+    w: number,
+    h: number,
+    isPix: boolean,
+    needsMacroblockCrop: boolean,
+    seq: number,
+    hybridMask?: HybridVideoMaskMeta | null,
+    present = true
+  ): void {
+    const canvasChanged = this.hybridCanvasW !== w || this.hybridCanvasH !== h;
+    const isKf = canvasChanged || !hybridMask || hybridMask.isKeyframe;
+    const fullDirty = Boolean(!isKf && hybridMask && this.isFullGridDirtyMask(w, h, hybridMask));
+    const hasSharpTiles = !canvasChanged && this.hybridWatermarks.getSharpCoveragePct() > 0;
+
+    // Direct GPU motion fast-path: when there are no sharp lossless tiles to protect (or full
+    // motion / keyframe reset), blit straight to `this.ctx2d` without touching `offscreen2dCanvas`
+    // (avoids 14.7MB VRAM<->CPU double-hop on Windows WebView2 during Alt+Tab / dragging, #63).
+    if (isKf || fullDirty || !hasSharpTiles) {
+      this.hybridCanvasW = w;
+      this.hybridCanvasH = h;
+      if (isKf) {
+        this.hybridDiagKeyframes++;
+      } else {
+        this.hybridDiagMaskedFrames++;
+      }
+      if (isKf || fullDirty || !hybridMask) {
+        this.hybridWatermarks.onVideoFrame(w, h, seq, true, undefined, null);
+      } else {
+        this.hybridWatermarks.onVideoFrame(
+          w,
+          h,
+          seq,
+          false,
+          hybridMask.gridCols > 0 ? hybridMask.gridCols : Math.ceil(w / 64),
+          hybridMask.dirtyTileBitmap
+        );
+      }
+      this.offscreen2dDirtyFromMain = true;
+      this.last2dFrameW = w;
+      this.last2dFrameH = h;
+      if (present) {
+        const { targetW, targetH } = this.compute2dBackingSize(w, h, isPix);
+        if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+          this.canvas.width = targetW;
+          this.canvas.height = targetH;
+        }
+        if (!this.ctx2d) {
+          this.ctx2d =
+            (this.canvas.getContext("2d", {
+              alpha: false,
+            } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+            this.canvas.getContext("2d");
+        }
+        if (this.ctx2d) {
+          const unscaledBlit = targetW === w && targetH === h;
+          this.ctx2d.imageSmoothingEnabled = !isPix && !unscaledBlit;
+          if (!isPix && !unscaledBlit) {
+            this.ctx2d.imageSmoothingQuality = this.isAndroid || this.isIos ? "medium" : "high";
+          }
+          if (needsMacroblockCrop) {
+            this.ctx2d.drawImage(
+              frame as unknown as CanvasImageSource,
+              0,
+              0,
+              w,
+              h,
+              0,
+              0,
+              targetW,
+              targetH
+            );
+          } else {
+            this.ctx2d.drawImage(frame as unknown as CanvasImageSource, 0, 0, targetW, targetH);
+          }
+        }
+      } else {
+        // Deferring present because tile batches follow in the same rAF: seed offscreen once now.
+        const offCtxSeed = this.ensureOffscreen2dSurface(w, h);
+        if (offCtxSeed) {
+          if (needsMacroblockCrop) {
+            offCtxSeed.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h, 0, 0, w, h);
+          } else {
+            offCtxSeed.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h);
+          }
+          this.offscreen2dHasFrame = true;
+          this.offscreen2dDirtyFromMain = false;
+        }
+      }
+      return;
+    }
+
+    const offCtx = this.ensureOffscreen2dSurface(w, h);
+    if (!offCtx || !this.offscreen2dCanvas) {
+      this.tripHybridCircuitBreaker("compositor_error");
+      return;
+    }
+    if (this.offscreen2dDirtyFromMain && this.canvas.width > 0 && this.canvas.height > 0) {
+      try {
+        offCtx.drawImage(this.canvas, 0, 0, this.canvas.width, this.canvas.height, 0, 0, w, h);
+      } catch {
+        // ignore transient seed copy failure
+      }
+      this.offscreen2dDirtyFromMain = false;
+    }
+    if (hybridMask) {
+      const cols = hybridMask.gridCols > 0 ? hybridMask.gridCols : Math.ceil(w / 64);
+      const rows = Math.ceil(h / 64);
+      const rowBytes = (cols + 7) >>> 3;
+      const bm =
+        this.hybridWatermarks.applyAndFilterVideoMask(
+          w,
+          h,
+          seq,
+          false,
+          cols,
+          hybridMask.dirtyTileBitmap
+        ) ?? hybridMask.dirtyTileBitmap;
+      // Direct clipped-rect `drawImage` per horizontal dirty run (no Path2D / A8 clip mask).
+      const src = frame as unknown as CanvasImageSource;
+      for (let gy = 0; gy < rows; gy++) {
+        let runStart = -1;
+        for (let gx = 0; gx <= cols; gx++) {
+          const byteIdx = gy * rowBytes + (gx >>> 3);
+          const dirty =
+            gx < cols && byteIdx < bm.byteLength && ((bm[byteIdx] >>> (gx & 7)) & 1) !== 0;
+          if (dirty && runStart < 0) {
+            runStart = gx;
+          } else if (!dirty && runStart >= 0) {
+            const x0 = runStart * 64;
+            const y0 = gy * 64;
+            const rw = Math.min(w - x0, (gx - runStart) * 64);
+            const rh = Math.min(h - y0, 64);
+            if (rw > 0 && rh > 0) {
+              offCtx.drawImage(src, x0, y0, rw, rh, x0, y0, rw, rh);
+            }
+            runStart = -1;
+          }
+        }
+      }
+      this.hybridDiagMaskedFrames++;
+    }
+    this.offscreen2dHasFrame = true;
+    this.offscreen2dDirtyFromMain = false;
+    this.last2dFrameW = w;
+    this.last2dFrameH = h;
+
+    if (present) {
+      const { targetW, targetH } = this.compute2dBackingSize(w, h, isPix);
+      if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+        this.canvas.width = targetW;
+        this.canvas.height = targetH;
+      }
+      if (!this.ctx2d) {
+        this.ctx2d =
+          (this.canvas.getContext("2d", {
+            alpha: false,
+          } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+          this.canvas.getContext("2d");
+      }
+      if (this.ctx2d) {
+        const unscaledBlit = targetW === w && targetH === h;
+        this.ctx2d.imageSmoothingEnabled = !isPix && !unscaledBlit;
+        if (!isPix && !unscaledBlit) {
+          this.ctx2d.imageSmoothingQuality = this.isAndroid || this.isIos ? "medium" : "high";
+        }
+        this.ctx2d.drawImage(this.offscreen2dCanvas, 0, 0, targetW, targetH);
+      }
+    }
+  }
+
+  public applyHybridTilePatchBatch(batch: ParsedTilePatchBatch, present = true): boolean {
+    if (!this.hybridEnabled) return false;
+    const bw = batch.canvasW;
+    const bh = batch.canvasH;
+    if (bw <= 0 || bh <= 0) {
+      return false;
+    }
+    if (this.hybridCanvasW !== bw || this.hybridCanvasH !== bh) {
+      if (!this.preferDirect2dVideo && !this.gl && !this.glFailed) {
+        this.initWebGL();
+      }
+      if (
+        !this.preferDirect2dVideo &&
+        this.isWebGL2 &&
+        this.gl &&
+        !this.gl.isContextLost() &&
+        this.texture &&
+        this.initHybridGlCompositor()
+      ) {
+        const gl2 = this.gl as unknown as WebGL2RenderingContext;
+        gl2.activeTexture(gl2.TEXTURE0);
+        gl2.bindTexture(gl2.TEXTURE_2D, this.texture);
+        gl2.texImage2D(gl2.TEXTURE_2D, 0, gl2.RGBA, bw, bh, 0, gl2.RGBA, gl2.UNSIGNED_BYTE, null);
+        this.texW = bw;
+        this.texH = bh;
+        gl2.bindFramebuffer(gl2.FRAMEBUFFER, this.hybridFbo);
+        gl2.framebufferTexture2D(
+          gl2.FRAMEBUFFER,
+          gl2.COLOR_ATTACHMENT0,
+          gl2.TEXTURE_2D,
+          this.texture,
+          0
+        );
+        this.hybridFboBoundW = bw;
+        this.hybridFboBoundH = bh;
+        gl2.clearColor(0, 0, 0, 1);
+        gl2.clear(gl2.COLOR_BUFFER_BIT);
+        gl2.bindFramebuffer(gl2.FRAMEBUFFER, null);
+        gl2.activeTexture(gl2.TEXTURE0);
+        gl2.bindTexture(gl2.TEXTURE_2D, this.texture);
+        this.hybridCanvasW = bw;
+        this.hybridCanvasH = bh;
+        this.hybridWatermarks.onVideoFrame(bw, bh, 0, true, undefined, null);
+      } else {
+        const offCtx = this.ensureOffscreen2dSurface(bw, bh);
+        if (!offCtx || !this.offscreen2dCanvas) {
+          return false;
+        }
+        offCtx.fillStyle = "#000000";
+        offCtx.fillRect(0, 0, bw, bh);
+        this.offscreen2dHasFrame = true;
+        this.offscreen2dDirtyFromMain = false;
+        this.last2dFrameW = bw;
+        this.last2dFrameH = bh;
+        this.hybridCanvasW = bw;
+        this.hybridCanvasH = bh;
+        this.hybridWatermarks.onVideoFrame(bw, bh, 0, true, undefined, null);
+      }
+    }
+    const useGl2 =
+      !this.preferDirect2dVideo &&
+      this.isWebGL2 &&
+      this.gl &&
+      !this.gl.isContextLost() &&
+      this.texture &&
+      this.texW === bw &&
+      this.texH === bh;
+
+    let applied = 0;
+    const decodeStartMs =
+      typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (useGl2) {
+      const gl2 = this.gl as unknown as WebGL2RenderingContext;
+      if (batch.moveRects.length > 0 && this.hybridFbo && this.hybridVideoStageTex) {
+        if (!this.hybridMoveReadFbo) {
+          this.hybridMoveReadFbo = gl2.createFramebuffer();
+        }
+        if (this.hybridMoveReadFbo) {
+          if (this.hybridStageW !== bw || this.hybridStageH !== bh) {
+            gl2.bindTexture(gl2.TEXTURE_2D, this.hybridVideoStageTex);
+            gl2.texImage2D(
+              gl2.TEXTURE_2D,
+              0,
+              gl2.RGBA,
+              bw,
+              bh,
+              0,
+              gl2.RGBA,
+              gl2.UNSIGNED_BYTE,
+              null
+            );
+            this.hybridStageW = bw;
+            this.hybridStageH = bh;
+            this.hybridMoveFboBoundW = 0;
+            this.hybridMoveFboBoundH = 0;
+          }
+          gl2.bindFramebuffer(gl2.READ_FRAMEBUFFER, this.hybridFbo);
+          if (this.hybridFboBoundW !== bw || this.hybridFboBoundH !== bh) {
+            gl2.framebufferTexture2D(
+              gl2.READ_FRAMEBUFFER,
+              gl2.COLOR_ATTACHMENT0,
+              gl2.TEXTURE_2D,
+              this.texture,
+              0
+            );
+            this.hybridFboBoundW = bw;
+            this.hybridFboBoundH = bh;
+          }
+          gl2.bindFramebuffer(gl2.DRAW_FRAMEBUFFER, this.hybridMoveReadFbo);
+          if (this.hybridMoveFboBoundW !== bw || this.hybridMoveFboBoundH !== bh) {
+            gl2.framebufferTexture2D(
+              gl2.DRAW_FRAMEBUFFER,
+              gl2.COLOR_ATTACHMENT0,
+              gl2.TEXTURE_2D,
+              this.hybridVideoStageTex,
+              0
+            );
+            this.hybridMoveFboBoundW = bw;
+            this.hybridMoveFboBoundH = bh;
+          }
+          for (const mv of batch.moveRects) {
+            if (
+              mv.width > 0 &&
+              mv.height > 0 &&
+              mv.srcX + mv.width <= bw &&
+              mv.srcY + mv.height <= bh &&
+              mv.dstX + mv.width <= bw &&
+              mv.dstY + mv.height <= bh
+            ) {
+              if (
+                !this.hybridWatermarks.shouldApplyMoveRect(
+                  bw,
+                  bh,
+                  mv.dstX,
+                  mv.dstY,
+                  mv.width,
+                  mv.height,
+                  batch.refFrameSeq
+                )
+              ) {
+                this.hybridDiagStaleDropped++;
+                continue;
+              }
+              // Copy via staging FBO so overlapping 2D scrolls/drags never corrupt source pixels.
+              gl2.blitFramebuffer(
+                mv.srcX,
+                mv.srcY,
+                mv.srcX + mv.width,
+                mv.srcY + mv.height,
+                mv.srcX,
+                mv.srcY,
+                mv.srcX + mv.width,
+                mv.srcY + mv.height,
+                gl2.COLOR_BUFFER_BIT,
+                gl2.NEAREST
+              );
+              gl2.bindFramebuffer(gl2.READ_FRAMEBUFFER, this.hybridMoveReadFbo);
+              gl2.bindFramebuffer(gl2.DRAW_FRAMEBUFFER, this.hybridFbo);
+              gl2.blitFramebuffer(
+                mv.srcX,
+                mv.srcY,
+                mv.srcX + mv.width,
+                mv.srcY + mv.height,
+                mv.dstX,
+                mv.dstY,
+                mv.dstX + mv.width,
+                mv.dstY + mv.height,
+                gl2.COLOR_BUFFER_BIT,
+                gl2.NEAREST
+              );
+              gl2.bindFramebuffer(gl2.READ_FRAMEBUFFER, this.hybridFbo);
+              gl2.bindFramebuffer(gl2.DRAW_FRAMEBUFFER, this.hybridMoveReadFbo);
+              applied++;
+              this.hybridDiagMoveRects++;
+            }
+          }
+          // Discard temporary staging tile contents so TBDR GPUs (Apple Silicon / mobile)
+          // skip flushing hybridVideoStageTex back to unified memory.
+          (
+            gl2 as WebGL2RenderingContext & {
+              invalidateFramebuffer?: (target: number, attachments: number[]) => void;
+            }
+          ).invalidateFramebuffer?.(gl2.DRAW_FRAMEBUFFER, [gl2.COLOR_ATTACHMENT0]);
+          gl2.bindFramebuffer(gl2.READ_FRAMEBUFFER, null);
+          gl2.bindFramebuffer(gl2.DRAW_FRAMEBUFFER, null);
+          gl2.bindFramebuffer(gl2.FRAMEBUFFER, null);
+        }
+      }
+      gl2.activeTexture(gl2.TEXTURE0);
+      gl2.bindTexture(gl2.TEXTURE_2D, this.texture);
+      gl2.pixelStorei(gl2.UNPACK_ALIGNMENT, 1);
+      const validItems: Array<{ gridX: number; gridY: number; payload: Uint8Array }> = [];
+      for (const item of batch.patches) {
+        const x0 = item.gridX * 64;
+        const y0 = item.gridY * 64;
+        if (x0 >= bw || y0 >= bh) continue;
+        if (!this.hybridWatermarks.shouldApplyTile(bw, bh, item.gridX, item.gridY, batch.refFrameSeq)) {
+          this.hybridDiagStaleDropped++;
+          continue;
+        }
+        validItems.push(item);
+      }
+      if (validItems.length >= 2) {
+        validItems.sort((a, b) => a.gridY - b.gridY || a.gridX - b.gridX);
+      }
+      const canGpuScissorFill = Boolean(
+        this.hybridFbo &&
+          typeof gl2.scissor === "function" &&
+          typeof gl2.enable === "function" &&
+          typeof gl2.disable === "function" &&
+          typeof gl2.SCISSOR_TEST === "number"
+      );
+      const canUnpackRowLength = typeof gl2.UNPACK_ROW_LENGTH === "number";
+      let scissorFboActive = false;
+      const enterScissorFbo = (): void => {
+        if (scissorFboActive || !this.hybridFbo) return;
+        gl2.bindFramebuffer(gl2.FRAMEBUFFER, this.hybridFbo);
+        if (this.hybridFboBoundW !== bw || this.hybridFboBoundH !== bh) {
+          gl2.framebufferTexture2D(
+            gl2.FRAMEBUFFER,
+            gl2.COLOR_ATTACHMENT0,
+            gl2.TEXTURE_2D,
+            this.texture,
+            0
+          );
+          this.hybridFboBoundW = bw;
+          this.hybridFboBoundH = bh;
+        }
+        gl2.enable(gl2.SCISSOR_TEST);
+        scissorFboActive = true;
+      };
+      const exitScissorFbo = (): void => {
+        if (!scissorFboActive) return;
+        gl2.disable(gl2.SCISSOR_TEST);
+        gl2.bindFramebuffer(gl2.FRAMEBUFFER, null);
+        gl2.activeTexture(gl2.TEXTURE0);
+        gl2.bindTexture(gl2.TEXTURE_2D, this.texture);
+        scissorFboActive = false;
+      };
+
+      try {
+      let vi = 0;
+      while (vi < validItems.length) {
+        if (canGpuScissorFill) {
+          const solidFirst = tryParseSolidTileFast(validItems[vi].payload);
+          if (solidFirst) {
+            const rowY = validItems[vi].gridY;
+            const runX0 = validItems[vi].gridX * 64;
+            const y0 = rowY * 64;
+            const tw0 = Math.min(solidFirst.width, bw - runX0);
+            const th0 = Math.min(solidFirst.height, bh - y0);
+            if (tw0 > 0 && th0 > 0) {
+              let runEndX = runX0 + tw0;
+              let runCount = 1;
+              while (vi + 1 < validItems.length) {
+                const next = validItems[vi + 1];
+                if (next.gridY !== rowY || next.gridX * 64 !== runEndX) break;
+                const solidNext = tryParseSolidTileFast(next.payload);
+                if (!solidNext) break;
+                if (
+                  solidNext.r !== solidFirst.r ||
+                  solidNext.g !== solidFirst.g ||
+                  solidNext.b !== solidFirst.b ||
+                  solidNext.a !== solidFirst.a
+                ) {
+                  break;
+                }
+                const ntw = Math.min(solidNext.width, bw - runEndX);
+                const nth = Math.min(solidNext.height, bh - y0);
+                if (ntw <= 0 || nth !== th0) break;
+                runEndX += ntw;
+                runCount++;
+                vi++;
+              }
+              enterScissorFbo();
+              gl2.scissor(runX0, y0, runEndX - runX0, th0);
+              gl2.clearColor(
+                solidFirst.r / 255,
+                solidFirst.g / 255,
+                solidFirst.b / 255,
+                solidFirst.a / 255
+              );
+              gl2.clear(gl2.COLOR_BUFFER_BIT);
+              applied += runCount;
+              vi++;
+              continue;
+            }
+          }
+        }
+
+        const start = vi;
+        const rowY = validItems[start].gridY;
+        while (
+          validItems[start].payload.byteLength > 0 &&
+          (validItems[start].payload[0] & 1) !== 0 &&
+          vi + 1 < validItems.length &&
+          validItems[vi + 1].payload.byteLength > 0 &&
+          (validItems[vi + 1].payload[0] & 1) !== 0 &&
+          validItems[vi + 1].gridY === rowY &&
+          validItems[vi + 1].gridX === validItems[vi].gridX + 1 &&
+          !(canGpuScissorFill && tryParseSolidTileFast(validItems[vi + 1].payload) !== null)
+        ) {
+          vi++;
+        }
+        const runLen = vi - start + 1;
+        exitScissorFbo();
+        if (runLen === 1) {
+          const item = validItems[start];
+          const decoded = this.ensureHybridDecoder().decode(item.payload);
+          if (!decoded) {
+            this.tripHybridCircuitBreaker("decode_error");
+            return false;
+          }
+          const x0 = item.gridX * 64;
+          const y0 = item.gridY * 64;
+          const tw = Math.min(decoded.width, bw - x0);
+          const th = Math.min(decoded.height, bh - y0);
+          if (tw === decoded.width && th === decoded.height) {
+            const upload =
+              decoded.rgbaU8 ??
+              new Uint8Array(decoded.rgba.buffer, decoded.rgba.byteOffset, tw * th * 4);
+            gl2.texSubImage2D(gl2.TEXTURE_2D, 0, x0, y0, tw, th, gl2.RGBA, gl2.UNSIGNED_BYTE, upload);
+          } else if (canUnpackRowLength) {
+            const upload =
+              decoded.rgbaU8 ??
+              new Uint8Array(
+                decoded.rgba.buffer,
+                decoded.rgba.byteOffset,
+                decoded.rgba.byteLength
+              );
+            gl2.pixelStorei(gl2.UNPACK_ROW_LENGTH, decoded.width);
+            try {
+              gl2.texSubImage2D(gl2.TEXTURE_2D, 0, x0, y0, tw, th, gl2.RGBA, gl2.UNSIGNED_BYTE, upload);
+            } finally {
+              gl2.pixelStorei(gl2.UNPACK_ROW_LENGTH, 0);
+            }
+          } else {
+            const needed = tw * th * 4;
+            if (!this.hybridStripBuf || this.hybridStripBuf.byteLength < needed) {
+              this.hybridStripBuf = new Uint8Array(Math.max(needed, bw * 64 * 4));
+            }
+            const srcU8 =
+              decoded.rgbaU8 ??
+              new Uint8Array(
+                decoded.rgba.buffer,
+                decoded.rgba.byteOffset,
+                decoded.rgba.byteLength
+              );
+            for (let r = 0; r < th; r++) {
+              const sOff = r * decoded.width * 4;
+              this.hybridStripBuf.set(srcU8.subarray(sOff, sOff + tw * 4), r * tw * 4);
+            }
+            gl2.texSubImage2D(
+              gl2.TEXTURE_2D,
+              0,
+              x0,
+              y0,
+              tw,
+              th,
+              gl2.RGBA,
+              gl2.UNSIGNED_BYTE,
+              this.hybridStripBuf,
+              0
+            );
+          }
+          applied++;
+        } else {
+          const runX0 = validItems[start].gridX * 64;
+          const y0 = rowY * 64;
+          const th = Math.min(64, bh - y0);
+          const runW = Math.min(bw - runX0, runLen * 64);
+          const decoder = this.ensureHybridDecoder();
+          let stripUploaded = false;
+          if (decoder.isWasmAccelerated()) {
+            const stripItems: Array<{ localX: number; payload: Uint8Array }> = [];
+            for (let k = start; k <= vi; k++) {
+              stripItems.push({
+                localX: validItems[k].gridX * 64 - runX0,
+                payload: validItems[k].payload,
+              });
+            }
+            const stripBytes = decoder.decodeStrip(runW, th, stripItems);
+            if (stripBytes && stripBytes.byteLength >= runW * th * 4) {
+              gl2.texSubImage2D(
+                gl2.TEXTURE_2D,
+                0,
+                runX0,
+                y0,
+                runW,
+                th,
+                gl2.RGBA,
+                gl2.UNSIGNED_BYTE,
+                stripBytes,
+                0
+              );
+              applied += runLen;
+              stripUploaded = true;
+            }
+          }
+          if (!stripUploaded) {
+            const maxStripBytes = bw * 64 * 4;
+            if (!this.hybridStripBuf || this.hybridStripBuf.byteLength < maxStripBytes) {
+              this.hybridStripBuf = new Uint8Array(maxStripBytes);
+            }
+            const stripStride = runW * 4;
+            for (let k = start; k <= vi; k++) {
+              const item = validItems[k];
+              const decoded = decoder.decode(item.payload);
+              if (!decoded) {
+                this.tripHybridCircuitBreaker("decode_error");
+                return false;
+              }
+              const localX = item.gridX * 64 - runX0;
+              const tw = Math.min(decoded.width, runW - localX);
+              const cth = Math.min(decoded.height, th);
+              const rowCopyBytes = tw * 4;
+              const srcU8 =
+                decoded.rgbaU8 ??
+                new Uint8Array(
+                  decoded.rgba.buffer,
+                  decoded.rgba.byteOffset,
+                  decoded.rgba.byteLength
+                );
+              for (let r = 0; r < cth; r++) {
+                const sOff = r * decoded.width * 4;
+                const dOff = r * stripStride + localX * 4;
+                this.hybridStripBuf.set(srcU8.subarray(sOff, sOff + rowCopyBytes), dOff);
+              }
+              applied++;
+            }
+            gl2.texSubImage2D(
+              gl2.TEXTURE_2D,
+              0,
+              runX0,
+              y0,
+              runW,
+              th,
+              gl2.RGBA,
+              gl2.UNSIGNED_BYTE,
+              this.hybridStripBuf,
+              0
+            );
+          }
+        }
+        vi++;
+      }
+      } finally {
+        exitScissorFbo();
+      }
+      if (applied > 0) {
+        const decodeMs = Math.max(
+          0,
+          (typeof performance !== "undefined" ? performance.now() : Date.now()) - decodeStartMs
+        );
+        this.hybridTileDecodeEmaMs =
+          this.hybridTileDecodeEmaMs > 0
+            ? this.hybridTileDecodeEmaMs * 0.75 + decodeMs * 0.25
+            : decodeMs;
+        if (decodeMs > this.hybridDiagMaxDecodeMs) {
+          this.hybridDiagMaxDecodeMs = decodeMs;
+        }
+        this.hybridDiagBatches++;
+        this.hybridDiagTilesApplied += validItems.length;
+        if (present) {
+          this.presentHybridCanvas();
+        }
+      }
+      return applied > 0;
+    }
+
+    const offCtx = this.ensureOffscreen2dSurface(bw, bh);
+    const offCanvas = this.offscreen2dCanvas;
+    if (!offCtx || !offCanvas) return false;
+    if (this.offscreen2dDirtyFromMain && this.canvas.width > 0 && this.canvas.height > 0) {
+      try {
+        offCtx.drawImage(this.canvas, 0, 0, this.canvas.width, this.canvas.height, 0, 0, bw, bh);
+      } catch {
+        // ignore transient seed copy failure
+      }
+      this.offscreen2dHasFrame = true;
+      this.offscreen2dDirtyFromMain = false;
+    }
+    for (const mv of batch.moveRects) {
+      if (
+        mv.width > 0 &&
+        mv.height > 0 &&
+        mv.srcX + mv.width <= bw &&
+        mv.srcY + mv.height <= bh &&
+        mv.dstX + mv.width <= bw &&
+        mv.dstY + mv.height <= bh
+      ) {
+        if (
+          !this.hybridWatermarks.shouldApplyMoveRect(
+            bw,
+            bh,
+            mv.dstX,
+            mv.dstY,
+            mv.width,
+            mv.height,
+            batch.refFrameSeq
+          )
+        ) {
+          this.hybridDiagStaleDropped++;
+          continue;
+        }
+        const overlapsAny =
+          mv.srcX < mv.dstX + mv.width &&
+          mv.dstX < mv.srcX + mv.width &&
+          mv.srcY < mv.dstY + mv.height &&
+          mv.dstY < mv.srcY + mv.height;
+        if (overlapsAny && typeof document !== "undefined") {
+          if (!this.hybrid2dMoveScratchCanvas) {
+            this.hybrid2dMoveScratchCanvas = document.createElement("canvas");
+            this.hybrid2dMoveScratchCtx = this.hybrid2dMoveScratchCanvas.getContext("2d");
+          }
+          if (this.hybrid2dMoveScratchCanvas && this.hybrid2dMoveScratchCtx) {
+            if (
+              this.hybrid2dMoveScratchCanvas.width !== mv.width ||
+              this.hybrid2dMoveScratchCanvas.height !== mv.height
+            ) {
+              this.hybrid2dMoveScratchCanvas.width = mv.width;
+              this.hybrid2dMoveScratchCanvas.height = mv.height;
+            }
+            this.hybrid2dMoveScratchCtx.drawImage(
+              offCanvas,
+              mv.srcX,
+              mv.srcY,
+              mv.width,
+              mv.height,
+              0,
+              0,
+              mv.width,
+              mv.height
+            );
+            offCtx.drawImage(
+              this.hybrid2dMoveScratchCanvas,
+              0,
+              0,
+              mv.width,
+              mv.height,
+              mv.dstX,
+              mv.dstY,
+              mv.width,
+              mv.height
+            );
+            applied++;
+            this.hybridDiagMoveRects++;
+            continue;
+          }
+        }
+        offCtx.drawImage(
+          offCanvas,
+          mv.srcX,
+          mv.srcY,
+          mv.width,
+          mv.height,
+          mv.dstX,
+          mv.dstY,
+          mv.width,
+          mv.height
+        );
+        applied++;
+        this.hybridDiagMoveRects++;
+      }
+    }
+    const valid2d: Array<{ gridX: number; gridY: number; payload: Uint8Array }> = [];
+    for (const item of batch.patches) {
+      const x0 = item.gridX * 64;
+      const y0 = item.gridY * 64;
+      if (x0 >= bw || y0 >= bh) continue;
+      if (!this.hybridWatermarks.shouldApplyTile(bw, bh, item.gridX, item.gridY, batch.refFrameSeq)) {
+        this.hybridDiagStaleDropped++;
+        continue;
+      }
+      valid2d.push(item);
+    }
+    if (valid2d.length >= 2) {
+      valid2d.sort((a, b) => a.gridY - b.gridY || a.gridX - b.gridX);
+    }
+    const can2dFillRect = typeof offCtx.fillRect === "function";
+    let vi2d = 0;
+    while (vi2d < valid2d.length) {
+      if (can2dFillRect) {
+        const solidFirst = tryParseSolidTileFast(valid2d[vi2d].payload);
+        if (solidFirst) {
+          const rowY = valid2d[vi2d].gridY;
+          const runX0 = valid2d[vi2d].gridX * 64;
+          const y0 = rowY * 64;
+          const tw0 = Math.min(solidFirst.width, bw - runX0);
+          const th0 = Math.min(solidFirst.height, bh - y0);
+          if (tw0 > 0 && th0 > 0) {
+            let runEndX = runX0 + tw0;
+            let runCount = 1;
+            while (vi2d + 1 < valid2d.length) {
+              const next = valid2d[vi2d + 1];
+              if (next.gridY !== rowY || next.gridX * 64 !== runEndX) break;
+              const solidNext = tryParseSolidTileFast(next.payload);
+              if (!solidNext) break;
+              if (
+                solidNext.r !== solidFirst.r ||
+                solidNext.g !== solidFirst.g ||
+                solidNext.b !== solidFirst.b ||
+                solidNext.a !== solidFirst.a
+              ) {
+                break;
+              }
+              const ntw = Math.min(solidNext.width, bw - runEndX);
+              const nth = Math.min(solidNext.height, bh - y0);
+              if (ntw <= 0 || nth !== th0) break;
+              runEndX += ntw;
+              runCount++;
+              vi2d++;
+            }
+            offCtx.fillStyle =
+              solidFirst.a === 255
+                ? `rgb(${solidFirst.r},${solidFirst.g},${solidFirst.b})`
+                : `rgba(${solidFirst.r},${solidFirst.g},${solidFirst.b},${solidFirst.a / 255})`;
+            offCtx.fillRect(runX0, y0, runEndX - runX0, th0);
+            applied += runCount;
+            vi2d++;
+            continue;
+          }
+        }
+      }
+      const start = vi2d;
+      const rowY = valid2d[start].gridY;
+      while (
+        valid2d[start].payload.byteLength > 0 &&
+        (valid2d[start].payload[0] & 1) !== 0 &&
+        vi2d + 1 < valid2d.length &&
+        valid2d[vi2d + 1].payload.byteLength > 0 &&
+        (valid2d[vi2d + 1].payload[0] & 1) !== 0 &&
+        valid2d[vi2d + 1].gridY === rowY &&
+        valid2d[vi2d + 1].gridX === valid2d[vi2d].gridX + 1 &&
+        !(can2dFillRect && tryParseSolidTileFast(valid2d[vi2d + 1].payload) !== null)
+      ) {
+        vi2d++;
+      }
+      const runLen = vi2d - start + 1;
+      if (runLen === 1) {
+        const item = valid2d[start];
+        const decoded = this.ensureHybridDecoder().decode(item.payload);
+        if (!decoded) {
+          this.tripHybridCircuitBreaker("decode_error");
+          return false;
+        }
+        const x0 = item.gridX * 64;
+        const y0 = item.gridY * 64;
+        if (
+          !this.hybrid2dPatchImageData ||
+          this.hybrid2dPatchImageData.width !== decoded.width ||
+          this.hybrid2dPatchImageData.height !== decoded.height
+        ) {
+          this.hybrid2dPatchImageData = offCtx.createImageData(decoded.width, decoded.height);
+        }
+        this.hybrid2dPatchImageData.data.set(decoded.rgba);
+        const tw = Math.min(decoded.width, bw - x0);
+        const th = Math.min(decoded.height, bh - y0);
+        const stageCtx = this.ensureHybrid2dTileStage(tw, th);
+        if (stageCtx && this.hybrid2dTileStageCanvas) {
+          stageCtx.putImageData(this.hybrid2dPatchImageData, 0, 0, 0, 0, tw, th);
+          offCtx.drawImage(this.hybrid2dTileStageCanvas, 0, 0, tw, th, x0, y0, tw, th);
+        } else {
+          offCtx.putImageData(this.hybrid2dPatchImageData, x0, y0, 0, 0, tw, th);
+        }
+        applied++;
+      } else {
+        const runX0 = valid2d[start].gridX * 64;
+        const y0 = rowY * 64;
+        const th = Math.min(64, bh - y0);
+        const runW = Math.min(bw - runX0, runLen * 64);
+        const decoder2d = this.ensureHybridDecoder();
+        let stripFilled = false;
+        let tightWasmImg: ImageData | null = null;
+        if (decoder2d.isWasmAccelerated()) {
+          const stripItems: Array<{ localX: number; payload: Uint8Array }> = [];
+          for (let k = start; k <= vi2d; k++) {
+            stripItems.push({
+              localX: valid2d[k].gridX * 64 - runX0,
+              payload: valid2d[k].payload,
+            });
+          }
+          const stripBytes = decoder2d.decodeStrip(runW, th, stripItems);
+          if (stripBytes && stripBytes.byteLength >= runW * th * 4) {
+            if (typeof ImageData === "function" && stripBytes.buffer instanceof ArrayBuffer) {
+              tightWasmImg = new ImageData(
+                new Uint8ClampedArray(stripBytes.buffer, stripBytes.byteOffset, runW * th * 4),
+                runW,
+                th
+              );
+            } else {
+              if (
+                !this.hybrid2dStripImageData ||
+                this.hybrid2dStripImageData.width !== bw ||
+                this.hybrid2dStripImageData.height !== 64
+              ) {
+                this.hybrid2dStripImageData = offCtx.createImageData(bw, 64);
+              }
+              const stripData = this.hybrid2dStripImageData.data;
+              const stripStride = bw * 4;
+              if (runW === bw) {
+                stripData.set(stripBytes.subarray(0, runW * th * 4), 0);
+              } else {
+                const rowBytes = runW * 4;
+                for (let r = 0; r < th; r++) {
+                  const sOff = r * rowBytes;
+                  stripData.set(stripBytes.subarray(sOff, sOff + rowBytes), r * stripStride);
+                }
+              }
+            }
+            applied += runLen;
+            stripFilled = true;
+          }
+        }
+        if (tightWasmImg) {
+          const stageCtx = this.ensureHybrid2dTileStage(runW, th);
+          if (stageCtx && this.hybrid2dTileStageCanvas) {
+            stageCtx.putImageData(tightWasmImg, 0, 0);
+            offCtx.drawImage(this.hybrid2dTileStageCanvas, 0, 0, runW, th, runX0, y0, runW, th);
+          } else {
+            offCtx.putImageData(tightWasmImg, runX0, y0);
+          }
+          vi2d++;
+          continue;
+        }
+        if (!stripFilled) {
+          if (
+            !this.hybrid2dStripImageData ||
+            this.hybrid2dStripImageData.width !== bw ||
+            this.hybrid2dStripImageData.height !== 64
+          ) {
+            this.hybrid2dStripImageData = offCtx.createImageData(bw, 64);
+          }
+          const stripData = this.hybrid2dStripImageData.data;
+          const stripStride = bw * 4;
+          for (let k = start; k <= vi2d; k++) {
+            const item = valid2d[k];
+            const decoded = decoder2d.decode(item.payload);
+            if (!decoded) {
+              this.tripHybridCircuitBreaker("decode_error");
+              return false;
+            }
+            const localX = item.gridX * 64 - runX0;
+            const tw = Math.min(decoded.width, runW - localX);
+            const cth = Math.min(decoded.height, th);
+            const rowCopyBytes = tw * 4;
+            for (let r = 0; r < cth; r++) {
+              const sOff = r * decoded.width * 4;
+              const dOff = r * stripStride + localX * 4;
+              stripData.set(decoded.rgba.subarray(sOff, sOff + rowCopyBytes), dOff);
+            }
+            applied++;
+          }
+        }
+        const stageCtx = this.ensureHybrid2dTileStage(runW, th);
+        if (stageCtx && this.hybrid2dTileStageCanvas && this.hybrid2dStripImageData) {
+          stageCtx.putImageData(this.hybrid2dStripImageData, 0, 0, 0, 0, runW, th);
+          offCtx.drawImage(this.hybrid2dTileStageCanvas, 0, 0, runW, th, runX0, y0, runW, th);
+        } else if (this.hybrid2dStripImageData) {
+          offCtx.putImageData(this.hybrid2dStripImageData, runX0, y0, 0, 0, runW, th);
+        }
+      }
+      vi2d++;
+    }
+    if (applied > 0) {
+      const decodeMs = Math.max(
+        0,
+        (typeof performance !== "undefined" ? performance.now() : Date.now()) - decodeStartMs
+      );
+      this.hybridTileDecodeEmaMs =
+        this.hybridTileDecodeEmaMs > 0
+          ? this.hybridTileDecodeEmaMs * 0.75 + decodeMs * 0.25
+          : decodeMs;
+      if (decodeMs > this.hybridDiagMaxDecodeMs) {
+        this.hybridDiagMaxDecodeMs = decodeMs;
+      }
+      this.hybridDiagBatches++;
+      this.hybridDiagTilesApplied += valid2d.length;
+      if (present) {
+        this.presentHybridCanvas();
+      }
+    }
+    return applied > 0;
+  }
+
   public presentAndRetainVideoFrame(
     frame: VideoFrame,
     sharpen = true,
     visibleW?: number,
-    visibleH?: number
+    visibleH?: number,
+    seq?: number,
+    hybridMask?: HybridVideoMaskMeta | null,
+    present = true
   ) {
     try {
-      this.renderVideoFrame(frame, sharpen, visibleW, visibleH);
+      this.renderVideoFrame(frame, sharpen, visibleW, visibleH, seq, hybridMask, present);
     } finally {
       try {
         frame.close();
@@ -1033,7 +2540,10 @@ export class CrispFrameRenderer {
     frame: VideoFrame,
     sharpen = true,
     visibleW?: number,
-    visibleH?: number
+    visibleH?: number,
+    seq = 0,
+    hybridMask?: HybridVideoMaskMeta | null,
+    present = true
   ) {
     this.lastRenderWasDualYuv444 = false;
     const rawW = frame.displayWidth || frame.codedWidth;
@@ -1071,6 +2581,19 @@ export class CrispFrameRenderer {
       !this.program ||
       !this.texture
     ) {
+      if (this.hybridEnabled) {
+        this.drawHybrid2dMaskedFrame(
+          frame,
+          w,
+          h,
+          isPix,
+          needsMacroblockCrop,
+          seq,
+          hybridMask,
+          present
+        );
+        return;
+      }
       this.last2dFrameW = w;
       this.last2dFrameH = h;
       const { targetW, targetH } = this.compute2dBackingSize(w, h, isPix);
@@ -1088,7 +2611,8 @@ export class CrispFrameRenderer {
       if (this.ctx2d) {
         this.ctx2d.imageSmoothingEnabled = !isPix;
         if (!isPix) {
-          this.ctx2d.imageSmoothingQuality = "low";
+          this.ctx2d.imageSmoothingQuality =
+            this.isAndroid || this.isIos ? "medium" : "high";
         }
         if (needsMacroblockCrop) {
           this.ctx2d.drawImage(
@@ -1178,6 +2702,155 @@ export class CrispFrameRenderer {
         uploadSource = this.offscreen2dCanvas;
       }
     }
+    if (this.hybridEnabled && this.isWebGL2 && this.initHybridGlCompositor()) {
+      const gl2 = this.gl as unknown as WebGL2RenderingContext;
+      const canvasChanged =
+        this.hybridCanvasW !== w ||
+        this.hybridCanvasH !== h ||
+        this.texW !== w ||
+        this.texH !== h;
+      const isKf = canvasChanged || !hybridMask || hybridMask.isKeyframe;
+      const fullDirty = Boolean(!isKf && hybridMask && this.isFullGridDirtyMask(w, h, hybridMask));
+      const fullBlit = isKf || fullDirty;
+
+      if (this.texW !== w || this.texH !== h) {
+        gl2.bindTexture(gl2.TEXTURE_2D, this.texture);
+        gl2.texImage2D(gl2.TEXTURE_2D, 0, gl2.RGBA, w, h, 0, gl2.RGBA, gl2.UNSIGNED_BYTE, null);
+        this.texW = w;
+        this.texH = h;
+        this.hybridFboBoundW = 0;
+        this.hybridFboBoundH = 0;
+      }
+      gl2.activeTexture(gl2.TEXTURE0);
+      gl2.bindTexture(gl2.TEXTURE_2D, this.hybridVideoStageTex);
+      try {
+        if (this.hybridStageW === w && this.hybridStageH === h) {
+          gl2.texSubImage2D(gl2.TEXTURE_2D, 0, 0, 0, gl2.RGBA, gl2.UNSIGNED_BYTE, uploadSource);
+        } else {
+          gl2.texImage2D(gl2.TEXTURE_2D, 0, gl2.RGBA, gl2.RGBA, gl2.UNSIGNED_BYTE, uploadSource);
+          this.hybridStageW = w;
+          this.hybridStageH = h;
+          this.hybridMoveFboBoundW = 0;
+          this.hybridMoveFboBoundH = 0;
+        }
+      } catch {
+        this.tripHybridCircuitBreaker("compositor_error");
+        this.drawWebGLQuad(gl, w, h, isPix, sharpen);
+        return;
+      }
+
+      let skipMaskedFbo = false;
+      if (!fullBlit && hybridMask) {
+        const cols = hybridMask.gridCols > 0 ? hybridMask.gridCols : Math.ceil(w / 64);
+        const colsBytes = (cols + 7) >>> 3;
+        const rows = Math.ceil(h / 64);
+        const filteredMask = this.hybridWatermarks.applyAndFilterVideoMask(
+          w,
+          h,
+          seq,
+          false,
+          cols,
+          hybridMask.dirtyTileBitmap
+        );
+        const effectiveMask = filteredMask ?? hybridMask.dirtyTileBitmap;
+        if (colsBytes * rows <= effectiveMask.byteLength) {
+          const maskSlice = effectiveMask.subarray(0, colsBytes * rows);
+          let anyDirty = false;
+          for (let mi = 0; mi < maskSlice.byteLength; mi++) {
+            if (maskSlice[mi] !== 0) {
+              anyDirty = true;
+              break;
+            }
+          }
+          if (!anyDirty) {
+            skipMaskedFbo = true;
+          } else {
+            gl2.activeTexture(gl2.TEXTURE1);
+            gl2.bindTexture(gl2.TEXTURE_2D, this.hybridMaskTex);
+            gl2.pixelStorei(gl2.UNPACK_ALIGNMENT, 1);
+            if (this.hybridMaskColsBytes !== colsBytes || this.hybridMaskRows !== rows) {
+              gl2.texImage2D(
+                gl2.TEXTURE_2D,
+                0,
+                gl2.R8UI,
+                colsBytes,
+                rows,
+                0,
+                gl2.RED_INTEGER,
+                gl2.UNSIGNED_BYTE,
+                maskSlice
+              );
+              this.hybridMaskColsBytes = colsBytes;
+              this.hybridMaskRows = rows;
+            } else {
+              gl2.texSubImage2D(
+                gl2.TEXTURE_2D,
+                0,
+                0,
+                0,
+                colsBytes,
+                rows,
+                gl2.RED_INTEGER,
+                gl2.UNSIGNED_BYTE,
+                maskSlice
+              );
+            }
+          }
+        }
+      } else {
+        this.hybridWatermarks.onVideoFrame(w, h, seq, true, hybridMask?.gridCols, null);
+      }
+
+      if (!skipMaskedFbo) {
+        gl2.bindFramebuffer(gl2.FRAMEBUFFER, this.hybridFbo);
+        if (this.hybridFboBoundW !== w || this.hybridFboBoundH !== h) {
+          gl2.framebufferTexture2D(
+            gl2.FRAMEBUFFER,
+            gl2.COLOR_ATTACHMENT0,
+            gl2.TEXTURE_2D,
+            this.texture,
+            0
+          );
+          if (gl2.checkFramebufferStatus(gl2.FRAMEBUFFER) !== gl2.FRAMEBUFFER_COMPLETE) {
+            gl2.bindFramebuffer(gl2.FRAMEBUFFER, null);
+            this.tripHybridCircuitBreaker("compositor_error");
+            return;
+          }
+          this.hybridFboBoundW = w;
+          this.hybridFboBoundH = h;
+        }
+        gl2.viewport(0, 0, w, h);
+        gl2.useProgram(this.hybridMaskProgram);
+        gl2.activeTexture(gl2.TEXTURE0);
+        gl2.bindTexture(gl2.TEXTURE_2D, this.hybridVideoStageTex);
+        gl2.uniform1i(this.hybridMaskVideoLoc, 0);
+        gl2.activeTexture(gl2.TEXTURE1);
+        gl2.bindTexture(gl2.TEXTURE_2D, this.hybridMaskTex);
+        gl2.uniform1i(this.hybridMaskTexLoc, 1);
+        gl2.uniform2ui(this.hybridMaskScreenPxLoc, w, h);
+        gl2.uniform1ui(this.hybridMaskIsKfLoc, fullBlit ? 1 : 0);
+        if (this.vbo) {
+          gl2.bindBuffer(gl2.ARRAY_BUFFER, this.vbo);
+          gl2.enableVertexAttribArray(0);
+          gl2.vertexAttribPointer(0, 2, gl2.FLOAT, false, 0, 0);
+        }
+        gl2.drawArrays(gl2.TRIANGLE_STRIP, 0, 4);
+        gl2.bindFramebuffer(gl2.FRAMEBUFFER, null);
+      }
+      gl2.activeTexture(gl2.TEXTURE0);
+      gl2.bindTexture(gl2.TEXTURE_2D, this.texture);
+
+      this.hybridCanvasW = w;
+      this.hybridCanvasH = h;
+      if (isKf) {
+        this.hybridDiagKeyframes++;
+      } else {
+        this.hybridDiagMaskedFrames++;
+      }
+      this.drawWebGLQuad(gl, w, h, isPix, sharpen);
+      return;
+    }
+
     try {
       if (this.texW === w && this.texH === h) {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
@@ -1185,6 +2858,8 @@ export class CrispFrameRenderer {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
         this.texW = w;
         this.texH = h;
+        this.hybridFboBoundW = 0;
+        this.hybridFboBoundH = 0;
       }
     } catch {
       // WebKitGTK 2.42–2.46 WebGL1 may reject VideoFrame directly in texImage2D:
@@ -1680,6 +3355,15 @@ export class CrispFrameRenderer {
     this.canvas.removeEventListener("webglcontextrestored", this.onContextRestoredBound, false);
     if (this.gl) {
       if (this.texture) this.gl.deleteTexture(this.texture);
+      if (this.hybridVideoStageTex) this.gl.deleteTexture(this.hybridVideoStageTex);
+      if (this.hybridMaskTex) this.gl.deleteTexture(this.hybridMaskTex);
+      if (this.hybridMaskProgram) this.gl.deleteProgram(this.hybridMaskProgram);
+      if (this.hybridFbo && this.isWebGL2) {
+        (this.gl as unknown as WebGL2RenderingContext).deleteFramebuffer(this.hybridFbo);
+      }
+      if (this.hybridMoveReadFbo && this.isWebGL2) {
+        (this.gl as unknown as WebGL2RenderingContext).deleteFramebuffer(this.hybridMoveReadFbo);
+      }
       if (this.yuvMainYTex) this.gl.deleteTexture(this.yuvMainYTex);
       if (this.yuvMainUvTex) this.gl.deleteTexture(this.yuvMainUvTex);
       if (this.yuvMainVTex) this.gl.deleteTexture(this.yuvMainVTex);
@@ -1703,6 +3387,28 @@ export class CrispFrameRenderer {
     this.yuvAuxVTex = null;
     this.yuvCpuRgbaScratch = null;
     this.yuvWebglRowScratch = null;
+    this.hybridFbo = null;
+    this.hybridMoveReadFbo = null;
+    this.hybridVideoStageTex = null;
+    this.hybridMaskTex = null;
+    this.hybridMaskProgram = null;
+    this.hybridMaskColsBytes = 0;
+    this.hybridMaskRows = 0;
+    this.hybridFboBoundW = 0;
+    this.hybridFboBoundH = 0;
+    this.hybridMoveFboBoundW = 0;
+    this.hybridMoveFboBoundH = 0;
+    this.hybridDecoder?.dispose();
+    this.hybridDecoder = null;
+    this.hybrid2dPatchImageData = null;
+    this.hybridStripBuf = null;
+    this.hybrid2dStripImageData = null;
+    if (this.hybrid2dMoveScratchCanvas) {
+      this.hybrid2dMoveScratchCanvas.width = 0;
+      this.hybrid2dMoveScratchCanvas.height = 0;
+      this.hybrid2dMoveScratchCanvas = null;
+      this.hybrid2dMoveScratchCtx = null;
+    }
     this.vbo = null;
     if (!preserveCanvasPixels) {
       this.canvas.width = 0;

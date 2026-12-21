@@ -4,27 +4,34 @@
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(feature = "cloud")]
 use kuku_proto::{
-    CloudLoginRequest, CloudRegisterRequest, DEFAULT_OFFICIAL_CLOUD_URL, EntitlementPolicy,
-    MeshDeviceRegistration, MeshNodeSummary, OfficialRelayNodeCert, RemoteNodeKind,
-    RemoteTargetSummary, SelfHostedRelayNode,
+    CloudLoginRequest, CloudRegisterRequest, EntitlementPolicy, MeshDeviceRegistration,
+    OfficialRelayNodeCert,
+};
+use kuku_proto::{
+    DEFAULT_OFFICIAL_CLOUD_URL, MeshNodeSummary, RemoteNodeKind, RemoteTargetSummary,
+    SelfHostedRelayNode,
 };
 #[cfg(feature = "role-agent")]
 use kuku_remote::RemoteHostBackend;
+#[cfg(feature = "cloud")]
 use kuku_remote::{
-    CloudClient, OFFICIAL_RELAY_OVERRIDE_ID, PersistedCloudSession, StandbySelfHostedConfig,
-    clear_cloud_session, clear_standby_self_hosted, decode_relay_bundle_code,
-    encode_relay_bundle_code, load_relay_sync_passphrase, normalize_relay_connection_mode,
-    normalize_relay_link_mode, normalize_self_hosted_relay_node, probe_private_node_connection,
-    save_cloud_session, save_relay_sync_passphrase, save_self_hosted_relays,
-    save_standby_self_hosted, spawn_cloud_mesh_agent,
+    CloudClient, PersistedCloudSession, clear_cloud_session, save_cloud_session,
+    spawn_cloud_mesh_agent,
+};
+use kuku_remote::{
+    OFFICIAL_RELAY_OVERRIDE_ID, SelfHostedRelayProbeResult, StandbySelfHostedConfig,
+    decode_relay_bundle_code, encode_relay_bundle_code, load_relay_sync_passphrase,
+    normalize_relay_connection_mode, normalize_relay_link_mode, normalize_self_hosted_relay_node,
+    probe_self_hosted_node, save_relay_sync_passphrase, save_self_hosted_relays,
 };
 
-use crate::{
-    AccountSessionView, AgentHostStatusView, RemoteAppState, active_apk_flavor, current_os_label,
-    save_account,
-};
+#[cfg(any(feature = "cloud", feature = "role-agent"))]
+use crate::active_apk_flavor;
+use crate::{AccountSessionView, AgentHostStatusView, RemoteAppState, current_os_label, save_account};
 
+#[cfg_attr(not(feature = "cloud"), allow(dead_code))]
 type HostRegistrationTuple = (
     u16,
     Vec<String>,
@@ -46,12 +53,12 @@ pub fn persist_account_respecting_trust_mode(
             && (session.trust_mode == "temporary" || session.trust_mode == "piv_portable"))
     {
         if !kuku_remote::portable::is_read_only_portable() {
-            clear_cloud_session(data_dir);
+            crate::cloud_account::clear_persisted_cloud_session(data_dir);
         }
         if !kuku_remote::portable::is_portable_mode() {
             save_account(data_dir, &AccountSessionView::default());
         }
-        kuku_remote::set_active_cloud_lease(session.lease.clone());
+        crate::cloud_account::init_authority_cache_and_lease(data_dir, session.lease.clone());
     } else {
         save_account(data_dir, session);
     }
@@ -60,6 +67,7 @@ pub fn persist_account_respecting_trust_mode(
 /// Defensively restores `kuku_remote::active_cloud_lease()` from `state.account` when empty so
 /// in-memory-only temporary sessions never drift before an outbound KRP handshake.
 pub fn ensure_active_cloud_lease_synced(state: &RemoteAppState) {
+    #[cfg(feature = "cloud")]
     if kuku_remote::active_cloud_lease().is_none()
         && let Ok(acc) = state.account.read()
         && acc.signed_in
@@ -67,18 +75,39 @@ pub fn ensure_active_cloud_lease_synced(state: &RemoteAppState) {
     {
         kuku_remote::set_active_cloud_lease(Some(lease.clone()));
     }
+    #[cfg(not(feature = "cloud"))]
+    let _ = state;
 }
 
 pub fn sync_account_from_cloud_handle(state: &RemoteAppState) -> Option<AccountSessionView> {
-    let (latest_prof, latest_prefs, latest_policy) = {
-        let ch = state.cloud_handle.lock().ok()?;
-        let handle = ch.as_ref()?;
-        (
-            handle.latest_profile(),
-            handle.latest_client_prefs_json(),
-            handle.current_policy(),
-        )
-    };
+    #[cfg(not(feature = "cloud"))]
+    {
+        let _ = state;
+        None
+    }
+    #[cfg(feature = "cloud")]
+    {
+        let (latest_prof, latest_prefs, latest_policy) = {
+            let ch = state.cloud.handle.lock().ok()?;
+            let handle = ch.as_ref()?;
+            (
+                handle.latest_profile(),
+                handle.latest_client_prefs_json(),
+                handle.current_policy(),
+            )
+        };
+        sync_account_from_cloud_handle_parts(state, latest_prof, latest_prefs, latest_policy)
+    }
+}
+
+#[cfg(feature = "cloud")]
+fn sync_account_from_cloud_handle_parts(
+    state: &RemoteAppState,
+    latest_prof: Option<(u64, String, String)>,
+    latest_prefs: Option<String>,
+    latest_policy: EntitlementPolicy,
+) -> Option<AccountSessionView> {
+    let (latest_prof, latest_prefs, latest_policy) = (latest_prof, latest_prefs, latest_policy);
     let mut updated = state.account.read().ok()?.clone();
     if !updated.signed_in {
         return None;
@@ -122,18 +151,22 @@ pub fn sync_account_from_cloud_handle(state: &RemoteAppState) -> Option<AccountS
 
 pub fn get_account_session(state: &RemoteAppState) -> AccountSessionView {
     let _ = sync_account_from_cloud_handle(state);
+    #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
     let mut view = state
         .account
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
-    if let Ok(ch) = state.cloud_handle.lock() {
+    #[cfg(feature = "cloud")]
+    if let Ok(ch) = state.cloud.handle.lock() {
         if let Some(ref handle) = *ch {
             view.cloud_online = handle.is_online();
             view.cloud_error = handle.last_error();
         } else {
             view.cloud_online = false;
-            view.cloud_error = None;
+            if state.is_lan_only_mode() {
+                view.cloud_error = None;
+            }
         }
     }
     view
@@ -155,6 +188,7 @@ pub fn current_node_kind() -> RemoteNodeKind {
     }
 }
 
+#[cfg(feature = "cloud")]
 pub async fn sign_in_pioneer_account(
     email: String,
     password: Option<String>,
@@ -174,6 +208,7 @@ pub async fn sign_in_pioneer_account(
     .await
 }
 
+#[cfg(feature = "cloud")]
 async fn sign_in_pioneer_account_inner(
     email: String,
     password: Option<String>,
@@ -234,17 +269,27 @@ async fn sign_in_pioneer_account_inner(
             })
             .await?
         } else {
-            cli.login(&CloudLoginRequest {
-                email: clean.clone(),
-                password: clean_password,
-                device_id: state.device_id.clone(),
-                device_name,
-                os_platform: current_os_label().to_owned(),
-                node_kind,
-                apk_flavor: Some(active_apk_flavor()),
-                public_key_hex: pk_hex,
-            })
-            .await?
+            match cli
+                .login_mfa(&CloudLoginRequest {
+                    email: clean.clone(),
+                    password: clean_password,
+                    device_id: state.device_id.clone(),
+                    device_name,
+                    os_platform: current_os_label().to_owned(),
+                    node_kind,
+                    apk_flavor: Some(active_apk_flavor()),
+                    public_key_hex: pk_hex,
+                })
+                .await?
+            {
+                kuku_proto::cloud::CloudLoginOrMfaResponse::Authenticated(login_res) => *login_res,
+                kuku_proto::cloud::CloudLoginOrMfaResponse::MfaRequired(challenge) => {
+                    return Err(format!(
+                        "MFA_REQUIRED:{}",
+                        serde_json::to_string(&challenge).unwrap_or_default()
+                    ));
+                }
+            }
         };
 
         if kuku_remote::portable::is_portable_mode() {
@@ -354,16 +399,22 @@ async fn sign_in_pioneer_account_inner(
             targets,
             ext: kuku_proto::KrpExtBag::new(),
         };
-        let handle = spawn_cloud_mesh_agent(
-            url.clone(),
-            res.access_token.clone(),
-            reg,
-            res.policy.clone(),
-            host_backend,
-        );
-        let initial_online = handle.is_online();
-        let initial_err = handle.last_error();
-        state.replace_cloud_handle(Some(handle));
+        let (initial_online, initial_err) = if !state.is_lan_only_mode() {
+            let handle = spawn_cloud_mesh_agent(
+                url.clone(),
+                res.access_token.clone(),
+                reg,
+                res.policy.clone(),
+                host_backend,
+            );
+            let on = handle.is_online();
+            let err = handle.last_error();
+            state.replace_cloud_handle(Some(handle));
+            (on, err)
+        } else {
+            state.replace_cloud_handle(None);
+            (false, None)
+        };
 
         AccountSessionView {
             signed_in: true,
@@ -424,6 +475,7 @@ async fn sign_in_pioneer_account_inner(
     Ok(session)
 }
 
+#[cfg(feature = "cloud")]
 pub fn activate_logged_in_session(
     state: &RemoteAppState,
     res: kuku_proto::CloudLoginResponse,
@@ -513,7 +565,7 @@ pub fn activate_logged_in_session(
         )))]
         let (krp_port, lan_addrs, targets, host_backend): HostRegistrationTuple = (0, Vec::new(), Vec::new(), None);
 
-        if !res.access_token.is_empty() {
+        if !res.access_token.is_empty() && !state.is_lan_only_mode() {
             let (wol_enabled, wol_macs, wol_broadcast_addrs) = {
                 #[cfg(feature = "role-agent")]
                 {
@@ -597,9 +649,16 @@ pub fn activate_logged_in_session(
 }
 
 pub fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> AccountSessionView {
-    state.replace_cloud_handle(None);
+    state.shutdown_cloud();
+    if let Ok(mut ch) = state.mobile_host_antifraud_challenge.lock() {
+        *ch = None;
+    }
     #[cfg(feature = "role-agent")]
     {
+        if crate::agent_host::is_mobile_self_account_only_enforced(&state.data_dir) {
+            state.agent_backend.mark_hosting_remembered(false);
+        }
+        state.agent_backend.clear_mobile_antifraud_ack();
         state.agent_backend.set_bound_user_id(None);
         state.agent_backend.emergency_stop(reason);
     }
@@ -610,6 +669,16 @@ pub fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> AccountSess
             cli.disconnect();
         }
     }
+    #[cfg(feature = "ssh-fallback")]
+    state.ssh_sessions.close_all_sessions();
+    if let Ok(mut ssh_cfgs) = state.cloud_ssh_fallbacks.write() {
+        for cfg in ssh_cfgs.values_mut() {
+            cfg.zeroize_secrets();
+        }
+        ssh_cfgs.clear();
+    }
+    crate::piv_auth::clear_sync_dek_on_sign_out(state);
+    crate::ssh_fallback::clear_trusted_sync_dek_cache(&state.data_dir);
     state.port_mapping.on_all_hosts_disconnected();
     if let Ok(mut ws) = state.active_window_streams.lock() {
         ws.clear();
@@ -629,16 +698,18 @@ pub fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> AccountSess
     #[cfg(target_os = "linux")]
     crate::linux_service::clear_linux_system_host_cloud_session(&state.data_dir);
     let _ = std::fs::remove_file(state.data_dir.join("mesh_peers_cache.json"));
-    clear_cloud_session(&state.data_dir);
+    crate::cloud_account::clear_persisted_cloud_session(&state.data_dir);
     let fresh = AccountSessionView::default();
     if let Ok(mut g) = state.account.write() {
         *g = fresh.clone();
     }
     save_account(&state.data_dir, &fresh);
+    crate::ssh_fallback::emit_ssh_fallbacks_updated(state);
     reconfigure_private_cloud_standby(state);
     fresh
 }
 
+#[cfg(feature = "cloud")]
 fn snapshot_logout_credentials(
     state: &RemoteAppState,
 ) -> Option<(String, String, Option<String>, String)> {
@@ -670,12 +741,14 @@ fn snapshot_logout_credentials(
 pub async fn sign_out_account(
     state: &RemoteAppState,
 ) -> Result<AccountSessionView, String> {
+    #[cfg(feature = "cloud")]
     let creds = snapshot_logout_credentials(state);
     let signed_out = force_sign_out_state(state, "account_signed_out");
     state.ui_port().emit_json(
         "account-remotely-signed-out",
         serde_json::json!({ "by": "local_user" }),
     );
+    #[cfg(feature = "cloud")]
     if let Some((url, tok, rtok, did)) = creds {
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -693,8 +766,10 @@ pub fn expire_temporary_session(state: &RemoteAppState) -> AccountSessionView {
         .map(|a| a.trust_mode == "temporary")
         .unwrap_or(false);
     if is_temp {
+        #[cfg(feature = "cloud")]
         let creds = snapshot_logout_credentials(state);
         let reset = force_sign_out_state(state, "temporary_session_expired");
+        #[cfg(feature = "cloud")]
         if let Some((url, tok, rtok, did)) = creds {
             crate::spawn_bg(async move {
                 let _ = tokio::time::timeout(
@@ -710,6 +785,7 @@ pub fn expire_temporary_session(state: &RemoteAppState) -> AccountSessionView {
     }
 }
 
+#[cfg(feature = "cloud")]
 pub async fn start_desktop_qr_login(
     cloud_url: Option<String>,
     state: &RemoteAppState,
@@ -717,6 +793,7 @@ pub async fn start_desktop_qr_login(
     crate::qr_login::start_desktop_qr_challenge(state, cloud_url).await
 }
 
+#[cfg(feature = "cloud")]
 pub async fn list_control_oauth_providers(
     cloud_url: Option<String>,
     state: &RemoteAppState,
@@ -724,6 +801,7 @@ pub async fn list_control_oauth_providers(
     crate::app_sso::list_oauth_providers(state, cloud_url).await
 }
 
+#[cfg(feature = "cloud")]
 pub async fn start_control_app_sso_login(
     provider_hint: Option<String>,
     cloud_url: Option<String>,
@@ -739,6 +817,7 @@ pub async fn start_control_app_sso_login(
     .await
 }
 
+#[cfg(feature = "cloud")]
 pub async fn poll_control_app_sso_login(
     ticket_id: String,
     state: &RemoteAppState,
@@ -746,10 +825,12 @@ pub async fn poll_control_app_sso_login(
     Box::pin(crate::app_sso::poll_app_sso_flow(state, &ticket_id)).await
 }
 
+#[cfg(feature = "cloud")]
 pub fn cancel_control_app_sso_login() {
     crate::app_sso::cancel_app_sso_flow();
 }
 
+#[cfg(feature = "cloud")]
 fn snapshot_oauth_cloud_credentials(state: &RemoteAppState) -> (Option<String>, Option<String>) {
     let (mut url, mut tok) = state
         .account
@@ -770,6 +851,7 @@ fn snapshot_oauth_cloud_credentials(state: &RemoteAppState) -> (Option<String>, 
     (url, tok)
 }
 
+#[cfg(feature = "cloud")]
 pub async fn list_my_oauth_identities(
     state: &RemoteAppState,
 ) -> Result<crate::app_sso::OAuthIdentitiesSnapshot, String> {
@@ -782,6 +864,7 @@ pub async fn list_my_oauth_identities(
     .await
 }
 
+#[cfg(feature = "cloud")]
 pub async fn start_oauth_bind_flow(
     provider_code: String,
     state: &RemoteAppState,
@@ -797,6 +880,7 @@ pub async fn start_oauth_bind_flow(
     .await
 }
 
+#[cfg(feature = "cloud")]
 pub async fn poll_oauth_bind_status(
     bind_state: String,
     state: &RemoteAppState,
@@ -810,6 +894,7 @@ pub async fn poll_oauth_bind_status(
     .await
 }
 
+#[cfg(feature = "cloud")]
 pub async fn unbind_oauth_provider(
     provider_code: String,
     state: &RemoteAppState,
@@ -830,8 +915,12 @@ pub fn parse_stream_quality_preset_arg(
     let (parsed, implied_height) = match preset.trim().to_ascii_lowercase().as_str() {
         "original" | "lossless" | "native" => (kuku_proto::StreamQualityPreset::Original, None),
         "p4k" => (kuku_proto::StreamQualityPreset::Ultra, Some(2160)),
+        "p3k" | "3k" => (kuku_proto::StreamQualityPreset::Ultra, Some(1800)),
         "p2k" => (kuku_proto::StreamQualityPreset::Ultra, Some(1440)),
         "ultra" => (kuku_proto::StreamQualityPreset::Ultra, None),
+        "p15k" | "p1_5k" | "1.5k" | "15k" => {
+            (kuku_proto::StreamQualityPreset::Balanced, Some(1260))
+        }
         "p1080" | "balanced" => (kuku_proto::StreamQualityPreset::Balanced, Some(1080)),
         "p720" | "smooth" | "low" | "ultra_low" => {
             (kuku_proto::StreamQualityPreset::Smooth, Some(720))
@@ -855,12 +944,172 @@ pub async fn set_remote_stream_quality(
     bitrate_kbps: Option<u32>,
     dynamic_fps: Option<bool>,
     yuv444: Option<bool>,
+    data_saver: Option<bool>,
+    state: &RemoteAppState,
+) -> Result<(), String> {
+    set_remote_stream_quality_with_codec(
+        host_id,
+        target_id,
+        preset,
+        max_fps,
+        max_height_px,
+        bitrate_kbps,
+        dynamic_fps,
+        yuv444,
+        data_saver,
+        None,
+        state,
+    )
+    .await
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HybridGfxModeStatusView {
+    pub active_pipeline: String,
+    pub fallback_reason: Option<String>,
+}
+
+fn hybrid_pipeline_wire_name(mode: kuku_proto::HybridGfxPipelineMode) -> &'static str {
+    match mode {
+        kuku_proto::HybridGfxPipelineMode::ClassicVideo => "classic_video",
+        kuku_proto::HybridGfxPipelineMode::HybridGfxV1 => "hybrid_gfx_v1",
+        kuku_proto::HybridGfxPipelineMode::PureTileLite => "pure_tile_lite",
+    }
+}
+
+fn hybrid_fallback_wire_name(reason: kuku_proto::HybridGfxFallbackReason) -> &'static str {
+    match reason {
+        kuku_proto::HybridGfxFallbackReason::UserOff => "user_off",
+        kuku_proto::HybridGfxFallbackReason::DecodeError => "decode_error",
+        kuku_proto::HybridGfxFallbackReason::CompositorError => "compositor_error",
+        kuku_proto::HybridGfxFallbackReason::CpuOverload => "cpu_overload",
+        kuku_proto::HybridGfxFallbackReason::MemoryPressure => "memory_pressure",
+        kuku_proto::HybridGfxFallbackReason::PrivacyBlackout => "privacy_blackout",
+        kuku_proto::HybridGfxFallbackReason::HostPolicyDisabled => "host_policy_disabled",
+        kuku_proto::HybridGfxFallbackReason::Unsupported => "unsupported",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn set_remote_hybrid_gfx_mode(
+    host_id: &str,
+    target_id: &str,
+    stream_slot: Option<u16>,
+    enable_hybrid: bool,
+    request_idr: bool,
+    max_patch_kbps: Option<u32>,
+    allow_pure_tile_lite: bool,
+    state: &RemoteAppState,
+) -> Result<HybridGfxModeStatusView, String> {
+    let client = crate::get_client(state, host_id)?;
+    let (mode, reason) = client
+        .set_hybrid_gfx_mode(
+            target_id,
+            stream_slot,
+            enable_hybrid,
+            request_idr,
+            max_patch_kbps,
+            allow_pure_tile_lite,
+        )
+        .await?;
+    Ok(HybridGfxModeStatusView {
+        active_pipeline: hybrid_pipeline_wire_name(mode).to_owned(),
+        fallback_reason: reason.map(|r| hybrid_fallback_wire_name(r).to_owned()),
+    })
+}
+
+pub fn get_host_hybrid_gfx_policy(state: &RemoteAppState) -> bool {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.allow_host_hybrid_gfx()
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        kuku_remote::gfx_hybrid::host_allows_hybrid_gfx()
+    }
+}
+
+pub fn set_host_hybrid_gfx_policy(allow: bool, state: &RemoteAppState) -> bool {
+    #[cfg(feature = "role-agent")]
+    {
+        let val = state.agent_backend.set_allow_host_hybrid_gfx(allow);
+        sync_cloud_mesh_registration_inner(state);
+        val
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        kuku_remote::gfx_hybrid::set_host_allows_hybrid_gfx(allow)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WallThumbnailCaptureResult {
+    pub unchanged: bool,
+    pub data_url: Option<String>,
+    pub dhash_hex: Option<String>,
+}
+
+/// Captures a screen-wall thumbnail only when its perceptual `dhash64` differs from
+/// `known_dhash_hex` (16-char lowercase hex string so JS 53-bit `Number` never truncates it).
+pub async fn capture_target_thumbnail_if_changed(
+    host_id: &str,
+    target_id: &str,
+    max_width: u32,
+    known_dhash_hex: Option<String>,
+    state: &RemoteAppState,
+) -> Result<WallThumbnailCaptureResult, String> {
+    let client = crate::get_client(state, host_id)?;
+    let known = known_dhash_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| u64::from_str_radix(s, 16).ok());
+    let snap = client
+        .capture_snapshot_png_if_changed(target_id, max_width, known)
+        .await?;
+    let dhash_hex = snap.dhash64.map(|v| format!("{v:016x}"));
+    if snap.png_base64.is_empty() && known.is_some() && snap.dhash64 == known {
+        return Ok(WallThumbnailCaptureResult {
+            unchanged: true,
+            data_url: None,
+            dhash_hex,
+        });
+    }
+    let data_url = if snap.png_base64.is_empty() {
+        None
+    } else if snap.png_base64.starts_with("data:") {
+        Some(snap.png_base64)
+    } else {
+        Some(format!("data:image/png;base64,{}", snap.png_base64))
+    };
+    Ok(WallThumbnailCaptureResult {
+        unchanged: false,
+        data_url,
+        dhash_hex,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn set_remote_stream_quality_with_codec(
+    host_id: &str,
+    target_id: &str,
+    preset: &str,
+    max_fps: Option<u32>,
+    max_height_px: Option<u32>,
+    bitrate_kbps: Option<u32>,
+    dynamic_fps: Option<bool>,
+    yuv444: Option<bool>,
+    data_saver: Option<bool>,
+    preferred_codec: Option<&str>,
     state: &RemoteAppState,
 ) -> Result<(), String> {
     let client = crate::get_client(state, host_id)?;
     let (parsed, eff_height) = parse_stream_quality_preset_arg(preset, max_height_px);
+    let pref = preferred_codec.map(kuku_proto::PreferredVideoCodec::parse_lossy);
     client
-        .set_stream_quality_full(
+        .set_stream_quality_with_codec(
             target_id,
             parsed,
             max_fps,
@@ -868,10 +1117,13 @@ pub async fn set_remote_stream_quality(
             bitrate_kbps,
             dynamic_fps,
             yuv444,
+            data_saver,
+            pref,
         )
         .await
 }
 
+#[cfg(feature = "cloud")]
 pub async fn poll_desktop_qr_login(
     qr_id: String,
     state: &RemoteAppState,
@@ -880,12 +1132,31 @@ pub async fn poll_desktop_qr_login(
 }
 
 pub fn live_cloud_mesh_nodes_snapshot(state: &RemoteAppState) -> Option<Vec<MeshNodeSummary>> {
-    let guard = state.cloud_handle.lock().ok()?;
-    let handle = guard.as_ref()?;
-    let (cur_rev, nodes) = handle.latest_nodes();
-    (cur_rev > 0).then_some(nodes)
+    #[cfg(not(feature = "cloud"))]
+    {
+        let _ = state;
+        None
+    }
+    #[cfg(feature = "cloud")]
+    {
+        let guard = state.cloud.handle.lock().ok()?;
+        let handle = guard.as_ref()?;
+        let (cur_rev, nodes) = handle.latest_nodes();
+        (cur_rev > 0).then_some(nodes)
+    }
 }
 
+pub fn load_cached_mesh_peers(state: &RemoteAppState) -> Vec<MeshNodeSummary> {
+    if kuku_remote::portable::is_portable_mode() || kuku_remote::portable::is_read_only_portable() {
+        return Vec::new();
+    }
+    std::fs::read(state.data_dir.join("mesh_peers_cache.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<MeshNodeSummary>>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "cloud")]
 pub async fn list_cloud_mesh_nodes(state: &RemoteAppState) -> Result<Vec<MeshNodeSummary>, String> {
     let (url_opt, token_opt) = state
         .account
@@ -895,8 +1166,26 @@ pub async fn list_cloud_mesh_nodes(state: &RemoteAppState) -> Result<Vec<MeshNod
     let (Some(url), Some(tok)) = (url_opt, token_opt) else {
         return Ok(Vec::new());
     };
-    let nodes = match CloudClient::new(&url).list_nodes(&tok).await {
-        Ok(nodes) => nodes,
+    let mut nodes_res = CloudClient::new(&url).list_nodes(&tok).await;
+    if let Err(ref err) = nodes_res
+        && (err.contains("401")
+            || err.contains("Unauthorized")
+            || err.contains("invalid or expired user token"))
+        && let Ok(refreshed) = refresh_cloud_session(state).await
+        && let Some(new_tok) = refreshed
+            .access_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        nodes_res = CloudClient::new(&url).list_nodes(new_tok).await;
+    }
+    let nodes = match nodes_res {
+        Ok(nodes) => {
+            if let Ok(mut acc) = state.account.write() {
+                acc.cloud_error = None;
+            }
+            nodes
+        }
         Err(err) => {
             if let Some(live_nodes) = live_cloud_mesh_nodes_snapshot(state) {
                 kuku_proto::record_diag(
@@ -908,6 +1197,12 @@ pub async fn list_cloud_mesh_nodes(state: &RemoteAppState) -> Result<Vec<MeshNod
                     ),
                 );
                 return Ok(live_nodes);
+            }
+            if !state.is_lan_only_mode()
+                && let Ok(mut acc) = state.account.write()
+                && acc.cloud_error.is_none()
+            {
+                acc.cloud_error = Some(err.clone());
             }
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Warn,
@@ -926,10 +1221,12 @@ pub async fn list_cloud_mesh_nodes(state: &RemoteAppState) -> Result<Vec<MeshNod
     Ok(nodes)
 }
 
+#[cfg(feature = "cloud")]
 pub async fn refresh_cloud_policy(state: &RemoteAppState) -> Result<AccountSessionView, String> {
     Box::pin(refresh_cloud_policy_inner(state)).await
 }
 
+#[cfg(feature = "cloud")]
 async fn refresh_cloud_policy_inner(
     state: &RemoteAppState,
 ) -> Result<AccountSessionView, String> {
@@ -977,15 +1274,68 @@ async fn refresh_cloud_policy_inner(
     Ok(updated)
 }
 
+#[cfg(feature = "cloud")]
+pub const PROACTIVE_SESSION_REFRESH_LEAD_MS: u64 = 36 * 60 * 60 * 1000;
+#[cfg(feature = "cloud")]
+pub const BACKGROUND_SESSION_REFRESH_COOLDOWN_MS: u64 = 5 * 60 * 1000;
+#[cfg(feature = "cloud")]
+pub const EXPIRED_SESSION_REFRESH_COOLDOWN_MS: u64 = 30 * 1000;
+
+#[cfg(feature = "cloud")]
+pub fn is_permanent_refresh_rejection(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("invalid refresh token")
+        || lower.contains("refresh token expired")
+        || lower.contains("refresh token device mismatch")
+        || lower.contains("device not registered or revoked")
+        || lower.contains("user not found")
+        || lower.contains("cannot refresh")
+        || lower.contains("no cloud refresh token available")
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Debug, Clone)]
+pub enum CloudSessionHealthAction {
+    Unchanged,
+    Refreshed(AccountSessionView),
+    SignedOut(AccountSessionView),
+    TransientFailure(String),
+}
+
+#[cfg(feature = "cloud")]
 pub async fn refresh_cloud_session(
     state: &RemoteAppState,
 ) -> Result<AccountSessionView, String> {
     Box::pin(refresh_cloud_session_inner(state)).await
 }
 
+#[cfg(feature = "cloud")]
 async fn refresh_cloud_session_inner(
     state: &RemoteAppState,
 ) -> Result<AccountSessionView, String> {
+    let prev_access_token = state
+        .account
+        .read()
+        .ok()
+        .and_then(|a| a.access_token.clone())
+        .filter(|s| !s.trim().is_empty());
+    let _refresh_guard = state.cloud.refresh_lock.lock().await;
+    if let Some(ref prev_tok) = prev_access_token
+        && let Ok(cur) = state.account.read()
+        && cur.signed_in
+        && cur
+            .access_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty() && t != prev_tok)
+        && cur.lease.as_ref().is_some_and(|l| {
+            l.expires_at_ms
+                > kuku_remote::now_epoch_ms().saturating_add(PROACTIVE_SESSION_REFRESH_LEAD_MS)
+        })
+    {
+        return Ok(cur.clone());
+    }
     let (url_opt, refresh_opt) = state
         .account
         .read()
@@ -1053,6 +1403,153 @@ async fn refresh_cloud_session_inner(
     Ok(view)
 }
 
+#[cfg(feature = "cloud")]
+fn session_maintenance_inputs(state: &RemoteAppState) -> (bool, bool) {
+    state
+        .cloud
+        .handle
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .map(|h| (h.is_remote_signout(), h.is_auth_expired()))
+        })
+        .unwrap_or((false, false))
+}
+
+#[cfg(feature = "cloud")]
+fn is_trusted_refreshable_account(acc: &AccountSessionView) -> bool {
+    acc.trust_mode != "temporary"
+        && acc.trust_mode != "piv_portable"
+        && !kuku_remote::portable::is_portable_mode()
+        && acc
+            .cloud_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        && acc
+            .refresh_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+}
+
+#[cfg(feature = "cloud")]
+pub fn cloud_session_needs_maintenance(state: &RemoteAppState) -> bool {
+    let (remote_signout, auth_expired) = session_maintenance_inputs(state);
+    if remote_signout {
+        return true;
+    }
+    let now = kuku_remote::now_epoch_ms();
+    let last_attempt = state
+        .cloud
+        .last_refresh_attempt_ms
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
+    let refreshable = is_trusted_refreshable_account(&acc);
+    if auth_expired {
+        if !refreshable {
+            return true;
+        }
+        return now.saturating_sub(last_attempt) >= EXPIRED_SESSION_REFRESH_COOLDOWN_MS;
+    }
+    if state.is_lan_only_mode() || !refreshable {
+        return false;
+    }
+    if !acc.signed_in {
+        return now.saturating_sub(last_attempt) >= EXPIRED_SESSION_REFRESH_COOLDOWN_MS;
+    }
+    if acc.lease.as_ref().is_some_and(|l| {
+        l.expires_at_ms <= now.saturating_add(PROACTIVE_SESSION_REFRESH_LEAD_MS)
+    }) {
+        return now.saturating_sub(last_attempt) >= BACKGROUND_SESSION_REFRESH_COOLDOWN_MS;
+    }
+    false
+}
+
+#[cfg(feature = "cloud")]
+pub async fn maintain_cloud_session_health(state: &RemoteAppState) -> CloudSessionHealthAction {
+    let (remote_signout, auth_expired) = session_maintenance_inputs(state);
+    if remote_signout {
+        let signed_out = force_sign_out_state(state, "cloud_remote_signout");
+        return CloudSessionHealthAction::SignedOut(signed_out);
+    }
+    let now = kuku_remote::now_epoch_ms();
+    let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
+    let refreshable = is_trusted_refreshable_account(&acc);
+
+    if auth_expired {
+        if !refreshable {
+            let signed_out = force_sign_out_state(state, "cloud_auth_expired");
+            return CloudSessionHealthAction::SignedOut(signed_out);
+        }
+        state
+            .cloud
+            .last_refresh_attempt_ms
+            .store(now, std::sync::atomic::Ordering::SeqCst);
+        return match refresh_cloud_session(state).await {
+            Ok(refreshed) => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "cloud.auth",
+                    "recovered expired access_token via refresh_cloud_session",
+                );
+                CloudSessionHealthAction::Refreshed(refreshed)
+            }
+            Err(err) => {
+                if is_permanent_refresh_rejection(&err) {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "cloud.auth",
+                        &format!("refresh_cloud_session permanently rejected: {err}"),
+                    );
+                    let signed_out = force_sign_out_state(state, "cloud_refresh_rejected");
+                    CloudSessionHealthAction::SignedOut(signed_out)
+                } else {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "cloud.auth",
+                        &format!("transient refresh_cloud_session failure after auth_expired (credentials preserved): {err}"),
+                    );
+                    CloudSessionHealthAction::TransientFailure(err)
+                }
+            }
+        };
+    }
+
+    if state.is_lan_only_mode() || !refreshable {
+        return CloudSessionHealthAction::Unchanged;
+    }
+    let due_for_proactive_renew = !acc.signed_in
+        || acc.lease.as_ref().is_some_and(|l| {
+            l.expires_at_ms <= now.saturating_add(PROACTIVE_SESSION_REFRESH_LEAD_MS)
+        });
+    if !due_for_proactive_renew {
+        return CloudSessionHealthAction::Unchanged;
+    }
+
+    state
+        .cloud
+        .last_refresh_attempt_ms
+        .store(now, std::sync::atomic::Ordering::SeqCst);
+    match refresh_cloud_session(state).await {
+        Ok(refreshed) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "cloud.auth",
+                "proactively refreshed cloud session",
+            );
+            CloudSessionHealthAction::Refreshed(refreshed)
+        }
+        Err(err) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "cloud.auth",
+                &format!("proactive refresh_cloud_session failed (session preserved): {err}"),
+            );
+            CloudSessionHealthAction::TransientFailure(err)
+        }
+    }
+}
+
 
 /// Concurrently probes relay endpoints `(id, ws_url)` via `kuku_remote::measure_relay_rtt_ms`
 /// and returns `(id, Option<rtt_ms>)` pairs with bounded concurrency.
@@ -1097,6 +1594,7 @@ pub async fn probe_relay_nodes_rtt(endpoints: Vec<(String, String)>) -> Vec<(Str
     results
 }
 
+#[cfg(feature = "cloud")]
 pub async fn list_official_relay_nodes(
     state: &RemoteAppState,
 ) -> Result<Vec<OfficialRelayNodeCert>, String> {
@@ -1150,8 +1648,22 @@ pub fn upsert_bookmark(
             .write()
             .map_err(|_| "bookmarks lock poisoned".to_owned())?;
         if let Some(existing) = g.iter_mut().find(|b| b.host_id == bookmark.host_id) {
+            let mut combined = existing.endpoints.clone();
+            combined.extend(bookmark.endpoints.iter().cloned());
+            bookmark.endpoints = kuku_remote::vault::merge_bookmark_endpoints(
+                &combined,
+                &bookmark.addr,
+                &[],
+                now_ms,
+            );
             *existing = bookmark;
         } else {
+            bookmark.endpoints = kuku_remote::vault::merge_bookmark_endpoints(
+                &bookmark.endpoints,
+                &bookmark.addr,
+                &[],
+                now_ms,
+            );
             g.push(bookmark);
         }
         g.clone()
@@ -1163,8 +1675,8 @@ pub fn upsert_bookmark(
 
 /// Records or updates a saved bookmark upon a successful connection, deduplicating ONLY by
 /// `host_id` (never evicting unrelated hosts when DHCP `addr` collides), preserving existing
-/// non-empty `security_pin`, `host_identity_pubkey_hex`, and `peer_code` when omitted, and
-/// persisting `updated_at_ms` + `peer_code` to disk.
+/// non-empty `security_pin`, `host_identity_pubkey_hex`, `peer_code`, and `endpoints`, and
+/// persisting `updated_at_ms` + `peer_code` + `endpoints` to disk.
 pub fn record_connected_host_bookmark(
     state: &RemoteAppState,
     host_id: &str,
@@ -1173,6 +1685,31 @@ pub fn record_connected_host_bookmark(
     peer_code: Option<&str>,
     security_pin: Option<&str>,
     host_identity_pubkey_hex: Option<&str>,
+) -> Vec<crate::SavedHostBookmark> {
+    record_connected_host_bookmark_with_candidates(
+        state,
+        host_id,
+        host_name,
+        addr,
+        peer_code,
+        security_pin,
+        host_identity_pubkey_hex,
+        &[],
+    )
+}
+
+/// Like [`record_connected_host_bookmark`], also merging `extra_candidate_addrs` (such as
+/// `Welcome.candidate_addrs` or discovered LAN/Tailscale endpoints) into `SavedHostBookmark.endpoints`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_connected_host_bookmark_with_candidates(
+    state: &RemoteAppState,
+    host_id: &str,
+    host_name: &str,
+    addr: &str,
+    peer_code: Option<&str>,
+    security_pin: Option<&str>,
+    host_identity_pubkey_hex: Option<&str>,
+    extra_candidate_addrs: &[String],
 ) -> Vec<crate::SavedHostBookmark> {
     let clean_hid = host_id.trim();
     if clean_hid.is_empty() {
@@ -1234,6 +1771,16 @@ pub fn record_connected_host_bookmark(
                     .map(|c| kuku_proto::normalize_peer_code(&c))
                     .filter(|c| !c.is_empty())
             });
+            let existing_endpoints = existing
+                .as_ref()
+                .map(|b| b.endpoints.as_slice())
+                .unwrap_or(&[]);
+            let merged_endpoints = kuku_remote::vault::merge_bookmark_endpoints(
+                existing_endpoints,
+                &resolved_addr,
+                extra_candidate_addrs,
+                now_ms,
+            );
             let mut updated = crate::SavedHostBookmark {
                 host_id: clean_hid.to_owned(),
                 host_name: resolved_name,
@@ -1242,6 +1789,7 @@ pub fn record_connected_host_bookmark(
                 host_identity_pubkey_hex: resolved_pk,
                 peer_code: resolved_code,
                 updated_at_ms: now_ms,
+                endpoints: merged_endpoints,
             };
             kuku_remote::vault::backfill_saved_host_bookmark_peer_code(&mut updated);
 
@@ -1263,6 +1811,398 @@ pub fn record_connected_host_bookmark(
     list
 }
 
+/// Adds and/or removes explicit endpoint addresses on a host bookmark (`host_id`),
+/// validating addresses with default port `:17582`, upserting an entry when adding
+/// to a non-bookmarked cloud/discovered `host_id`, and persisting `hosts.json`.
+pub fn update_saved_host_endpoints_inner(
+    host_id: &str,
+    add_addr: Option<&str>,
+    remove_addr: Option<&str>,
+    host_name: Option<&str>,
+    state: &RemoteAppState,
+) -> Result<Vec<crate::SavedHostBookmark>, String> {
+    let clean_hid = host_id.trim();
+    if clean_hid.is_empty() {
+        return Err("host_id is required".to_owned());
+    }
+    let add_norm = match add_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let norm = kuku_remote::vault::normalize_direct_endpoint_candidate(raw)
+                .ok_or_else(|| format!("invalid endpoint address: {raw}"))?;
+            Some(norm)
+        }
+        None => None,
+    };
+    let remove_clean = remove_addr.map(str::trim).filter(|s| !s.is_empty());
+    let remove_norm = remove_clean.and_then(kuku_remote::vault::normalize_direct_endpoint_candidate);
+    let hint_name = host_name.map(str::trim).filter(|s| !s.is_empty());
+    let now_ms = kuku_remote::now_epoch_ms().max(2);
+
+    let mut mutated = false;
+    let list = {
+        let mut g = state
+            .bookmarks
+            .write()
+            .map_err(|_| "bookmarks lock poisoned".to_owned())?;
+        if let Some(bm) = g.iter_mut().find(|b| b.host_id == clean_hid) {
+            if let Some(rem) = remove_clean {
+                let rem_lower = rem.to_ascii_lowercase();
+                let rem_no_scheme = if rem_lower.starts_with("udp://") || rem_lower.starts_with("tcp://") {
+                    rem[6..].trim()
+                } else {
+                    rem
+                };
+                bm.endpoints.retain(|ep| {
+                    !ep.addr.eq_ignore_ascii_case(rem)
+                        && !ep.addr.eq_ignore_ascii_case(rem_no_scheme)
+                        && !remove_norm
+                            .as_deref()
+                            .is_some_and(|n| ep.addr.eq_ignore_ascii_case(n))
+                });
+                if bm.addr.eq_ignore_ascii_case(rem)
+                    || bm.addr.eq_ignore_ascii_case(rem_no_scheme)
+                    || remove_norm
+                        .as_deref()
+                        .is_some_and(|n| bm.addr.eq_ignore_ascii_case(n))
+                {
+                    if let Some(first_ep) = bm.endpoints.first() {
+                        bm.addr = first_ep.addr.clone();
+                    } else if let Some(ref code) = bm.peer_code {
+                        bm.addr = format!("peer:{code}");
+                    } else {
+                        bm.addr.clear();
+                    }
+                }
+                mutated = true;
+            }
+            if let Some(ref add) = add_norm {
+                let extra = [add.clone()];
+                bm.endpoints =
+                    kuku_remote::vault::merge_bookmark_endpoints(&bm.endpoints, "", &extra, 0);
+                if (bm.addr.trim().is_empty()
+                    || bm.addr.trim().to_ascii_lowercase().starts_with("peer:"))
+                    && let Some(first_ep) = bm.endpoints.first()
+                {
+                    bm.addr = first_ep.addr.clone();
+                }
+                mutated = true;
+            }
+            if mutated {
+                bm.updated_at_ms = now_ms;
+            }
+        } else if let Some(ref add) = add_norm {
+            let extra = [add.clone()];
+            let endpoints = kuku_remote::vault::merge_bookmark_endpoints(&[], add, &extra, 0);
+            let derived_code = (!clean_hid.starts_with("direct-") && !clean_hid.starts_with("peer-"))
+                .then(|| kuku_proto::derive_peer_code(clean_hid))
+                .filter(|c| !c.is_empty());
+            let resolved_name = hint_name
+                .map(str::to_owned)
+                .unwrap_or_else(|| clean_hid.to_owned());
+            let mut created = crate::SavedHostBookmark {
+                host_id: clean_hid.to_owned(),
+                host_name: resolved_name,
+                addr: add.clone(),
+                security_pin: None,
+                host_identity_pubkey_hex: None,
+                peer_code: derived_code,
+                updated_at_ms: now_ms,
+                endpoints,
+            };
+            kuku_remote::vault::backfill_saved_host_bookmark_peer_code(&mut created);
+            g.push(created);
+            mutated = true;
+        }
+        g.clone()
+    };
+    if mutated {
+        crate::piv_auth::record_bookmark_timestamp(state, clean_hid, now_ms);
+        crate::persist_bookmarks_in_state(state)?;
+    }
+    Ok(list)
+}
+
+/// Collects known physical LAN (and permitted overlay mesh) unicast discovery hints from saved
+/// bookmarks, active clients, authorized leases, live cloud nodes, standby private cloud, and the
+/// persisted offline mesh cache (capped at 48 hints).
+pub fn collect_known_lan_unicast_hints(state: &RemoteAppState) -> Vec<String> {
+    const MAX_UNICAST_HINTS: usize = 96;
+    let lan_only = state.is_lan_only_mode();
+    let allow_overlay = !lan_only || state.is_lan_allow_overlay_mesh();
+    let mut hints: Vec<String> = Vec::new();
+    let mut push_hint = |raw: &str| {
+        if hints.len() >= MAX_UNICAST_HINTS {
+            return;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !allow_overlay && kuku_remote::is_overlay_peer_desc(trimmed) {
+            return;
+        }
+        if !hints.iter().any(|h| h == trimmed) {
+            hints.push(trimmed.to_owned());
+        }
+    };
+    if let Ok(bms) = state.bookmarks.read() {
+        for b in bms.iter() {
+            push_hint(&b.addr);
+            for ep in &b.endpoints {
+                push_hint(&ep.addr);
+            }
+        }
+    }
+    if let Ok(clients) = state.clients.lock() {
+        for c in clients.values() {
+            push_hint(&c.addr);
+        }
+    }
+    if let Ok(leases) = state.authorized_leases.read() {
+        for l in leases.values() {
+            if let Some(ref addr) = l.direct_addr {
+                push_hint(addr);
+            }
+            if let Some(ref node) = l.mesh_node {
+                for addr in &node.lan_addrs {
+                    push_hint(addr);
+                }
+            }
+        }
+    }
+    state.cloud.push_lan_hints(&mut push_hint);
+    let sh_cfg_opt = state
+        .standby_sh_config
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(cfg) = sh_cfg_opt
+        && let Some(peers) =
+            kuku_remote::cached_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref())
+    {
+        for peer in &peers {
+            for addr in &peer.lan_addrs {
+                push_hint(addr);
+            }
+        }
+    }
+    for peer in load_cached_mesh_peers(state) {
+        for addr in &peer.lan_addrs {
+            push_hint(addr);
+        }
+    }
+    hints
+}
+
+fn normalize_tcp_probe_addr(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("udp://")
+        .or_else(|| raw.trim().strip_prefix("tcp://"))
+        .unwrap_or_else(|| raw.trim())
+        .trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains(' ') {
+        return None;
+    }
+    if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        if sa.port() == 0 {
+            return None;
+        }
+        return Some((sa.to_string(), sa.port()));
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        let sa = std::net::SocketAddr::new(ip, default_port);
+        return Some((sa.to_string(), default_port));
+    }
+    if trimmed.starts_with('[') {
+        if let Some(inner) = trimmed.strip_suffix(']')
+            && let Ok(ip) = inner[1..].parse::<std::net::IpAddr>()
+        {
+            let sa = std::net::SocketAddr::new(ip, default_port);
+            return Some((sa.to_string(), default_port));
+        }
+        return None;
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+        && let Ok(port) = port_str.parse::<u16>()
+        && port > 0
+    {
+        return Some((format!("{host}:{port}"), port));
+    }
+    if !trimmed.contains(':') {
+        return Some((format!("{trimmed}:{default_port}"), default_port));
+    }
+    None
+}
+
+/// Concurrently probes user-configured bookmark endpoints over OS-routed TCP (no physical-NIC
+/// TUN bypass) so hosts reachable across enterprise VPNs like Sangfor ATrust / EasyConnect
+/// (where UDP 17583/17584 discovery probes are blocked) automatically appear online (#65).
+pub async fn probe_saved_custom_endpoints_tcp(
+    state: &RemoteAppState,
+    exclude_host_ids: &std::collections::HashSet<String>,
+    timeout_ms: u64,
+) -> Vec<kuku_remote::DiscoveredPeer> {
+    const MAX_CUSTOM_TCP_PROBES: usize = 36;
+    let allow_overlay = !state.is_lan_only_mode() || state.is_lan_allow_overlay_mesh();
+    let mut candidates: Vec<(String, String, bool, String, u16)> = Vec::new();
+    let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    if let Ok(bms) = state.bookmarks.read() {
+        for bm in bms.iter() {
+            let hid = bm.host_id.trim();
+            if hid.is_empty()
+                || hid.eq_ignore_ascii_case(&state.device_id)
+                || exclude_host_ids.contains(hid)
+            {
+                continue;
+            }
+            let requires_pin = bm
+                .security_pin
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty());
+            let mut push_ep = |raw: &str| {
+                if candidates.len() >= MAX_CUSTOM_TCP_PROBES {
+                    return;
+                }
+                if !allow_overlay && kuku_remote::is_overlay_peer_desc(raw) {
+                    return;
+                }
+                if let Some((addr, port)) =
+                    normalize_tcp_probe_addr(raw, kuku_proto::DEFAULT_KRP_PORT)
+                    && seen_pairs.insert((hid.to_owned(), addr.clone()))
+                {
+                    candidates.push((
+                        hid.to_owned(),
+                        bm.host_name.clone(),
+                        requires_pin,
+                        addr,
+                        port,
+                    ));
+                }
+            };
+            push_ep(&bm.addr);
+            for ep in &bm.endpoints {
+                push_ep(&ep.addr);
+            }
+            if candidates.len() >= MAX_CUSTOM_TCP_PROBES {
+                break;
+            }
+        }
+    }
+    // Also TCP-probe overlay mesh addresses (e.g. Tailscale 100.64.0.0/10) for cached/cloud nodes
+    // that haven't been saved as bookmarks, because cross-LAN Tailscale cold handshakes often drop
+    // initial UDP discovery probes while TCP SYN retries succeed reliably (#71).
+    if allow_overlay && candidates.len() < MAX_CUSTOM_TCP_PROBES {
+        #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
+        let mut cloud_nodes = load_cached_mesh_peers(state);
+        #[cfg(feature = "cloud")]
+        {
+            if let Ok(ch) = state.cloud.handle.lock()
+                && let Some(ref handle) = *ch
+            {
+                let (_, live) = handle.latest_nodes();
+                for n in live {
+                    if !cloud_nodes.iter().any(|c| c.device_id == n.device_id) {
+                        cloud_nodes.push(n);
+                    }
+                }
+            }
+        }
+        let mut added_overlay = 0usize;
+        for node in cloud_nodes {
+            if candidates.len() >= MAX_CUSTOM_TCP_PROBES || added_overlay >= 16 {
+                break;
+            }
+            let hid = node.device_id.trim();
+            if hid.is_empty()
+                || hid.eq_ignore_ascii_case(&state.device_id)
+                || exclude_host_ids.contains(hid)
+            {
+                continue;
+            }
+            for raw in &node.lan_addrs {
+                if candidates.len() >= MAX_CUSTOM_TCP_PROBES || added_overlay >= 16 {
+                    break;
+                }
+                if !kuku_remote::is_overlay_peer_desc(raw) {
+                    continue;
+                }
+                if let Some((addr, port)) =
+                    normalize_tcp_probe_addr(raw, kuku_proto::DEFAULT_KRP_PORT)
+                    && seen_pairs.insert((hid.to_owned(), addr.clone()))
+                {
+                    candidates.push((
+                        hid.to_owned(),
+                        node.display_name.clone(),
+                        false,
+                        addr,
+                        port,
+                    ));
+                    added_overlay += 1;
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let dur = std::time::Duration::from_millis(timeout_ms.clamp(250, 1200));
+    let mut join_set = tokio::task::JoinSet::new();
+    for (host_id, host_name, requires_pin, addr, port) in candidates {
+        join_set.spawn(async move {
+            let ok = tokio::time::timeout(dur, tokio::net::TcpStream::connect(&addr))
+                .await
+                .is_ok_and(|res| res.is_ok());
+            if ok {
+                Some((host_id, host_name, requires_pin, addr, port))
+            } else {
+                None
+            }
+        });
+    }
+    let mut by_host: std::collections::HashMap<String, kuku_remote::DiscoveredPeer> =
+        std::collections::HashMap::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some((host_id, host_name, requires_pin, addr, port))) = res {
+            if let Some(existing) = by_host.get_mut(&host_id) {
+                if kuku_remote::is_overlay_peer_desc(&existing.addr)
+                    && !kuku_remote::is_overlay_peer_desc(&addr)
+                {
+                    existing.addr = addr.clone();
+                    existing.beacon.krp_port = port;
+                }
+                if !existing.beacon.candidate_addrs.contains(&addr) {
+                    existing.beacon.candidate_addrs.push(addr);
+                }
+            } else {
+                by_host.insert(
+                    host_id.clone(),
+                    kuku_remote::DiscoveredPeer {
+                        addr: addr.clone(),
+                        beacon: kuku_proto::LanDiscoveryBeacon {
+                            protocol_version: 1,
+                            host_id,
+                            host_name,
+                            platform: String::new(),
+                            krp_port: port,
+                            requires_pin,
+                            target_count: 1,
+                            running_count: 1,
+                            account_id_hint: None,
+                            candidate_addrs: vec![addr],
+                        },
+                    },
+                );
+            }
+        }
+    }
+    let mut out: Vec<kuku_remote::DiscoveredPeer> = by_host.into_values().collect();
+    out.sort_by(|a, b| a.beacon.host_name.cmp(&b.beacon.host_name));
+    out
+}
+
 pub fn remove_bookmark(
     host_id: &str,
     state: &RemoteAppState,
@@ -1279,6 +2219,184 @@ pub fn remove_bookmark(
     crate::piv_auth::record_bookmark_tombstone(state, clean);
     crate::persist_bookmarks_in_state(state)?;
     Ok(list)
+}
+
+const MAX_DISCOVERED_LAN_HOSTS: usize = 256;
+
+fn normalize_lan_addr_key(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower
+        .strip_prefix("udp://")
+        .unwrap_or(&lower)
+        .trim()
+        .to_owned()
+}
+
+/// Caches `addr -> host_id` mappings from LAN discovery beacons (capped at 256 entries)
+/// so direct `connect_remote_host` attempts can resolve target `host_id`s without a bookmark.
+pub fn record_discovered_lan_peers(
+    state: &RemoteAppState,
+    peers: &[kuku_remote::DiscoveredPeer],
+) {
+    if peers.is_empty() {
+        return;
+    }
+    let Ok(mut map) = state.discovered_lan_hosts.write() else {
+        return;
+    };
+    let mut insert_bounded = |raw_addr: &str, host_id: &str| {
+        let key = normalize_lan_addr_key(raw_addr);
+        if key.is_empty() {
+            return;
+        }
+        if !map.contains_key(&key) {
+            while map.len() >= MAX_DISCOVERED_LAN_HOSTS {
+                let Some(evict) = map.keys().next().cloned() else {
+                    break;
+                };
+                map.remove(&evict);
+            }
+        }
+        map.insert(key, host_id.to_owned());
+    };
+    for peer in peers {
+        let hid = peer.beacon.host_id.trim();
+        if hid.is_empty() {
+            continue;
+        }
+        for cand in &peer.beacon.candidate_addrs {
+            insert_bounded(cand, hid);
+        }
+        insert_bounded(&peer.addr, hid);
+    }
+}
+
+/// Looks up a previously discovered LAN `host_id` by `ip:port` or `udp://ip:port`.
+pub fn lookup_discovered_lan_host_id(state: &RemoteAppState, addr: &str) -> Option<String> {
+    let key = normalize_lan_addr_key(addr);
+    if key.is_empty() {
+        return None;
+    }
+    state.discovered_lan_hosts.read().ok()?.get(&key).cloned()
+}
+
+/// Looks up a saved non-empty `security_pin` from `state.bookmarks` by `known_host_id`,
+/// `host_id`, normalized `peer_code`, or normalized `addr`/`endpoints`, returning `(host_id, pin)`.
+pub fn lookup_saved_bookmark_pin(
+    state: &RemoteAppState,
+    raw_target_or_addr: &str,
+    clean_peer_code: &str,
+    known_host_id: Option<&str>,
+) -> Option<(String, String)> {
+    let raw_trimmed = raw_target_or_addr.trim();
+    let known_hid = known_host_id.map(str::trim).filter(|s| !s.is_empty());
+    let addr_norm = normalize_lan_addr_key(raw_trimmed);
+    let bms = state.bookmarks.read().ok()?;
+
+    let pin_of = |b: &crate::SavedHostBookmark| -> Option<(String, String)> {
+        let pin = b
+            .security_pin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((b.host_id.clone(), pin.to_owned()))
+    };
+
+    if let Some(hid) = known_hid
+        && let Some(found) = bms
+            .iter()
+            .find(|b| b.host_id.eq_ignore_ascii_case(hid) && pin_of(b).is_some())
+            .and_then(pin_of)
+    {
+        return Some(found);
+    }
+
+    if !raw_trimmed.is_empty()
+        && let Some(found) = bms
+            .iter()
+            .find(|b| b.host_id.eq_ignore_ascii_case(raw_trimmed) && pin_of(b).is_some())
+            .and_then(pin_of)
+    {
+        return Some(found);
+    }
+
+    if !clean_peer_code.is_empty()
+        && let Some(found) = bms
+            .iter()
+            .find(|b| {
+                (b.peer_code
+                    .as_deref()
+                    .map(kuku_proto::normalize_peer_code)
+                    .as_deref()
+                    == Some(clean_peer_code)
+                    || kuku_proto::derive_peer_code(&b.host_id) == clean_peer_code)
+                    && pin_of(b).is_some()
+            })
+            .and_then(pin_of)
+    {
+        return Some(found);
+    }
+
+    if !addr_norm.is_empty() {
+        let matches_addr = |cand: &str| -> bool {
+            let c = normalize_lan_addr_key(cand);
+            !c.is_empty() && c == addr_norm
+        };
+        if let Some(found) = bms
+            .iter()
+            .filter(|b| known_hid.is_none_or(|hid| b.host_id.eq_ignore_ascii_case(hid)))
+            .find(|b| {
+                (matches_addr(&b.addr) || b.endpoints.iter().any(|ep| matches_addr(&ep.addr)))
+                    && pin_of(b).is_some()
+            })
+            .and_then(pin_of)
+        {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+/// Clears and zeroizes a saved bookmark `security_pin` when it matches `failed_pin`
+/// (e.g. an expired dynamic token rejected with `invalid_pin_or_token`).
+pub fn clear_stale_bookmark_pin(
+    state: &RemoteAppState,
+    host_id: &str,
+    failed_pin: &str,
+) -> bool {
+    let clean_hid = host_id.trim();
+    let clean_failed = failed_pin.trim();
+    if clean_hid.is_empty() || clean_failed.is_empty() {
+        return false;
+    }
+    let now_ms = kuku_remote::now_epoch_ms().max(2);
+    let cleared_hid = {
+        let Ok(mut g) = state.bookmarks.write() else {
+            return false;
+        };
+        let Some(bm) = g.iter_mut().find(|b| {
+            b.host_id.eq_ignore_ascii_case(clean_hid)
+                && b.security_pin.as_deref().map(str::trim) == Some(clean_failed)
+        }) else {
+            return false;
+        };
+        if let Some(mut old_pin) = bm.security_pin.take() {
+            kuku_remote::zeroize_string(&mut old_pin);
+        }
+        bm.security_pin = None;
+        bm.updated_at_ms = now_ms;
+        bm.host_id.clone()
+    };
+    crate::piv_auth::record_bookmark_timestamp(state, &cleared_hid, now_ms);
+    if let Err(err) = crate::persist_bookmarks_in_state(state) {
+        tracing::warn!(
+            host_id = %cleared_hid,
+            error = %err,
+            "failed to persist bookmark after clearing stale PIN"
+        );
+    }
+    true
 }
 
 fn refresh_agent_self_hosted_enforced(state: &RemoteAppState, list: &[SelfHostedRelayNode]) {
@@ -1300,14 +2418,32 @@ fn refresh_agent_self_hosted_enforced(state: &RemoteAppState, list: &[SelfHosted
     }
 }
 
+pub fn relay_node_to_standby_cfg(
+    node: &SelfHostedRelayNode,
+    device_id: &str,
+) -> Option<StandbySelfHostedConfig> {
+    let clean_key = kuku_proto::validate_self_hosted_access_key(node.access_token.as_deref()).ok()?;
+    let clean_ws = kuku_proto::normalize_private_node_ws_url(&node.ws_url).ok()?;
+    Some(StandbySelfHostedConfig {
+        ws_url: clean_ws,
+        room_id: kuku_proto::derive_peer_code(device_id),
+        access_token: Some(clean_key),
+        relay_node_id: Some(node.id.clone()),
+        server_pubkey_hex: node.server_pubkey_hex.clone(),
+        connection_mode: node.connection_mode.clone(),
+    })
+}
+
 pub fn standby_cfg_to_relay_node(cfg: StandbySelfHostedConfig) -> SelfHostedRelayNode {
     SelfHostedRelayNode {
-        id: "private-cloud".to_owned(),
-        name: "Private Cloud".to_owned(),
+        id: cfg
+            .relay_node_id
+            .unwrap_or_else(|| "private-cloud".to_owned()),
+        name: "Self-Hosted Relay".to_owned(),
         ws_url: cfg.ws_url,
         access_token: cfg.access_token,
-        server_pubkey_hex: None,
-        connection_mode: None,
+        server_pubkey_hex: cfg.server_pubkey_hex,
+        connection_mode: cfg.connection_mode,
         link_mode: None,
         updated_at_ms: 0,
     }
@@ -1488,6 +2624,7 @@ pub fn add_self_hosted_relay(
         }
         persist_self_hosted_relays_in_state(state, &list)?;
         refresh_agent_self_hosted_enforced(state, &list);
+        reconfigure_private_cloud_standby(state);
         return Ok(list);
     }
 
@@ -1525,6 +2662,7 @@ pub fn add_self_hosted_relay(
     }
     persist_self_hosted_relays_in_state(state, &list)?;
     refresh_agent_self_hosted_enforced(state, &list);
+    reconfigure_private_cloud_standby(state);
     Ok(list)
 }
 
@@ -1593,6 +2731,7 @@ pub fn update_self_hosted_relay(
     }
     persist_self_hosted_relays_in_state(state, &list)?;
     refresh_agent_self_hosted_enforced(state, &list);
+    reconfigure_private_cloud_standby(state);
     Ok(list)
 }
 
@@ -1662,6 +2801,7 @@ pub fn replace_self_hosted_relays(
     }
     persist_self_hosted_relays_in_state(state, &next_list)?;
     refresh_agent_self_hosted_enforced(state, &next_list);
+    reconfigure_private_cloud_standby(state);
     Ok(next_list)
 }
 
@@ -1701,6 +2841,7 @@ pub fn import_self_hosted_relay_code(
     }
     persist_self_hosted_relays_in_state(state, &list)?;
     refresh_agent_self_hosted_enforced(state, &list);
+    reconfigure_private_cloud_standby(state);
     Ok(list)
 }
 
@@ -1737,85 +2878,158 @@ pub fn remove_self_hosted_relay(
     }
     persist_self_hosted_relays_in_state(state, &list)?;
     refresh_agent_self_hosted_enforced(state, &list);
+    reconfigure_private_cloud_standby(state);
     Ok(list)
 }
 
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PrivateCloudStatusView {
     pub enabled: bool,
     pub ws_url: String,
     pub has_key: bool,
     pub peer_code: String,
     pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    #[serde(default)]
+    pub connection_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_pubkey_hex: Option<String>,
+    #[serde(default)]
+    pub pubkey_pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub mobile_controller_only: bool,
 }
 
 fn current_private_cloud_status(state: &RemoteAppState) -> PrivateCloudStatusView {
-    let cfg = state
-        .standby_sh_config
+    let active_node = resolve_preferred_self_hosted_relay(state, None);
+    let telemetry = state
+        .standby_sh_telemetry
         .read()
         .ok()
-        .and_then(|g| g.clone());
-    PrivateCloudStatusView {
-        enabled: cfg.is_some(),
-        ws_url: cfg.as_ref().map(|c| c.ws_url.clone()).unwrap_or_default(),
-        has_key: cfg
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let mobile_controller_only =
+        crate::mobile_policy::is_mobile_self_account_only_enforced(&state.data_dir);
+    #[cfg(feature = "role-agent")]
+    let lan_only = state.agent_backend.is_lan_only_mode();
+    #[cfg(not(feature = "role-agent"))]
+    let lan_only = false;
+    #[cfg(feature = "role-agent")]
+    let shield_paused = state.agent_backend.is_shield_paused();
+    #[cfg(not(feature = "role-agent"))]
+    let shield_paused = false;
+
+    let has_key = active_node
+        .as_ref()
+        .and_then(|n| n.access_token.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+    let enabled = active_node.is_some() && has_key;
+    let pubkey_pinned = active_node
+        .as_ref()
+        .and_then(|n| n.server_pubkey_hex.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let connection_state = if active_node.is_none() {
+        "disabled"
+    } else if mobile_controller_only {
+        "mobile_controller_only"
+    } else if lan_only {
+        "paused_lan_only"
+    } else if shield_paused {
+        "paused_shield"
+    } else if !has_key {
+        "degraded"
+    } else if telemetry.signal_online || telemetry.announce_ok {
+        "online"
+    } else if telemetry.last_error.is_some() {
+        "degraded"
+    } else {
+        "connecting"
+    }
+    .to_owned();
+
+    let server_pubkey_hex = telemetry.server_pubkey_hex.or_else(|| {
+        active_node
             .as_ref()
-            .and_then(|c| c.access_token.as_deref())
-            .is_some_and(|s| !s.trim().is_empty()),
+            .and_then(|n| n.server_pubkey_hex.clone())
+    });
+
+    PrivateCloudStatusView {
+        enabled,
+        ws_url: active_node
+            .as_ref()
+            .map(|n| n.ws_url.clone())
+            .unwrap_or_default(),
+        has_key,
         peer_code: kuku_proto::derive_peer_code(&state.device_id),
         device_id: state.device_id.clone(),
+        relay_node_id: active_node.as_ref().map(|n| n.id.clone()),
+        node_name: active_node.as_ref().map(|n| n.name.clone()),
+        connection_state,
+        last_error: telemetry.last_error,
+        server_version: telemetry.server_version,
+        server_pubkey_hex,
+        pubkey_pinned,
+        rtt_ms: telemetry.rtt_ms,
+        mobile_controller_only,
     }
 }
 
 pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
     if let Ok(mut guard) = state.standby_sh_shutdown.lock()
-        && let Some(prev) = guard.take() {
-            let _ = prev.send(true);
-        }
+        && let Some(prev) = guard.take()
+    {
+        let _ = prev.send(true);
+    }
+    if let Ok(mut t) = state.standby_sh_telemetry.write() {
+        *t = kuku_remote::SelfHostedStandbyLiveState::default();
+    }
+    let active_node = resolve_preferred_self_hosted_relay(state, None);
+    let cfg_opt = active_node
+        .as_ref()
+        .and_then(|n| relay_node_to_standby_cfg(n, &state.device_id));
+    if let Ok(mut g) = state.standby_sh_config.write() {
+        *g = cfg_opt.clone();
+    }
     #[cfg(feature = "role-agent")]
     {
-        if state.agent_backend.is_lan_only_mode() {
-            return;
-        }
-        let cfg_opt = state
-            .standby_sh_config
-            .read()
-            .ok()
-            .and_then(|g| g.clone());
-        let standby_active = cfg_opt.is_some();
-        let any_sh = standby_active
-            || !state
-                .self_hosted_relays
-                .read()
-                .map(|g| g.is_empty())
-                .unwrap_or(true);
+        let any_sh = !list_self_hosted_relays(state).is_empty();
         state.agent_backend.set_self_hosted_enforced(any_sh);
 
-        let has_cloud_lease = state
+        let lease_uid = state
             .account
             .read()
             .ok()
-            .is_some_and(|a| a.lease.is_some());
-        if !has_cloud_lease {
-            if let Some(ref cfg) = cfg_opt {
-                let key = cfg.access_token.as_deref().map(str::trim).unwrap_or("");
-                state.agent_backend.set_bound_user_id(if key.is_empty() {
-                    None
-                } else {
-                    Some(kuku_proto::private_node_scope_id(Some(key)))
-                });
-            } else {
-                state.agent_backend.set_bound_user_id(None);
-            }
+            .and_then(|a| a.lease.as_ref().map(|l| l.user_id.clone()));
+        if state
+            .agent_backend
+            .bound_account_user_id()
+            .as_deref()
+            .is_some_and(|u| u.starts_with("private:"))
+            || lease_uid.is_none()
+        {
+            state.agent_backend.set_bound_user_id(lease_uid);
         }
+
         #[cfg(any(
             target_os = "android",
             target_os = "macos",
             target_os = "windows",
             target_os = "linux"
         ))]
-        if !state.agent_backend.is_shield_paused()
+        if !state.agent_backend.is_lan_only_mode()
+            && !crate::mobile_policy::is_mobile_self_account_only_enforced(&state.data_dir)
+            && !state.agent_backend.is_shield_paused()
             && let Some(cfg) = cfg_opt
         {
             let port = if state.agent_backend.krp_port() > 0 {
@@ -1825,7 +3039,7 @@ pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
                     .agent_backend
                     .start_lan_listener(state.agent_backend.preferred_krp_port())
             };
-            let tx = kuku_remote::spawn_private_node_standby_worker(
+            let tx = kuku_remote::spawn_private_node_standby_worker_with_telemetry(
                 cfg,
                 kuku_remote::PrivateNodeAnnounceMeta {
                     node_kind: current_node_kind(),
@@ -1833,16 +3047,89 @@ pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
                     krp_port: port,
                 },
                 Arc::clone(&state.agent_backend) as Arc<dyn RemoteHostBackend>,
+                Arc::clone(&state.standby_sh_telemetry),
             );
             if let Ok(mut guard) = state.standby_sh_shutdown.lock() {
                 *guard = Some(tx);
             }
         }
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        )))]
+        let _ = cfg_opt;
     }
+    #[cfg(not(feature = "role-agent"))]
+    let _ = cfg_opt;
 }
 
 pub fn get_private_cloud_config(state: &RemoteAppState) -> PrivateCloudStatusView {
     current_private_cloud_status(state)
+}
+
+pub async fn probe_self_hosted_relay(
+    id: Option<String>,
+    ws_url: Option<String>,
+    access_token: Option<String>,
+    server_pubkey_hex: Option<String>,
+    state: &RemoteAppState,
+) -> Result<SelfHostedRelayProbeResult, String> {
+    let saved_node = id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|rid| {
+            list_self_hosted_relays(state)
+                .into_iter()
+                .find(|n| n.id == rid)
+        });
+    if id.as_deref().is_some_and(|s| !s.trim().is_empty()) && saved_node.is_none() {
+        return Err("未找到指定的自建中继节点".into());
+    }
+    let eff_ws = ws_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| saved_node.as_ref().map(|n| n.ws_url.clone()))
+        .ok_or_else(|| "自建中继节点地址不能为空".to_owned())?;
+    let eff_tok = access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| saved_node.as_ref().and_then(|n| n.access_token.clone()));
+    let eff_pk = server_pubkey_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| saved_node.as_ref().and_then(|n| n.server_pubkey_hex.clone()));
+
+    let res = probe_self_hosted_node(&eff_ws, eff_tok.as_deref(), eff_pk.as_deref()).await?;
+
+    let norm_ws = kuku_proto::normalize_private_node_ws_url(&eff_ws).unwrap_or(eff_ws);
+    let matches_active = state
+        .standby_sh_config
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some_and(|cfg| cfg.ws_url.trim_end_matches('/') == norm_ws.trim_end_matches('/'));
+    if matches_active && let Ok(mut t) = state.standby_sh_telemetry.write() {
+        if let Some(rtt) = res.rtt_ms {
+            t.rtt_ms = Some(rtt);
+        }
+        if res.server_version.is_some() {
+            t.server_version = res.server_version.clone();
+        }
+        if res.server_pubkey_hex.is_some() {
+            t.server_pubkey_hex = res.server_pubkey_hex.clone();
+        }
+        t.last_error = None;
+    }
+    Ok(res)
 }
 
 pub async fn set_private_cloud_config(
@@ -1858,7 +3145,7 @@ async fn set_private_cloud_config_inner(
     access_key: Option<String>,
     state: &RemoteAppState,
 ) -> Result<PrivateCloudStatusView, String> {
-    let (effective_addr, effective_key_opt) = if node_addr
+    let (effective_addr, effective_key_opt, effective_name) = if node_addr
         .trim()
         .get(..16)
         .is_some_and(|p| p.eq_ignore_ascii_case("kuku-relay://v1/"))
@@ -1872,58 +3159,80 @@ async fn set_private_cloud_config_inner(
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .or(first.access_token);
-        (first.ws_url, merged_key)
+        (first.ws_url, merged_key, first.name)
     } else {
-        (node_addr, access_key)
+        (node_addr, access_key, String::new())
     };
     let clean_ws = kuku_proto::normalize_private_node_ws_url(&effective_addr)?;
     let clean_key = kuku_proto::validate_self_hosted_access_key(effective_key_opt.as_deref())?;
-    probe_private_node_connection(&clean_ws, Some(&clean_key)).await?;
+    let probe_res = probe_self_hosted_node(&clean_ws, Some(&clean_key), None).await?;
 
-    let cfg = StandbySelfHostedConfig {
-        ws_url: clean_ws,
-        room_id: kuku_proto::derive_peer_code(&state.device_id),
-        access_token: Some(clean_key),
-    };
-    if let Ok(mut g) = state.standby_sh_config.write() {
-        *g = Some(cfg.clone());
-    }
-    crate::piv_auth::record_standby_updated_now(state);
-    if kuku_remote::portable::is_portable_mode() {
-        crate::piv_auth::persist_portable_vault_if_writable(state)?;
+    let existing_id = list_self_hosted_relays(state)
+        .into_iter()
+        .find(|n| n.ws_url.trim_end_matches('/') == clean_ws.trim_end_matches('/'))
+        .map(|n| n.id);
+    let target_id = if let Some(eid) = existing_id {
+        let _ = update_self_hosted_relay(
+            eid.clone(),
+            (!effective_name.trim().is_empty()).then_some(effective_name),
+            Some(clean_ws),
+            Some(clean_key),
+            None,
+            probe_res.server_pubkey_hex.clone(),
+            None,
+            None,
+            state,
+        )?;
+        eid
     } else {
-        save_standby_self_hosted(&state.data_dir, &cfg)?;
+        let updated = add_self_hosted_relay(
+            if effective_name.trim().is_empty() {
+                "Self-Hosted Relay".to_owned()
+            } else {
+                effective_name
+            },
+            clean_ws.clone(),
+            Some(clean_key),
+            probe_res.server_pubkey_hex.clone(),
+            None,
+            None,
+            state,
+        )?;
+        updated
+            .into_iter()
+            .rfind(|n| n.ws_url.trim_end_matches('/') == clean_ws.trim_end_matches('/'))
+            .map(|n| n.id)
+            .unwrap_or_default()
+    };
+    if !target_id.is_empty() {
+        sync_ui_preferences_patch(
+            crate::UiPreferencesPatch {
+                preferred_self_hosted_relay_id: Some(&target_id),
+                ..Default::default()
+            },
+            state,
+        );
+    } else {
+        reconfigure_private_cloud_standby(state);
     }
-    reconfigure_private_cloud_standby(state);
     Ok(current_private_cloud_status(state))
 }
 
 pub fn clear_private_cloud_config(state: &RemoteAppState) -> PrivateCloudStatusView {
-    if let Ok(mut g) = state.standby_sh_config.write() {
-        *g = None;
-    }
-    crate::piv_auth::record_standby_updated_now(state);
-    if kuku_remote::portable::is_portable_mode() {
-        let _ = crate::piv_auth::persist_portable_vault_if_writable(state);
-    } else {
-        clear_standby_self_hosted(&state.data_dir);
-    }
-    reconfigure_private_cloud_standby(state);
+    sync_ui_preferences_patch(
+        crate::UiPreferencesPatch {
+            preferred_self_hosted_relay_id: Some(OFFICIAL_RELAY_OVERRIDE_ID),
+            ..Default::default()
+        },
+        state,
+    );
     current_private_cloud_status(state)
 }
 
 pub async fn list_private_cloud_peers(
-    state: &RemoteAppState,
+    _state: &RemoteAppState,
 ) -> Result<Vec<MeshNodeSummary>, String> {
-    let cfg_opt = state
-        .standby_sh_config
-        .read()
-        .ok()
-        .and_then(|g| g.clone());
-    let Some(cfg) = cfg_opt else {
-        return Ok(Vec::new());
-    };
-    kuku_remote::list_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref()).await
+    Ok(Vec::new())
 }
 
 fn nic_hash_cache() -> &'static std::sync::Mutex<(std::time::Instant, u64)> {
@@ -1937,13 +3246,77 @@ fn nic_hash_cache() -> &'static std::sync::Mutex<(std::time::Instant, u64)> {
     })
 }
 
-pub fn compute_local_nic_hash_uncached() -> u64 {
+pub fn normalize_lan_ips_for_nic_hash(raw_ips: &[String]) -> Vec<String> {
+    let mut normalized = Vec::with_capacity(raw_ips.len());
+    for entry in raw_ips {
+        let trimmed = entry.trim();
+        let ip_opt = trimmed
+            .parse::<std::net::SocketAddr>()
+            .map(|sa| sa.ip())
+            .ok()
+            .or_else(|| {
+                trimmed
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            });
+        let Some(ip) = ip_opt else {
+            continue;
+        };
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let octets = v4.octets();
+                let is_fake_ip = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+                if v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || is_fake_ip {
+                    continue;
+                }
+                normalized.push(format!("v4:{v4}"));
+            }
+            std::net::IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                let is_tailscale_ula =
+                    segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0;
+                if v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_link_local
+                    || (is_ula && !is_tailscale_ula)
+                {
+                    continue;
+                }
+                normalized.push(format!(
+                    "v6:{:04x}:{:04x}:{:04x}:{:04x}",
+                    segs[0], segs[1], segs[2], segs[3]
+                ));
+            }
+        }
+    }
+    if normalized.is_empty() && !raw_ips.is_empty() {
+        normalized = raw_ips
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+fn hash_normalized_lan_ips(raw_ips: &[String]) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut ips = kuku_remote::detect_local_lan_ips(0);
-    ips.sort();
+    let normalized = normalize_lan_ips_for_nic_hash(raw_ips);
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    ips.hash(&mut h);
-    let val = h.finish().max(1);
+    normalized.hash(&mut h);
+    h.finish().max(1)
+}
+
+pub fn compute_local_nic_hash_uncached() -> u64 {
+    let ips = kuku_remote::detect_local_lan_ips(0);
+    let val = hash_normalized_lan_ips(&ips);
     if let Ok(mut g) = nic_hash_cache().lock() {
         *g = (std::time::Instant::now(), val);
     }
@@ -1961,9 +3334,27 @@ pub fn compute_local_nic_hash_cached() -> u64 {
 }
 
 pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusView {
+    let observed_country = kuku_remote::mobile_antifraud::observed_client_country();
+    let ui_lang = get_ui_preferences(state).language;
+    let mobile_antifraud_required = crate::mobile_policy::is_mobile_platform(current_os_label())
+        && kuku_remote::mobile_antifraud::requires_mobile_antifraud_quiz(
+            ui_lang.as_deref(),
+            observed_country.as_deref(),
+        );
     #[cfg(feature = "role-agent")]
     {
-        state.agent_backend.status_view()
+        let mut view = state.agent_backend.status_view();
+        let official_uid = signed_in_official_account_uid(state);
+        let self_only = crate::mobile_policy::is_mobile_self_account_only_enforced(&state.data_dir);
+        let effective_uid = official_uid
+            .as_deref()
+            .or(view.bound_account_user_id.as_deref());
+        view.mobile_antifraud_acked = state
+            .agent_backend
+            .has_valid_mobile_antifraud_ack(effective_uid, self_only);
+        view.mobile_antifraud_required = mobile_antifraud_required;
+        view.observed_client_country = observed_country;
+        view
     }
     #[cfg(not(feature = "role-agent"))]
     {
@@ -1981,6 +3372,7 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             silent_autostart: true,
             headless_virtual_display: true,
             linux_prefer_drm_capture: false,
+            linux_close_portal_on_idle: false,
             active_controllers: Vec::new(),
             bound_account_user_id: None,
             blackout_enabled: false,
@@ -2005,6 +3397,8 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             launched_packages: Vec::new(),
             allow_remote_terminal: false,
             allow_guest_power_control: false,
+            filesystem_scope: "full_filesystem".to_owned(),
+            all_files_access_granted: true,
             mcp_allowed: false,
             mcp_allow_terminal_exec: false,
             mcp_allow_file_read: false,
@@ -2015,7 +3409,15 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             host_identity_pubkey_hex: None,
             trusted_controller_count: 0,
             lan_only_mode: false,
+            lan_allow_overlay_mesh: true,
             guard_banner_mode: "lan_silent".to_owned(),
+            mobile_guard_overlay_mode: "expanded".to_owned(),
+            sensitive_app_privacy_shield: true,
+            allow_mic_uplink: false,
+            mic_uplink_supported: false,
+            mic_uplink_active: false,
+            mic_uplink_muted_by_host: false,
+            mic_uplink_controller_name: None,
             local_lan_ips: Vec::new(),
             allow_port_mapping: false,
             port_mapping_scope: "disabled".to_owned(),
@@ -2033,8 +3435,134 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             wol_verified_macs: Vec::new(),
             wol_verified_os_ready: false,
             require_piv_hardware_controller: false,
+            agent_only_mode_enabled: false,
+            mobile_self_account_only: crate::mobile_policy::is_mobile_platform(current_os_label()),
+            mobile_antifraud_acked: false,
+            mobile_antifraud_required,
+            observed_client_country: observed_country,
+            host_totp_enabled: false,
+            host_totp_mode: kuku_proto::HostTotpMode::Off,
+            host_totp_pending_setup: false,
+            host_totp_recovery_codes_remaining: 0,
+            require_totp_for_trusted: false,
+            require_totp_even_with_piv: false,
+            allow_host_hybrid_gfx: kuku_remote::gfx_hybrid::host_allows_hybrid_gfx(),
         }
     }
+}
+
+
+pub fn get_host_totp_status(state: &RemoteAppState) -> crate::HostTotpStatusView {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.host_totp_status()
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        crate::HostTotpStatusView::default()
+    }
+}
+
+pub fn setup_host_totp(
+    current_password: Option<String>,
+    state: &RemoteAppState,
+) -> Result<crate::HostTotpSetupView, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state
+            .agent_backend
+            .setup_host_totp(current_password.as_deref())
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (current_password, state);
+        Err("当前安装包为纯主控端，不支持配置本机被控验证器".into())
+    }
+}
+
+pub fn confirm_host_totp(
+    code: String,
+    mode: Option<kuku_proto::HostTotpMode>,
+    state: &RemoteAppState,
+) -> Result<crate::HostTotpConfirmView, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.confirm_host_totp(&code, mode)
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (code, mode, state);
+        Err("当前安装包为纯主控端，不支持配置本机被控验证器".into())
+    }
+}
+
+pub fn disable_host_totp(
+    current_password: Option<String>,
+    code: Option<String>,
+    recovery_code: Option<String>,
+    state: &RemoteAppState,
+) -> Result<crate::HostTotpStatusView, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.disable_host_totp(
+            current_password.as_deref(),
+            code.as_deref(),
+            recovery_code.as_deref(),
+        )
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (current_password, code, recovery_code, state);
+        Err("当前安装包为纯主控端，不支持配置本机被控验证器".into())
+    }
+}
+
+pub fn regenerate_host_totp_recovery(
+    code: String,
+    state: &RemoteAppState,
+) -> Result<crate::HostTotpRecoveryCodesView, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.regenerate_host_totp_recovery(&code)
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (code, state);
+        Err("当前安装包为纯主控端，不支持配置本机被控验证器".into())
+    }
+}
+
+pub fn set_host_totp_policy(
+    mode: Option<kuku_proto::HostTotpMode>,
+    require_totp_for_trusted: Option<bool>,
+    require_totp_even_with_piv: Option<bool>,
+    state: &RemoteAppState,
+) -> Result<crate::HostTotpStatusView, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.set_host_totp_policy(
+            mode,
+            require_totp_for_trusted,
+            require_totp_even_with_piv,
+        )
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (mode, require_totp_for_trusted, require_totp_even_with_piv, state);
+        Err("当前安装包为纯主控端，不支持配置本机被控验证器".into())
+    }
+}
+
+pub async fn submit_pending_auth(
+    attempt_id: Option<&str>,
+    host_id: Option<&str>,
+    pin: &str,
+    trust_device: Option<bool>,
+    totp_code: Option<String>,
+) -> Result<(), String> {
+    kuku_remote::submit_pending_auth_with_totp(attempt_id, host_id, pin, trust_device, totp_code)
+        .await
 }
 
 pub async fn get_agent_host_status(
@@ -2076,13 +3604,31 @@ pub async fn set_agent_security_pin(
 }
 
 #[cfg(feature = "role-agent")]
-fn apply_lan_only_transition(state: &RemoteAppState, prev_lan_only: bool, next_lan_only: bool) {
+fn apply_lan_only_transition_with_overlay(
+    state: &RemoteAppState,
+    prev_lan_only: bool,
+    next_lan_only: bool,
+    prev_allow_overlay: bool,
+    next_allow_overlay: bool,
+) {
     if next_lan_only {
-        reconfigure_private_cloud_standby(state);
-        sync_cloud_mesh_registration_inner(state);
-        let _ = state
-            .agent_backend
-            .disconnect_non_lan_controllers("lan_only_mode_enabled");
+        if !state.agent_backend.is_shield_paused() && state.agent_backend.krp_port() == 0 {
+            let _ = state
+                .agent_backend
+                .start_lan_listener(state.agent_backend.preferred_krp_port());
+        }
+        if !prev_lan_only {
+            reconfigure_private_cloud_standby(state);
+            sync_cloud_mesh_registration_inner(state);
+        }
+        if !prev_lan_only || (prev_allow_overlay && !next_allow_overlay) {
+            let reason = if !prev_lan_only {
+                "lan_only_mode_enabled"
+            } else {
+                "lan_overlay_disabled"
+            };
+            let _ = state.agent_backend.disconnect_non_lan_controllers(reason);
+        }
         state.agent_backend.notify_guard_ui_changed();
     } else if prev_lan_only {
         reconfigure_private_cloud_standby(state);
@@ -2091,6 +3637,7 @@ fn apply_lan_only_transition(state: &RemoteAppState, prev_lan_only: bool, next_l
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn set_agent_security_options(
     dynamic_token_enabled: Option<bool>,
     manual_approval_enabled: Option<bool>,
@@ -2098,6 +3645,7 @@ pub async fn set_agent_security_options(
     lan_only_mode: Option<bool>,
     guard_banner_mode: Option<String>,
     require_piv_hardware_controller: Option<bool>,
+    lan_allow_overlay_mesh: Option<bool>,
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
     Box::pin(async move {
@@ -2110,6 +3658,7 @@ pub async fn set_agent_security_options(
                 lan_only_mode,
                 guard_banner_mode,
                 require_piv_hardware_controller,
+                lan_allow_overlay_mesh,
                 state,
             );
             Err("agent host role is not enabled in this edition".into())
@@ -2126,19 +3675,73 @@ pub async fn set_agent_security_options(
                     .agent_backend
                     .set_require_piv_hardware_controller(req_piv);
             }
-            if lan_only_mode.is_some() || guard_banner_mode.is_some() {
-                let (prev_lan, next_lan) = state
+            if lan_only_mode.is_some()
+                || guard_banner_mode.is_some()
+                || lan_allow_overlay_mesh.is_some()
+            {
+                let (prev_lan, next_lan, prev_overlay, next_overlay) = state
                     .agent_backend
-                    .set_lan_only_and_guard_banner_options(
+                    .set_lan_only_and_guard_banner_options_with_overlay(
                         lan_only_mode,
                         guard_banner_mode.as_deref(),
+                        lan_allow_overlay_mesh,
                     );
-                apply_lan_only_transition(state, prev_lan, next_lan);
+                apply_lan_only_transition_with_overlay(
+                    state,
+                    prev_lan,
+                    next_lan,
+                    prev_overlay,
+                    next_overlay,
+                );
             }
             Ok(state.agent_backend.status_view())
         }
     })
     .await
+}
+
+pub fn ensure_not_agent_only_mode(state: &RemoteAppState) -> Result<(), String> {
+    #[cfg(feature = "role-agent")]
+    {
+        if state.agent_backend.is_agent_only_mode_enabled() {
+            return Err(
+                "AGENT_ONLY_MODE_LOCKED: 本机已开启「纯被控模式」，已禁止向其他设备发起远程控制"
+                    .to_owned(),
+            );
+        }
+    }
+    #[cfg(not(feature = "role-agent"))]
+    let _ = state;
+    Ok(())
+}
+
+pub async fn set_agent_only_mode(
+    enabled: bool,
+    unlock_pin: Option<String>,
+    state: &RemoteAppState,
+) -> Result<AgentHostStatusView, String> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (enabled, unlock_pin, state);
+        Err("agent host role is not enabled in this edition".into())
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        state
+            .agent_backend
+            .set_agent_only_mode(enabled, unlock_pin.as_deref())?;
+        if enabled {
+            let clients_to_disconnect: Vec<Arc<kuku_remote::KrpRemoteClient>> = state
+                .clients
+                .lock()
+                .map(|mut map| map.drain().map(|(_, c)| c).collect())
+                .unwrap_or_default();
+            for c in clients_to_disconnect {
+                c.disconnect();
+            }
+        }
+        Ok(state.agent_backend.status_view())
+    }
 }
 
 pub async fn rotate_agent_dynamic_token(
@@ -2255,21 +3858,43 @@ pub fn apply_effective_cloud_base_url(state: &RemoteAppState) {
 
 pub fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
     apply_effective_cloud_base_url(state);
+    #[cfg(not(feature = "cloud"))]
+    {
+        state.shutdown_cloud();
+    }
+    #[cfg(feature = "cloud")]
+    {
+        sync_cloud_mesh_registration_inner_cloud(state);
+    }
+}
+
+#[cfg(feature = "cloud")]
+fn sync_cloud_mesh_registration_inner_cloud(state: &RemoteAppState) {
+    let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
+    #[cfg(feature = "role-agent")]
+    if let Some(ref lease) = acc.lease {
+        state
+            .agent_backend
+            .set_bound_user_id(Some(lease.user_id.clone()));
+    }
     #[cfg(feature = "role-agent")]
     if state.agent_backend.is_lan_only_mode() {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "cloud.signal",
+            "sync_cloud_mesh_registration skipped: lan_only_mode=true",
+        );
         state.replace_cloud_handle(None);
         return;
     }
-    let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
-    let (Some(url), Some(tok), Some(lease)) = (acc.cloud_url, acc.access_token, acc.lease) else {
+    let (Some(url), Some(tok), Some(_lease)) = (acc.cloud_url, acc.access_token, acc.lease) else {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "cloud.signal",
+            "sync_cloud_mesh_registration skipped: missing cloud_url, access_token, or lease",
+        );
         return;
     };
-    #[cfg(feature = "role-agent")]
-    state
-        .agent_backend
-        .set_bound_user_id(Some(lease.user_id.clone()));
-    #[cfg(not(feature = "role-agent"))]
-    let _ = lease;
 
     #[cfg(all(
         feature = "role-agent",
@@ -2326,8 +3951,9 @@ pub fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
         }
     };
 
-    if let Ok(ch) = state.cloud_handle.lock()
+    if let Ok(ch) = state.cloud.handle.lock()
         && let Some(ref existing_handle) = *ch
+        && !existing_handle.is_auth_expired()
         && existing_handle.matches_session(&url, &tok)
         && existing_handle.matches_registration_endpoint(krp_port, host_backend.is_some())
     {
@@ -2341,6 +3967,17 @@ pub fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
             Some(requires_pin),
             Some(targets),
         );
+        if !existing_handle.is_online() {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "cloud.signal",
+                &format!(
+                    "sync_cloud_mesh_registration waking offline handle krp_port={krp_port} has_host_backend={}",
+                    host_backend.is_some()
+                ),
+            );
+            existing_handle.reconnect_now();
+        }
         return;
     }
 
@@ -2364,21 +4001,49 @@ pub fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
     let fast_initial_register = state
         .startup_handoff_armed
         .load(std::sync::atomic::Ordering::SeqCst);
-    if let Ok(handle) = kuku_remote::cloud::spawn_cloud_mesh_agent_with_options(
+    let has_host_backend = host_backend.is_some();
+    match kuku_remote::cloud::spawn_cloud_mesh_agent_with_options(
         url,
         tok,
         reg,
         host_backend,
         fast_initial_register,
     ) {
-        state.replace_cloud_handle(Some(handle));
+        Ok(handle) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "cloud.signal",
+                &format!(
+                    "spawned CloudMeshHandle krp_port={krp_port} has_host_backend={has_host_backend}"
+                ),
+            );
+            state.replace_cloud_handle(Some(handle));
+        }
+        Err(err) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "cloud.signal",
+                &format!(
+                    "failed to spawn CloudMeshHandle krp_port={krp_port} has_host_backend={has_host_backend}: {err}"
+                ),
+            );
+        }
     }
+}
+
+/// Triggers an immediate `/v1/signal` WebSocket reconnect on the active cloud mesh handle
+/// (if present), e.g., upon Android foreground resume after Doze.
+pub fn wake_cloud_signal_reconnect(state: &RemoteAppState) {
+    state.cloud.reconnect_now();
 }
 
 /// Automatically restores local controlled hosting on startup / session refresh when the user had
 /// previously enabled hosting (`hosting_remembered && remember_hosting_state`) and OS permissions
 /// are granted.
 pub fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
+    #[cfg(not(any(feature = "cloud", feature = "role-agent")))]
+    let _ = state;
+    #[cfg(any(feature = "cloud", feature = "role-agent"))]
     if kuku_remote::portable::is_portable_mode()
         && !kuku_remote::portable::portable_allow_host_mode()
     {
@@ -2405,13 +4070,35 @@ pub fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
             let _ = resume_agent_hosting_inner(state);
         }
     }
-    let needs_cloud_sync = state
-        .cloud_handle
-        .lock()
-        .ok()
-        .is_some_and(|ch| ch.is_none());
-    if needs_cloud_sync {
-        sync_cloud_mesh_registration_inner(state);
+    #[cfg(feature = "cloud")]
+    {
+        let needs_cloud_sync = state
+            .cloud
+            .handle
+            .lock()
+            .ok()
+            .is_some_and(|ch| ch.is_none());
+        if needs_cloud_sync {
+            sync_cloud_mesh_registration_inner(state);
+        }
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        let needs_private_standby = !state.agent_backend.is_shield_paused()
+            && !state.agent_backend.is_lan_only_mode()
+            && state
+                .standby_sh_config
+                .read()
+                .ok()
+                .is_some_and(|g| g.is_some())
+            && state
+                .standby_sh_shutdown
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_none());
+        if needs_private_standby {
+            reconfigure_private_cloud_standby(state);
+        }
     }
 }
 
@@ -2444,7 +4131,7 @@ pub fn stop_all_agent_sessions_inner(
     state: &RemoteAppState,
     reason: &str,
 ) -> AgentHostStatusView {
-    state.replace_cloud_handle(None);
+    state.shutdown_cloud();
     if let Ok(mut sh) = state.standby_sh_shutdown.lock()
         && let Some(prev) = sh.take() {
             let _ = prev.send(true);
@@ -2473,6 +4160,7 @@ pub fn stop_all_agent_sessions_inner(
             silent_autostart: true,
             headless_virtual_display: true,
             linux_prefer_drm_capture: false,
+            linux_close_portal_on_idle: false,
             active_controllers: Vec::new(),
             bound_account_user_id: None,
             blackout_enabled: false,
@@ -2497,6 +4185,8 @@ pub fn stop_all_agent_sessions_inner(
             launched_packages: Vec::new(),
             allow_remote_terminal: false,
             allow_guest_power_control: false,
+            filesystem_scope: "full_filesystem".to_owned(),
+            all_files_access_granted: true,
             mcp_allowed: false,
             mcp_allow_terminal_exec: false,
             mcp_allow_file_read: false,
@@ -2507,7 +4197,15 @@ pub fn stop_all_agent_sessions_inner(
             host_identity_pubkey_hex: None,
             trusted_controller_count: 0,
             lan_only_mode: false,
+            lan_allow_overlay_mesh: true,
             guard_banner_mode: "lan_silent".to_owned(),
+            mobile_guard_overlay_mode: "expanded".to_owned(),
+            sensitive_app_privacy_shield: true,
+            allow_mic_uplink: false,
+            mic_uplink_supported: false,
+            mic_uplink_active: false,
+            mic_uplink_muted_by_host: false,
+            mic_uplink_controller_name: None,
             local_lan_ips: Vec::new(),
             allow_port_mapping: false,
             port_mapping_scope: "disabled".to_owned(),
@@ -2525,8 +4223,117 @@ pub fn stop_all_agent_sessions_inner(
             wol_verified_macs: Vec::new(),
             wol_verified_os_ready: false,
             require_piv_hardware_controller: false,
+            agent_only_mode_enabled: false,
+            mobile_self_account_only: crate::mobile_policy::is_mobile_platform(current_os_label()),
+            mobile_antifraud_acked: false,
+            mobile_antifraud_required: false,
+            observed_client_country: None,
+            host_totp_enabled: false,
+            host_totp_mode: kuku_proto::HostTotpMode::Off,
+            host_totp_pending_setup: false,
+            host_totp_recovery_codes_remaining: 0,
+            require_totp_for_trusted: false,
+            require_totp_even_with_piv: false,
+            allow_host_hybrid_gfx: kuku_remote::gfx_hybrid::host_allows_hybrid_gfx(),
         }
     }
+}
+
+
+pub fn signed_in_official_account_uid(state: &RemoteAppState) -> Option<String> {
+    let acc = state.account.read().ok()?;
+    if !acc.signed_in {
+        return None;
+    }
+    let lease_uid = acc
+        .lease
+        .as_ref()
+        .map(|l| l.user_id.trim())
+        .filter(|s| !s.is_empty() && !s.starts_with("private:"))?;
+    if acc
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    Some(lease_uid.to_owned())
+}
+
+pub fn canonical_mobile_antifraud_declaration(os_label: &str, locale: Option<&str>) -> String {
+    kuku_remote::mobile_antifraud::canonical_mobile_antifraud_declaration(os_label, locale)
+}
+
+pub fn mobile_antifraud_declaration_matches(typed: &str, expected: &str) -> bool {
+    kuku_remote::mobile_antifraud::mobile_antifraud_declaration_matches(typed, expected)
+}
+
+pub fn begin_mobile_host_antifraud_challenge(
+    locale: Option<String>,
+    state: &RemoteAppState,
+) -> Result<crate::MobileHostAntiFraudChallengeView, String> {
+    let mobile_self_only =
+        crate::mobile_policy::is_mobile_self_account_only_for_platform(current_os_label(), &state.data_dir);
+    if mobile_self_only && signed_in_official_account_uid(state).is_none() {
+        return Err(
+            "MOBILE_HOST_ACCOUNT_REQUIRED: 为防范诈骗，手机端被控仅允许登录官方账号后本人自控，请先登录您的账号"
+                .into(),
+        );
+    }
+    let (challenge_state, view) = kuku_remote::mobile_antifraud::create_challenge(
+        current_os_label(),
+        locale.as_deref(),
+        mobile_self_only,
+    );
+    if let Ok(mut guard) = state.mobile_host_antifraud_challenge.lock() {
+        *guard = Some(challenge_state);
+    }
+    Ok(view)
+}
+
+pub fn advance_mobile_host_antifraud_step(
+    challenge_id: String,
+    step: u8,
+    state: &RemoteAppState,
+) -> Result<crate::MobileAntiFraudStepAdvanceView, String> {
+    let mut guard = state
+        .mobile_host_antifraud_challenge
+        .lock()
+        .map_err(|_| "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈状态锁异常".to_owned())?;
+    kuku_remote::mobile_antifraud::advance_step(&mut guard, &challenge_id, step)
+}
+
+pub fn submit_mobile_host_antifraud_quiz(
+    challenge_id: String,
+    step: u8,
+    option_id: String,
+    state: &RemoteAppState,
+) -> Result<crate::MobileAntiFraudQuizSubmitView, String> {
+    let mut guard = state
+        .mobile_host_antifraud_challenge
+        .lock()
+        .map_err(|_| "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈状态锁异常".to_owned())?;
+    kuku_remote::mobile_antifraud::submit_quiz(&mut guard, &challenge_id, step, &option_id)
+}
+
+pub fn cancel_mobile_host_antifraud_challenge(state: &RemoteAppState) {
+    if let Ok(mut guard) = state.mobile_host_antifraud_challenge.lock() {
+        *guard = None;
+    }
+}
+
+#[cfg(feature = "role-agent")]
+fn verify_and_consume_mobile_antifraud_challenge(
+    state: &RemoteAppState,
+    challenge_id: Option<&str>,
+    declaration: Option<&str>,
+) -> Result<(), String> {
+    let mut guard = state
+        .mobile_host_antifraud_challenge
+        .lock()
+        .map_err(|_| "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈状态锁异常".to_owned())?;
+    kuku_remote::mobile_antifraud::verify_and_consume(&mut guard, challenge_id, declaration)
 }
 
 /// Disconnects all currently active remote controllers immediately via `SessionKicked`
@@ -2578,33 +4385,41 @@ pub fn resume_agent_hosting_inner(
         )
     ))]
     {
-        let (screen_ok, input_ok) = state.agent_backend.permission_grants();
         let os_lbl = current_os_label();
+        let mobile_self_only =
+            crate::agent_host::is_mobile_self_account_only_for_platform(os_lbl, &state.data_dir);
+        let (screen_ok, input_ok) = state.agent_backend.permission_grants();
         let desktop_terminal_ready = matches!(os_lbl, "macos" | "windows" | "linux")
             && state.agent_backend.status_view().allow_remote_terminal;
         if !desktop_terminal_ready {
             crate::agent_host::validate_host_permissions(os_lbl, screen_ok, input_ok)?;
         }
 
-        let has_standby_cfg = state
-            .standby_sh_config
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .is_some();
-        let has_account_uid = state
-            .account
-            .read()
-            .ok()
-            .and_then(|a| a.lease.as_ref().map(|l| l.user_id.clone()));
-        if let Some(uid) = has_account_uid {
+        let official_uid = signed_in_official_account_uid(state);
+        if mobile_self_only {
+            let Some(uid) = official_uid else {
+                return Err(
+                    "MOBILE_HOST_ACCOUNT_REQUIRED: 手机端被控仅允许登录官方账号后本人自控（不支持未登录或自建直连），请先登录您的账号"
+                        .into(),
+                );
+            };
             state.agent_backend.set_bound_user_id(Some(uid));
-        }
-        if state.agent_backend.bound_account_user_id().is_none()
-            && !state.agent_backend.has_any_active_verification()
-            && !has_standby_cfg
-        {
-            return Err("请先登录账号，或开启安全码 / 5分钟安全令牌 / 手动接收申请".into());
+        } else {
+            let has_sh_relay = resolve_preferred_self_hosted_relay(state, None).is_some();
+            let has_account_uid = state
+                .account
+                .read()
+                .ok()
+                .and_then(|a| a.lease.as_ref().map(|l| l.user_id.clone()));
+            if let Some(uid) = has_account_uid {
+                state.agent_backend.set_bound_user_id(Some(uid));
+            }
+            if state.agent_backend.bound_account_user_id().is_none()
+                && !state.agent_backend.has_any_active_verification()
+                && !has_sh_relay
+            {
+                return Err("请先登录账号，或开启安全码 / 5分钟安全令牌 / 手动接收申请".into());
+            }
         }
         let _port = state
             .agent_backend
@@ -2667,6 +4482,105 @@ pub async fn disconnect_active_agent_sessions(
 pub async fn resume_agent_hosting(
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
+    resume_agent_hosting_with_proof(None, None, false, true, None, state).await
+}
+
+pub async fn resume_agent_hosting_with_proof(
+    antifraud_challenge_id: Option<String>,
+    antifraud_declaration: Option<String>,
+    auto_restore: bool,
+    remember_antifraud_ack: bool,
+    locale: Option<String>,
+    state: &RemoteAppState,
+) -> Result<AgentHostStatusView, String> {
+    if crate::mobile_policy::is_mobile_platform(current_os_label()) {
+        #[cfg(feature = "role-agent")]
+        {
+            let already_active = !state.agent_backend.is_shield_paused();
+            let official_uid = signed_in_official_account_uid(state);
+            let self_only =
+                crate::mobile_policy::is_mobile_self_account_only_enforced(&state.data_dir);
+            let already_acked = state
+                .agent_backend
+                .has_valid_mobile_antifraud_ack(official_uid.as_deref(), self_only);
+            let auto_allowed = auto_restore
+                && state.agent_backend.should_auto_restore_hosting()
+                && (!self_only || official_uid.is_some());
+            if !already_active && !auto_allowed && !already_acked {
+                let effective_locale = locale
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        get_ui_preferences(state)
+                            .language
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                #[cfg(feature = "cloud")]
+                let observed_country = {
+                    let cur = kuku_remote::mobile_antifraud::observed_client_country();
+                    if !kuku_remote::mobile_antifraud::is_chinese_locale(effective_locale.as_deref())
+                        && cur.is_none()
+                        && official_uid.is_some()
+                    {
+                        let cloud_url = state
+                            .account
+                            .read()
+                            .ok()
+                            .and_then(|a| a.cloud_url.clone())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(2500),
+                            kuku_remote::refresh_network_profile_from_cloud(&cloud_url),
+                        )
+                        .await;
+                        kuku_remote::mobile_antifraud::observed_client_country()
+                    } else {
+                        cur
+                    }
+                };
+                #[cfg(not(feature = "cloud"))]
+                let observed_country = kuku_remote::mobile_antifraud::observed_client_country();
+                let quiz_required =
+                    kuku_remote::mobile_antifraud::requires_mobile_antifraud_quiz_enforced(
+                        effective_locale.as_deref(),
+                        observed_country.as_deref(),
+                    );
+                if quiz_required {
+                    verify_and_consume_mobile_antifraud_challenge(
+                        state,
+                        antifraud_challenge_id.as_deref(),
+                        antifraud_declaration.as_deref(),
+                    )?;
+                    if remember_antifraud_ack {
+                        state
+                            .agent_backend
+                            .record_mobile_antifraud_ack(official_uid.as_deref());
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "role-agent"))]
+        {
+            let _ = (
+                antifraud_challenge_id,
+                antifraud_declaration,
+                auto_restore,
+                remember_antifraud_ack,
+                locale,
+            );
+        }
+    } else {
+        let _ = (
+            antifraud_challenge_id,
+            antifraud_declaration,
+            auto_restore,
+            remember_antifraud_ack,
+            locale,
+        );
+    }
     resume_agent_hosting_inner(state)
 }
 
@@ -2686,26 +4600,31 @@ pub async fn set_local_device_name(
     reconfigure_private_cloud_standby(state);
     sync_cloud_mesh_registration_inner(state);
 
-    let cloud_commit = {
-        let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
-        match (acc.signed_in, acc.cloud_url, acc.access_token) {
-            (true, Some(url), Some(tok)) if !tok.trim().is_empty() => {
-                let reg_snapshot = state.cloud_handle.lock().ok().and_then(|ch| {
-                    ch.as_ref()
-                        .map(|h| h.push_live_registration(&resolved, None, None))
-                });
-                reg_snapshot.map(|reg| (url, tok, reg))
+    #[cfg(feature = "cloud")]
+    {
+        let cloud_commit = {
+            let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
+            match (acc.signed_in, acc.cloud_url, acc.access_token) {
+                (true, Some(url), Some(tok)) if !tok.trim().is_empty() => {
+                    let reg_snapshot = state.cloud.handle.lock().ok().and_then(|ch| {
+                        ch.as_ref()
+                            .map(|h| h.push_live_registration(&resolved, None, None))
+                    });
+                    reg_snapshot.map(|reg| (url, tok, reg))
+                }
+                _ => None,
             }
-            _ => None,
+        };
+        if let Some((url, tok, reg)) = cloud_commit {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(1800),
+                CloudClient::new(&url).register_device(&tok, &reg),
+            )
+            .await;
         }
-    };
-    if let Some((url, tok, reg)) = cloud_commit {
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(1800),
-            CloudClient::new(&url).register_device(&tok, &reg),
-        )
-        .await;
     }
+    #[cfg(not(feature = "cloud"))]
+    let _ = resolved;
 
     #[cfg(not(mobile))]
     state.ui_port().refresh_tray_and_guard();
@@ -2722,6 +4641,57 @@ pub async fn set_agent_host_preferences(
     guard_banner_mode: Option<String>,
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
+    set_agent_host_preferences_with_overlay_and_mobile_guard(
+        remember_hosting_state,
+        launch_at_login,
+        close_to_tray,
+        silent_autostart,
+        lan_only_mode,
+        guard_banner_mode,
+        None,
+        None,
+        state,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn set_agent_host_preferences_with_overlay(
+    remember_hosting_state: Option<bool>,
+    launch_at_login: Option<bool>,
+    close_to_tray: Option<bool>,
+    silent_autostart: Option<bool>,
+    lan_only_mode: Option<bool>,
+    guard_banner_mode: Option<String>,
+    lan_allow_overlay_mesh: Option<bool>,
+    state: &RemoteAppState,
+) -> Result<AgentHostStatusView, String> {
+    set_agent_host_preferences_with_overlay_and_mobile_guard(
+        remember_hosting_state,
+        launch_at_login,
+        close_to_tray,
+        silent_autostart,
+        lan_only_mode,
+        guard_banner_mode,
+        lan_allow_overlay_mesh,
+        None,
+        state,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn set_agent_host_preferences_with_overlay_and_mobile_guard(
+    remember_hosting_state: Option<bool>,
+    launch_at_login: Option<bool>,
+    close_to_tray: Option<bool>,
+    silent_autostart: Option<bool>,
+    lan_only_mode: Option<bool>,
+    guard_banner_mode: Option<String>,
+    lan_allow_overlay_mesh: Option<bool>,
+    mobile_guard_overlay_mode: Option<String>,
+    state: &RemoteAppState,
+) -> Result<AgentHostStatusView, String> {
     Box::pin(async move {
         if let Some(autostart) = launch_at_login {
             let _ = crate::autostart::set_autostart_enabled(autostart)?;
@@ -2733,17 +4703,30 @@ pub async fn set_agent_host_preferences(
                 close_to_tray,
                 silent_autostart,
             );
-            if lan_only_mode.is_some() || guard_banner_mode.is_some() {
-                let (prev_lan, next_lan) = state
+            if let Some(ref mode) = mobile_guard_overlay_mode {
+                state.agent_backend.set_mobile_guard_overlay_mode(mode);
+            }
+            if lan_only_mode.is_some()
+                || guard_banner_mode.is_some()
+                || lan_allow_overlay_mesh.is_some()
+            {
+                let (prev_lan, next_lan, prev_overlay, next_overlay) = state
                     .agent_backend
-                    .set_lan_only_and_guard_banner_options(
+                    .set_lan_only_and_guard_banner_options_with_overlay(
                         lan_only_mode,
                         guard_banner_mode.as_deref(),
+                        lan_allow_overlay_mesh,
                     );
-                apply_lan_only_transition(state, prev_lan, next_lan);
+                apply_lan_only_transition_with_overlay(
+                    state,
+                    prev_lan,
+                    next_lan,
+                    prev_overlay,
+                    next_overlay,
+                );
             }
             state.ui_port().refresh_tray_and_guard();
-            Ok(state.agent_backend.status_view())
+            Ok(get_agent_host_status_inner(state))
         }
         #[cfg(not(feature = "role-agent"))]
         {
@@ -2753,6 +4736,8 @@ pub async fn set_agent_host_preferences(
                 silent_autostart,
                 lan_only_mode,
                 guard_banner_mode,
+                lan_allow_overlay_mesh,
+                mobile_guard_overlay_mode,
             );
             Ok(get_agent_host_status_inner(state))
         }
@@ -2848,9 +4833,40 @@ pub async fn set_linux_prefer_drm_capture(
         let _ = state;
         crate::desktop_host::set_linux_prefer_drm_capture(enabled);
     }
+    #[cfg(target_os = "linux")]
+    if enabled {
+        crate::desktop_host::platform::invalidate_linux_capture_caches();
+        if crate::linux::helper_ipc::is_helper_connected_or_available() {
+            crate::linux::pipewire_capture::shutdown_portal_session();
+        }
+    }
     tokio::task::spawn_blocking(crate::linux_service::get_linux_prelogin_status)
         .await
         .map_err(|e| e.to_string())
+}
+
+pub async fn set_linux_close_portal_on_idle(
+    state: &RemoteAppState,
+    enabled: bool,
+) -> Result<AgentHostStatusView, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.set_linux_close_portal_on_idle(enabled);
+        #[cfg(target_os = "linux")]
+        if enabled && state.agent_backend.active_controller_count() == 0 {
+            crate::linux::pipewire_capture::shutdown_portal_session();
+        }
+        Ok(state.agent_backend.status_view())
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        crate::desktop_host::set_linux_close_portal_on_idle(enabled);
+        #[cfg(target_os = "linux")]
+        if enabled {
+            crate::linux::pipewire_capture::shutdown_portal_session();
+        }
+        Ok(get_agent_host_status_inner(state))
+    }
 }
 
 pub async fn reset_linux_wayland_portal_token(
@@ -2909,9 +4925,20 @@ pub async fn prepare_local_virtual_display_driver(
 pub async fn set_local_virtual_display_active(
     active: bool,
 ) -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
+    set_local_virtual_display_active_with_preset(active, None, None, None).await
+}
+
+pub async fn set_local_virtual_display_active_with_preset(
+    active: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    hi_dpi: Option<bool>,
+) -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
     tokio::task::spawn_blocking(move || {
         if active {
-            crate::desktop_host::prepare_virtual_display_driver(true)
+            crate::desktop_host::prepare_virtual_display_driver_with_preset(
+                true, width, height, hi_dpi,
+            )
         } else {
             let _ = crate::desktop_host::remove_virtual_display("all");
             Ok(crate::desktop_host::virtual_display_host_status())
@@ -3178,10 +5205,13 @@ pub fn dismiss_auto_rollback_notice(state: &RemoteAppState) {
     crate::ota_rollback::dismiss_auto_rollback_notice(&state.data_dir);
 }
 
-#[cfg(not(any(
-    target_os = "ios",
-    all(target_os = "android", not(feature = "role-agent"))
-)))]
+#[cfg(all(
+    feature = "cloud",
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
 struct RollbackFeedbackBuildArgs<'a> {
     from_version: &'a str,
     to_version: &'a str,
@@ -3195,10 +5225,13 @@ struct RollbackFeedbackBuildArgs<'a> {
     crash_summary: Option<String>,
 }
 
-#[cfg(not(any(
-    target_os = "ios",
-    all(target_os = "android", not(feature = "role-agent"))
-)))]
+#[cfg(all(
+    feature = "cloud",
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
 fn build_rollback_feedback_request(
     args: RollbackFeedbackBuildArgs<'_>,
 ) -> kuku_proto::CloudFeedbackSubmitRequest {
@@ -3305,6 +5338,7 @@ fn build_rollback_feedback_request(
         app_version: Some(to_version.to_owned()),
         system_info,
         contact_email: None,
+        email_notify: Some(false),
         screenshots: Vec::new(),
         diagnostic_log: diag_log,
         consented_fields,
@@ -3403,6 +5437,7 @@ async fn rollback_last_hot_update_inner(
                 crate::thread_guard::execute_global_ordered_shutdown(400);
                 ui.mark_quitting();
                 kuku_proto::mark_clean_process_exit(&data_dir);
+                crate::desktop_host::restore_all_display_resolutions();
                 crate::desktop_host::release_single_instance_mutex();
                 ui.close_or_destroy_all_windows();
                 crate::ota_rollback::relaunch_restored_core_binary(&tx_clone, true);
@@ -3428,6 +5463,7 @@ async fn flush_pending_rollback_feedback_inner(
     state: &RemoteAppState,
 ) -> Result<Option<kuku_proto::CloudFeedbackSubmitResponse>, String> {
     #[cfg(any(
+        not(feature = "cloud"),
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     ))]
@@ -3436,10 +5472,13 @@ async fn flush_pending_rollback_feedback_inner(
         Ok(None)
     }
 
-    #[cfg(not(any(
-        target_os = "ios",
-        all(target_os = "android", not(feature = "role-agent"))
-    )))]
+    #[cfg(all(
+        feature = "cloud",
+        not(any(
+            target_os = "ios",
+            all(target_os = "android", not(feature = "role-agent"))
+        ))
+    ))]
     {
         let Some(draft) = crate::ota_rollback::load_pending_rollback_feedback(&state.data_dir)
         else {
@@ -3502,18 +5541,26 @@ async fn submit_auto_rollback_feedback_inner(
     state: &RemoteAppState,
 ) -> Result<kuku_proto::CloudFeedbackSubmitResponse, String> {
     #[cfg(any(
+        not(feature = "cloud"),
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     ))]
     {
         let _ = (input, state);
-        Err("当前版本不支持回退反馈".into())
+        Err(if cfg!(not(feature = "cloud")) {
+            crate::cloud_account::CLOUD_DISABLED_ERR.into()
+        } else {
+            "当前版本不支持回退反馈".into()
+        })
     }
 
-    #[cfg(not(any(
-        target_os = "ios",
-        all(target_os = "android", not(feature = "role-agent"))
-    )))]
+    #[cfg(all(
+        feature = "cloud",
+        not(any(
+            target_os = "ios",
+            all(target_os = "android", not(feature = "role-agent"))
+        ))
+    ))]
     {
         let Some(notice) = crate::ota_rollback::load_auto_rollback_notice(&state.data_dir) else {
             return Err("未找到自动回退记录".into());
@@ -3572,6 +5619,7 @@ pub fn official_update_cloud_base_url(state: &RemoteAppState) -> String {
     DEFAULT_OFFICIAL_CLOUD_URL.to_owned()
 }
 
+#[cfg(feature = "cloud")]
 pub async fn check_app_update(
     state: &RemoteAppState,
 ) -> Result<kuku_remote::AppUpdateCheckView, String> {
@@ -3579,7 +5627,7 @@ pub async fn check_app_update(
 }
 
 pub fn is_pure_self_hosted_or_community_mode(state: &RemoteAppState) -> bool {
-    if crate::ota_updater::is_community_build() {
+    if !crate::cloud_account::CLOUD_ENABLED || crate::ota_updater::is_community_build() {
         return true;
     }
     let signed_in = state.account.read().map(|a| a.signed_in).unwrap_or(false);
@@ -3591,6 +5639,70 @@ pub fn is_pure_self_hosted_or_community_mode(state: &RemoteAppState) -> bool {
             .unwrap_or(true)
 }
 
+#[cfg(feature = "cloud")]
+async fn downgrade_ui_hot_view_fallback(
+    data_dir: &Path,
+    base: &str,
+    slot: &str,
+    native_ver: &str,
+    view: &mut kuku_remote::AppUpdateCheckView,
+    force_downgrade: bool,
+) {
+    if view.update_mode != "ui_hot" {
+        return;
+    }
+    let blacklisted = crate::ota_updater::is_hot_ui_version_blacklisted(
+        data_dir,
+        &view.latest_version,
+    ) || view
+        .ota_ui_bundle
+        .as_ref()
+        .is_some_and(|b| crate::ota_updater::is_hot_ui_version_blacklisted(data_dir, &b.version));
+    if !force_downgrade && !blacklisted {
+        return;
+    }
+    view.ota_ui_bundle = None;
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(ref patch) = view.ota_core_patch {
+        let core_patch_allowed = !cfg!(target_os = "linux")
+            || is_linux_core_patch_eligible(detect_linux_install_kind());
+        if core_patch_allowed {
+            view.update_mode = "core_silent".to_owned();
+            if patch.file_size_bytes > 0 {
+                view.file_size_bytes = patch.file_size_bytes;
+            }
+            return;
+        }
+    }
+
+    if !view.download_url.trim().is_empty()
+        && crate::ota_updater::is_native_full_installer_artifact(&view.file_name, &view.download_url)
+    {
+        view.update_mode = "full_installer".to_owned();
+        return;
+    }
+
+    if let Ok(full_fallback) = CloudClient::new(base)
+        .check_latest_release("kuku-remote", slot, native_ver)
+        .await
+        && full_fallback.has_update
+        && !full_fallback.download_url.trim().is_empty()
+    {
+        let mut next = full_fallback;
+        if next.update_mode.trim().is_empty() || next.update_mode == "ui_hot" {
+            next.update_mode = "full_installer".to_owned();
+        }
+        next.ota_ui_bundle = None;
+        *view = next;
+        return;
+    }
+
+    view.update_mode = "none".to_owned();
+    view.has_update = false;
+}
+
+#[cfg(feature = "cloud")]
 async fn check_app_update_inner(
     state: &RemoteAppState,
 ) -> Result<kuku_remote::AppUpdateCheckView, String> {
@@ -3608,6 +5720,7 @@ async fn check_app_update_inner(
             file_size_bytes: 0,
             sha256: String::new(),
             download_url: "https://github.com/kukuvm/kuku-remote/releases/latest".to_owned(),
+            download_mirrors: Vec::new(),
             published_at: String::new(),
             update_mode: "none".to_owned(),
             is_major_baseline_update: false,
@@ -3620,7 +5733,7 @@ async fn check_app_update_inner(
         });
     }
     let base = official_update_cloud_base_url(state);
-    let view = CloudClient::new(&base)
+    let mut view = CloudClient::new(&base)
         .check_smart_app_update(
             "kuku-remote",
             slot,
@@ -3630,7 +5743,49 @@ async fn check_app_update_inner(
             crate::ota_updater::split_ota_enabled(),
         )
         .await?;
-    if let Ok(mut guard) = state.cached_update_check.write() {
+    downgrade_ui_hot_view_fallback(&state.data_dir, &base, slot, &native_ver, &mut view, false)
+        .await;
+    if let Ok(mut guard) = state.cloud.cached_update_check.write() {
+        *guard = Some((base, effective_ver, view.clone(), std::time::Instant::now()));
+    }
+    Ok(view)
+}
+
+#[cfg(any(feature = "cloud", test))]
+fn resolve_force_official_update_flags(
+    latest_version: &str,
+    native_version: &str,
+    is_community: bool,
+) -> (bool, &'static str) {
+    if !is_community && !kuku_proto::is_newer_semver(latest_version, native_version) {
+        (false, "none")
+    } else {
+        (true, "full_installer")
+    }
+}
+
+#[cfg(feature = "cloud")]
+pub async fn force_official_update_check(
+    state: &RemoteAppState,
+) -> Result<kuku_remote::AppUpdateCheckView, String> {
+    let slot = current_update_platform_slot();
+    let native_ver = kuku_proto::native_build_version();
+    let effective_ver = kuku_proto::app_display_version();
+    let base = official_update_cloud_base_url(state);
+    let mut view = CloudClient::new(&base)
+        .check_latest_release("kuku-remote", slot, "0.0.0.000")
+        .await?;
+    view.current_version = effective_ver.clone();
+    let (has_update, update_mode) = resolve_force_official_update_flags(
+        &view.latest_version,
+        &native_ver,
+        crate::ota_updater::is_community_build(),
+    );
+    view.has_update = has_update;
+    view.update_mode = update_mode.to_owned();
+    view.ota_ui_bundle = None;
+    view.ota_core_patch = None;
+    if let Ok(mut guard) = state.cloud.cached_update_check.write() {
         *guard = Some((base, effective_ver, view.clone(), std::time::Instant::now()));
     }
     Ok(view)
@@ -3691,12 +5846,156 @@ pub fn open_external_url(ui: &dyn crate::ui_port::UiPort, url: String) -> Result
     open_platform_external_url(ui, clean)
 }
 
+#[cfg(feature = "cloud")]
+struct ActiveOtaRunWaiter {
+    run_id: u64,
+    rx: tokio::sync::watch::Receiver<Option<Result<String, String>>>,
+}
+
+#[cfg(feature = "cloud")]
+static INFLIGHT_OTA_WAITER: std::sync::Mutex<Option<ActiveOtaRunWaiter>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "cloud")]
+fn inflight_ota_waiter_slot() -> &'static std::sync::Mutex<Option<ActiveOtaRunWaiter>> {
+    &INFLIGHT_OTA_WAITER
+}
+
+#[cfg(all(
+    feature = "cloud",
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+struct FallbackSuppressErrorUiPort(Arc<dyn crate::ui_port::UiPort>);
+
+#[cfg(all(
+    feature = "cloud",
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+impl crate::ui_port::UiPort for FallbackSuppressErrorUiPort {
+    fn emit_json(&self, event: &str, payload: serde_json::Value) {
+        if event == "app-update-progress"
+            && payload.get("stage").and_then(|v| v.as_str()) == Some("error")
+        {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "ota.tier_fallback_suppressed",
+                payload
+                    .get("detail")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("suppressed intermediate tier error"),
+            );
+            return;
+        }
+        self.0.emit_json(event, payload);
+    }
+
+    fn request_exit(&self, code: i32) {
+        self.0.request_exit(code);
+    }
+
+    fn mark_quitting(&self) {
+        self.0.mark_quitting();
+    }
+
+    fn refresh_tray_and_guard(&self) {
+        self.0.refresh_tray_and_guard();
+    }
+
+    fn show_main_window(&self, section: Option<&str>) {
+        self.0.show_main_window(section);
+    }
+
+    fn has_window(&self, label: &str) -> bool {
+        self.0.has_window(label)
+    }
+
+    fn is_window_visible(&self, label: &str) -> bool {
+        self.0.is_window_visible(label)
+    }
+
+    fn close_or_destroy_all_windows(&self) {
+        self.0.close_or_destroy_all_windows();
+    }
+
+    fn on_data_dir_ready(&self, data_dir: &Path) {
+        self.0.on_data_dir_ready(data_dir);
+    }
+
+    fn spawn_app_sso_poller(
+        &self,
+        ticket_id: String,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        expires_at_ms: u64,
+    ) {
+        self.0
+            .spawn_app_sso_poller(ticket_id, shutdown_rx, expires_at_ms);
+    }
+
+    fn stop_agent_sessions(&self, stop_all: bool, reason: &str) {
+        self.0.stop_agent_sessions(stop_all, reason);
+    }
+
+    fn force_sign_out_state(&self, reason: &str) -> bool {
+        self.0.force_sign_out_state(reason)
+    }
+
+    fn broadcast_ota_handoff(&self, new_version: &str, estimated_ms: u32) -> bool {
+        self.0.broadcast_ota_handoff(new_version, estimated_ms)
+    }
+
+    fn stop_host_network_handles(&self) {
+        self.0.stop_host_network_handles();
+    }
+
+    fn is_lite_shell(&self) -> bool {
+        self.0.is_lite_shell()
+    }
+
+    #[cfg(target_os = "android")]
+    fn android_agent_call(
+        &self,
+        method: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.0.android_agent_call(method, payload)
+    }
+
+    #[cfg(target_os = "android")]
+    fn android_install_apk(&self, apk_path: &str) -> Result<(), String> {
+        self.0.android_install_apk(apk_path)
+    }
+
+    #[cfg(target_os = "android")]
+    fn android_open_external_url(&self, url: &str) -> Result<(), String> {
+        self.0.android_open_external_url(url)
+    }
+}
+
+pub fn get_app_update_state(state: &RemoteAppState) -> crate::ota_updater::AppUpdateStateView {
+    crate::ota_updater::get_app_update_state(Some(&state.data_dir))
+}
+
 pub async fn download_and_install_app_update(
     state: &RemoteAppState,
 ) -> Result<String, String> {
-    Box::pin(download_and_install_app_update_outer(state)).await
+    #[cfg(not(feature = "cloud"))]
+    {
+        let _ = state;
+        Err(crate::cloud_account::CLOUD_DISABLED_ERR.into())
+    }
+    #[cfg(feature = "cloud")]
+    {
+        Box::pin(download_and_install_app_update_outer(state)).await
+    }
 }
 
+#[cfg(any(feature = "cloud", test))]
 pub(crate) fn check_lite_inplace_update_supported(is_lite: bool) -> Result<(), String> {
     if is_lite {
         return Err(
@@ -3707,6 +6006,7 @@ pub(crate) fn check_lite_inplace_update_supported(is_lite: bool) -> Result<(), S
     Ok(())
 }
 
+#[cfg(feature = "cloud")]
 async fn download_and_install_app_update_outer(
     state: &RemoteAppState,
 ) -> Result<String, String> {
@@ -3714,8 +6014,10 @@ async fn download_and_install_app_update_outer(
     let ui = state.ui_port();
     let base = official_update_cloud_base_url(state);
     let data_dir = state.data_dir.clone();
+    let slot = current_update_platform_slot();
     let effective_ver = kuku_proto::app_display_version();
     let cached_fresh = state
+        .cloud
         .cached_update_check
         .read()
         .ok()
@@ -3735,50 +6037,241 @@ async fn download_and_install_app_update_outer(
         .as_ref()
         .map(|v| v.latest_version.clone())
         .unwrap_or_default();
+    let fallback_total = cached_fresh
+        .as_ref()
+        .map(|v| v.file_size_bytes)
+        .unwrap_or(0);
+
+    let run_id = match crate::ota_updater::acquire_ota_update_run(Some(&data_dir)) {
+        crate::ota_updater::OtaAcquireResult::Acquired { run_id } => run_id,
+        crate::ota_updater::OtaAcquireResult::Active(active_view) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "ota.join_inflight",
+                &format!("joining existing in-flight run_id={}", active_view.run_id),
+            );
+            let rx_opt = inflight_ota_waiter_slot()
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().filter(|w| w.run_id == active_view.run_id).map(|w| w.rx.clone()));
+            if let Some(mut rx) = rx_opt {
+                loop {
+                    if let Some(done) = rx.borrow_and_update().clone() {
+                        return done;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+            let after = crate::ota_updater::get_app_update_state(Some(&data_dir));
+            if let Some(fail) = after.last_failure {
+                return Err(fail.error);
+            }
+            return Ok(format!("ota_in_progress:{}", active_view.run_id));
+        }
+    };
+
+    let (wait_tx, wait_rx) = tokio::sync::watch::channel::<Option<Result<String, String>>>(None);
+    if let Ok(mut g) = inflight_ota_waiter_slot().lock() {
+        *g = Some(ActiveOtaRunWaiter {
+            run_id,
+            rx: wait_rx,
+        });
+    }
+
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "ota.start",
+        &format!("run_id={run_id} slot={slot} current={effective_ver} target={fallback_ver}"),
+    );
+    crate::ota_updater::emit_app_update_progress_for_run(
+        Some(ui.as_ref()),
+        run_id,
+        crate::ota_updater::OtaProgressUpdate {
+            stage: "downloading",
+            version: &fallback_ver,
+            downloaded_bytes: 0,
+            total_bytes: fallback_total,
+            speed_bps: 0,
+            detail: "正在准备下载更新...",
+        },
+    );
 
     // Run inside `tokio::spawn` so even an unexpected panic in an HTTP/TLS/IO worker is caught
     // cleanly by `JoinHandle` instead of dropping caller IPC resolvers at 0%.
     let ui_for_task = Arc::clone(&ui);
     let base_for_task = base.clone();
+    let data_dir_for_task = data_dir.clone();
+    let fallback_ver_for_task = fallback_ver.clone();
+    let wait_tx_for_task = wait_tx.clone();
     let join_res = crate::spawn_bg(async move {
-        Box::pin(download_and_install_app_update_inner(
-            ui_for_task,
+        let (res, next_cache) = Box::pin(download_and_install_app_update_inner(
+            Arc::clone(&ui_for_task),
             base_for_task,
-            data_dir,
+            data_dir_for_task.clone(),
             cached_fresh,
         ))
-        .await
+        .await;
+        match &res {
+            Ok(msg) => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "ota.success",
+                    &format!("run_id={run_id} slot={slot} result={msg}"),
+                );
+                crate::ota_updater::finish_ota_update_run(
+                    run_id,
+                    Some(&data_dir_for_task),
+                    None,
+                );
+            }
+            Err(err_msg) => {
+                let snap = crate::ota_updater::get_app_update_state(None);
+                let stage = snap
+                    .latest_progress
+                    .as_ref()
+                    .map(|p| p.stage.as_str())
+                    .filter(|s| !s.is_empty() && *s != "error" && *s != "failed")
+                    .unwrap_or("downloading")
+                    .to_owned();
+                let fail_ver = snap
+                    .latest_progress
+                    .as_ref()
+                    .map(|p| p.version.clone())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| fallback_ver_for_task.clone());
+                let mirror_errors =
+                    crate::ota_updater::ota_update_coordinator().last_mirror_errors();
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Error,
+                    "ota.failed",
+                    &format!(
+                        "run_id={run_id} slot={slot} version={fail_ver} stage={stage} mirror_errors={} err={err_msg}",
+                        mirror_errors.len()
+                    ),
+                );
+                crate::ota_updater::emit_app_update_progress_for_run(
+                    Some(ui_for_task.as_ref()),
+                    run_id,
+                    crate::ota_updater::OtaProgressUpdate {
+                        stage: "error",
+                        version: &fail_ver,
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        speed_bps: 0,
+                        detail: err_msg,
+                    },
+                );
+                let persisted = crate::ota_updater::PersistedOtaFailure {
+                    version: fail_ver,
+                    stage,
+                    error: err_msg.clone(),
+                    mirror_errors,
+                    platform_slot: slot.to_owned(),
+                    timestamp_ms: kuku_remote::now_epoch_ms(),
+                };
+                crate::ota_updater::finish_ota_update_run(
+                    run_id,
+                    Some(&data_dir_for_task),
+                    Some(&persisted),
+                );
+            }
+        }
+        if let Ok(mut g) = inflight_ota_waiter_slot().lock()
+            && g.as_ref().is_some_and(|w| w.run_id == run_id)
+        {
+            *g = None;
+        }
+        let _ = wait_tx_for_task.send(Some(res.clone()));
+        (res, next_cache)
     })
     .await;
 
     match join_res {
         Ok((res, next_cache)) => {
-            if let Ok(mut guard) = state.cached_update_check.write() {
+            if let Ok(mut guard) = state.cloud.cached_update_check.write() {
                 *guard = next_cache.map(|v| (base, effective_ver, v, std::time::Instant::now()));
             }
             res
         }
         Err(join_err) => {
             let msg = format!("更新任务异常中断，请重试或前往官网下载新版本 ({join_err})");
-            crate::ota_updater::emit_app_update_progress(
-                Some(ui.as_ref()),
-                "error",
-                &fallback_ver,
-                0,
-                0,
-                0,
-                &msg,
+            let mirror_errors = crate::ota_updater::ota_update_coordinator().last_mirror_errors();
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Error,
+                "ota.failed",
+                &format!("run_id={run_id} slot={slot} version={fallback_ver} panic={msg}"),
             );
+            crate::ota_updater::emit_app_update_progress_for_run(
+                Some(ui.as_ref()),
+                run_id,
+                crate::ota_updater::OtaProgressUpdate {
+                    stage: "error",
+                    version: &fallback_ver,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    speed_bps: 0,
+                    detail: &msg,
+                },
+            );
+            let persisted = crate::ota_updater::PersistedOtaFailure {
+                version: fallback_ver,
+                stage: "downloading".to_owned(),
+                error: msg.clone(),
+                mirror_errors,
+                platform_slot: slot.to_owned(),
+                timestamp_ms: kuku_remote::now_epoch_ms(),
+            };
+            crate::ota_updater::finish_ota_update_run(
+                run_id,
+                Some(&data_dir),
+                Some(&persisted),
+            );
+            if let Ok(mut g) = inflight_ota_waiter_slot().lock()
+                && g.as_ref().is_some_and(|w| w.run_id == run_id)
+            {
+                *g = None;
+            }
+            let _ = wait_tx.send(Some(Err(msg.clone())));
             Err(msg)
         }
     }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn is_non_recoverable_ota_security_error(err: &str) -> bool {
     crate::ota_updater::is_non_recoverable_ota_security_error(err)
 }
 
+#[cfg(all(feature = "cloud", not(target_os = "ios")))]
+fn fail_update_and_silent_flash_exit(
+    ui: &Arc<dyn crate::ui_port::UiPort>,
+    data_dir: &std::path::Path,
+    target_version: &str,
+) -> String {
+    let msg = "更新失败".to_owned();
+    crate::ota_updater::emit_app_update_progress(
+        Some(ui.as_ref()),
+        "error",
+        target_version,
+        0,
+        0,
+        0,
+        &msg,
+    );
+    kuku_proto::mark_clean_process_exit(data_dir);
+    ui.mark_quitting();
+    let ui_exit = Arc::clone(ui);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(380));
+        ui_exit.request_exit(1);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        std::process::exit(1);
+    });
+    msg
+}
+
+#[cfg(feature = "cloud")]
 async fn download_and_install_app_update_inner(
     ui: Arc<dyn crate::ui_port::UiPort>,
     base: String,
@@ -3812,27 +6305,117 @@ async fn download_and_install_app_update_inner(
         },
     };
 
+    let genuine_target = !crate::ota_updater::is_community_build()
+        && crate::mobile_policy::is_exact_official_mobile_runtime_package(
+            current_os_label(),
+            active_apk_flavor(),
+            &data_dir,
+        );
+    if !genuine_target {
+        #[cfg(target_os = "ios")]
+        {
+            return (
+                Err("当前版本不支持应用内官方更新，请前往官网或项目发布页下载最新版本".into()),
+                None,
+            );
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            crate::ota_updater::emit_app_update_progress(
+                Some(ui.as_ref()),
+                "verifying",
+                &info.latest_version,
+                0,
+                info.file_size_bytes,
+                0,
+                "正在校验更新包...",
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+            let err_msg = fail_update_and_silent_flash_exit(&ui, &data_dir, &info.latest_version);
+            return (Err(err_msg), None);
+        }
+    }
+
     // 1. Tier 1: Sub-second `UI OTA` hot-update (Desktop + Website Android `full`/`agent`, 0 installer!)
     #[cfg(not(any(
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     )))]
-    if info.update_mode == "ui_hot"
+    let info = if info.update_mode == "ui_hot"
         && let Some(ref bundle) = info.ota_ui_bundle
     {
-        return match crate::ota_updater::download_and_stage_ui_bundle(
-            Some(&ui),
-            &data_dir,
-            &base,
-            bundle,
-            &info.authority_pubkey_hex,
-        )
-        .await
-        {
-            Ok(ver) => (Ok(format!("ui_hot_applied:{ver}")), None),
-            Err(e) => (Err(e), updated_cache),
-        };
-    }
+        if crate::ota_updater::is_hot_ui_version_blacklisted(&data_dir, &bundle.version) {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "ota.ui_hot_skip_blacklisted",
+                &format!(
+                    "skipping blacklisted ui_hot v{}, falling back to core/full",
+                    bundle.version
+                ),
+            );
+            let mut downgraded = info.clone();
+            downgrade_ui_hot_view_fallback(
+                &data_dir,
+                &base,
+                slot,
+                &native_ver,
+                &mut downgraded,
+                true,
+            )
+            .await;
+            if downgraded.update_mode == "none" {
+                let msg = format!(
+                    "版本 {} 曾因热更启动异常已被跳过，且暂无可用的完整或核心安装包",
+                    bundle.version
+                );
+                return (Err(msg), updated_cache);
+            }
+            downgraded
+        } else {
+            let tier_ui: Arc<dyn crate::ui_port::UiPort> =
+                Arc::new(FallbackSuppressErrorUiPort(Arc::clone(&ui)));
+            match crate::ota_updater::download_and_stage_ui_bundle(
+                Some(&tier_ui),
+                &data_dir,
+                &base,
+                bundle,
+                &info.authority_pubkey_hex,
+            )
+            .await
+            {
+                Ok(ver) => return (Ok(format!("ui_hot_applied:{ver}")), None),
+                Err(ui_err) => {
+                    if is_non_recoverable_ota_security_error(&ui_err) {
+                        return (Err(ui_err), updated_cache);
+                    }
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "ota.tier_fallback",
+                        &format!(
+                            "ui_hot v{} failed ({ui_err}), attempting core/full fallback",
+                            bundle.version
+                        ),
+                    );
+                    let mut fallback = info.clone();
+                    downgrade_ui_hot_view_fallback(
+                        &data_dir,
+                        &base,
+                        slot,
+                        &native_ver,
+                        &mut fallback,
+                        true,
+                    )
+                    .await;
+                    if fallback.update_mode == "none" {
+                        return (Err(ui_err), updated_cache);
+                    }
+                    fallback
+                }
+            }
+        }
+    } else {
+        info
+    };
 
     // 2. Tier 2: Desktop `Core Silent OTA` (~2s atomic self-swap, 0 NSIS/DMG wizard!)
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -3842,7 +6425,12 @@ async fn download_and_install_app_update_inner(
         let core_patch_allowed = !cfg!(target_os = "linux")
             || is_linux_core_patch_eligible(detect_linux_install_kind());
         if !core_patch_allowed {
-            if !info.download_url.trim().is_empty() {
+            if !info.download_url.trim().is_empty()
+                && crate::ota_updater::is_native_full_installer_artifact(
+                    &info.file_name,
+                    &info.download_url,
+                )
+            {
                 info
             } else if let Ok(full_fallback) = CloudClient::new(&base)
                 .check_latest_release("kuku-remote", slot, &native_ver)
@@ -3858,8 +6446,10 @@ async fn download_and_install_app_update_inner(
                 );
             }
         } else {
+            let tier_ui: Arc<dyn crate::ui_port::UiPort> =
+                Arc::new(FallbackSuppressErrorUiPort(Arc::clone(&ui)));
             match crate::ota_updater::download_and_apply_desktop_core_patch(
-                &ui,
+                &tier_ui,
                 &data_dir,
                 &base,
                 patch,
@@ -3873,6 +6463,14 @@ async fn download_and_install_app_update_inner(
                     if is_non_recoverable_ota_security_error(&core_err) {
                         return (Err(core_err), updated_cache);
                     }
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "ota.tier_fallback",
+                        &format!(
+                            "core_silent v{} failed ({core_err}), attempting Tier 3 full fallback",
+                            patch.version
+                        ),
+                    );
                     // Gracefully fall back to full installer if local dir is read-only (e.g. Linux /usr/bin .deb)
                     if let Ok(full_fallback) = CloudClient::new(&base)
                         .check_latest_release("kuku-remote", slot, &native_ver)
@@ -3899,16 +6497,36 @@ async fn download_and_install_app_update_inner(
     #[cfg(target_os = "ios")]
     {
         let _ = &data_dir;
-        let res = open_platform_external_url(ui.as_ref(), info.download_url.trim())
-            .map(|()| format!("external_opened:{}", info.download_url.trim()));
+        let res = open_platform_external_url(ui.as_ref(), info.download_url.trim()).map(|()| {
+            crate::ota_updater::emit_app_update_progress(
+                Some(ui.as_ref()),
+                "done",
+                &info.latest_version,
+                info.file_size_bytes,
+                info.file_size_bytes,
+                0,
+                "已在浏览器中打开新版下载链接",
+            );
+            format!("external_opened:{}", info.download_url.trim())
+        });
         (res, updated_cache)
     }
 
     #[cfg(all(target_os = "android", not(feature = "role-agent")))]
     {
         let _ = &data_dir;
-        let res = open_platform_external_url(ui.as_ref(), info.download_url.trim())
-            .map(|()| format!("external_opened:{}", info.download_url.trim()));
+        let res = open_platform_external_url(ui.as_ref(), info.download_url.trim()).map(|()| {
+            crate::ota_updater::emit_app_update_progress(
+                Some(ui.as_ref()),
+                "done",
+                &info.latest_version,
+                info.file_size_bytes,
+                info.file_size_bytes,
+                0,
+                "已在浏览器中打开新版下载链接",
+            );
+            format!("external_opened:{}", info.download_url.trim())
+        });
         (res, updated_cache)
     }
 
@@ -3917,22 +6535,11 @@ async fn download_and_install_app_update_inner(
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
-        let safe_name: String = if info.file_name.trim().is_empty() {
-            #[cfg(target_os = "android")]
-            {
-                format!("kuku-remote-update-{}.apk", info.latest_version)
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                format!("kuku-remote-update-{}", info.latest_version)
-            }
-        } else {
-            std::path::Path::new(info.file_name.trim())
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("kuku-remote-update.apk")
-                .to_owned()
-        };
+        let safe_name: String = crate::ota_updater::resolve_ota_artifact_safe_name(
+            &info.file_name,
+            &info.download_url,
+            &info.latest_version,
+        );
         let expected_sha = info.sha256.trim();
         let dl_lower = info.download_url.trim().to_ascii_lowercase();
         let is_loopback =
@@ -3941,21 +6548,13 @@ async fn download_and_install_app_update_inner(
             && (expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()))
         {
             let msg = "更新元数据缺少有效的 64 位 SHA-256 校验值，已拒绝下载未校验安装包".to_owned();
-            crate::ota_updater::emit_app_update_progress(
-                Some(ui.as_ref()),
-                "error",
-                &info.latest_version,
-                0,
-                0,
-                0,
-                &msg,
-            );
             return (Err(msg), updated_cache);
         }
         let dest = data_dir.join("updates").join(&safe_name);
         let ver_for_prog = info.latest_version.clone();
         let ui_for_prog = Arc::clone(&ui);
-        let saved = match crate::ota_updater::download_verified_ota_artifact_with_progress(
+        let saved = match crate::ota_updater::download_verified_ota_artifact_candidates_with_progress(
+            &info.download_mirrors,
             &info.download_url,
             &info.sha256,
             &dest,
@@ -3974,18 +6573,7 @@ async fn download_and_install_app_update_inner(
         .await
         {
             Ok(p) => p,
-            Err(e) => {
-                crate::ota_updater::emit_app_update_progress(
-                    Some(ui.as_ref()),
-                    "error",
-                    &info.latest_version,
-                    0,
-                    0,
-                    0,
-                    &e,
-                );
-                return (Err(e), updated_cache);
-            }
+            Err(e) => return (Err(e), updated_cache),
         };
         let saved_len = std::fs::metadata(&saved).map(|m| m.len()).unwrap_or(0);
         crate::ota_updater::emit_app_update_progress(
@@ -4021,6 +6609,7 @@ async fn download_and_install_app_update_inner(
                     4500,
                 )
                 .await;
+                crate::desktop_host::restore_all_display_resolutions();
                 if crate::ota_updater::launch_windows_installer_elevated_or_direct(&saved, "/S") {
                     ui.mark_quitting();
                     kuku_proto::mark_clean_process_exit(&data_dir);
@@ -4032,15 +6621,6 @@ async fn download_and_install_app_update_inner(
                     );
                 }
                 let msg = "已取消管理员授权或无法启动静默安装程序，请允许 UAC 权限后重试".to_owned();
-                crate::ota_updater::emit_app_update_progress(
-                    Some(ui.as_ref()),
-                    "error",
-                    &info.latest_version,
-                    0,
-                    0,
-                    0,
-                    &msg,
-                );
                 return (Err(msg), updated_cache);
             }
             if lower_name.ends_with(".msi") {
@@ -4061,6 +6641,7 @@ async fn download_and_install_app_update_inner(
                 let chain = format!(
                     "/C msiexec.exe /i \"{msi_quoted}\" /passive /norestart && \"%WINDIR%\\explorer.exe\" \"{cur_exe_str}\" --ota-relaunch --handoff"
                 );
+                crate::desktop_host::restore_all_display_resolutions();
                 if crate::ota_updater::launch_windows_installer_elevated_or_direct(
                     std::path::Path::new("cmd.exe"),
                     &chain,
@@ -4075,15 +6656,6 @@ async fn download_and_install_app_update_inner(
                     );
                 }
                 let msg = "已取消管理员授权或无法启动 MSI 静默安装程序，请允许 UAC 权限后重试".to_owned();
-                crate::ota_updater::emit_app_update_progress(
-                    Some(ui.as_ref()),
-                    "error",
-                    &info.latest_version,
-                    0,
-                    0,
-                    0,
-                    &msg,
-                );
                 return (Err(msg), updated_cache);
             }
             let res = std::process::Command::new("cmd")
@@ -4110,7 +6682,12 @@ async fn download_and_install_app_update_inner(
             let res = match ui.android_install_apk(&saved.to_string_lossy()) {
                 Ok(()) => Ok(saved.to_string_lossy().into_owned()),
                 Err(msg) => {
-                    if msg.contains("UNKNOWN_SOURCES_REQUIRED") {
+                    if msg.contains("UPDATE_INSTALL_FAILED") {
+                        let _ = std::fs::remove_file(&saved);
+                        let err_msg =
+                            fail_update_and_silent_flash_exit(&ui, &data_dir, &info.latest_version);
+                        return (Err(err_msg), None);
+                    } else if msg.contains("UNKNOWN_SOURCES_REQUIRED") {
                         Err("请先开启「允许来自此来源的应用」权限后再次点击立刻安装".into())
                     } else if open_platform_external_url(ui.as_ref(), info.download_url.trim()).is_ok() {
                         Ok(format!("external_opened:{}", info.download_url.trim()))
@@ -4134,6 +6711,7 @@ pub async fn set_agent_terminal_and_mcp_options(
     mcp_allow_file_write: Option<bool>,
     mcp_allow_screen_capture: Option<bool>,
     mcp_allow_gui_input: Option<bool>,
+    filesystem_scope: Option<String>,
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
     #[cfg(not(feature = "role-agent"))]
@@ -4147,6 +6725,7 @@ pub async fn set_agent_terminal_and_mcp_options(
             mcp_allow_file_write,
             mcp_allow_screen_capture,
             mcp_allow_gui_input,
+            filesystem_scope,
             state,
         );
         Err("agent host role is not enabled in this edition".into())
@@ -4162,6 +6741,7 @@ pub async fn set_agent_terminal_and_mcp_options(
             mcp_allow_file_write,
             mcp_allow_screen_capture,
             mcp_allow_gui_input,
+            filesystem_scope.as_deref(),
         );
         sync_cloud_mesh_registration_inner(state);
         Ok(state.agent_backend.status_view())
@@ -4380,6 +6960,34 @@ fn sync_ui_patch_to_prefs_v2_ram(
             serde_json::json!(saved.lite_hide_to_tray),
         );
     }
+    if patch.hide_dock_when_in_tray.is_some() {
+        crate::piv_auth::set_sync_pref_field_in_ram(
+            state,
+            "hide_dock_when_in_tray",
+            serde_json::json!(saved.hide_dock_when_in_tray),
+        );
+    }
+    if patch.clipboard_file_sync_enabled.is_some() {
+        crate::piv_auth::set_sync_pref_field_in_ram(
+            state,
+            "clipboard_file_sync_enabled",
+            serde_json::json!(saved.clipboard_file_sync_enabled),
+        );
+    }
+    if patch.experimental_hybrid_gfx.is_some() {
+        crate::piv_auth::set_sync_pref_field_in_ram(
+            state,
+            "experimental_hybrid_gfx",
+            serde_json::json!(saved.experimental_hybrid_gfx),
+        );
+    }
+    if patch.hybrid_gfx_max_patch_kbps.is_some() {
+        crate::piv_auth::set_sync_pref_field_in_ram(
+            state,
+            "hybrid_gfx_max_patch_kbps",
+            serde_json::json!(saved.hybrid_gfx_max_patch_kbps),
+        );
+    }
 }
 
 pub fn sync_ui_preferences_patch(
@@ -4405,6 +7013,9 @@ pub fn sync_ui_preferences_patch(
         "kuku-ui-preferences-updated",
         serde_json::to_value(&saved).unwrap_or_default(),
     );
+    if patch.preferred_self_hosted_relay_id.is_some() {
+        reconfigure_private_cloud_standby(state);
+    }
     saved
 }
 
@@ -4547,11 +7158,7 @@ pub fn set_network_proxy_settings(
     }
     kuku_remote::system_proxy::set_user_proxy_override(settings.clone());
     kuku_remote::reset_network_transports();
-    if let Ok(g) = state.cloud_handle.lock()
-        && let Some(h) = g.as_ref()
-    {
-        h.reconnect_now();
-    }
+    state.cloud.reconnect_now();
 
     let redacted_custom = kuku_remote::system_proxy::redact_proxy_url(&settings.custom_url);
     tracing::info!(
@@ -4732,6 +7339,8 @@ pub struct WakeRemoteDeviceResult {
     pub peer_forwarded_count: usize,
     pub dispatched_peer_ids: Vec<String>,
     pub cloud_error: Option<String>,
+    #[serde(default)]
+    pub tun_active: bool,
 }
 
 pub async fn wake_remote_device(
@@ -4745,8 +7354,10 @@ pub async fn wake_remote_device(
         return Err("target device_id is required".into());
     }
 
+    #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
     let mut target_node = live_cloud_mesh_nodes_snapshot(state)
         .and_then(|nodes| nodes.into_iter().find(|n| n.device_id == clean_device_id));
+    #[cfg(feature = "cloud")]
     if target_node.is_none()
         && let Some(nodes) = list_cloud_mesh_nodes(state).await.ok()
     {
@@ -4768,6 +7379,7 @@ pub async fn wake_remote_device(
         hint_lan_addrs = node.lan_addrs;
     }
 
+    #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
     let mut normalized_macs = kuku_proto::cloud::normalize_wol_mac_list(&merged_raw_macs);
     let merged_bcasts = kuku_proto::cloud::normalize_wol_broadcast_addrs(&merged_raw_bcasts);
 
@@ -4794,53 +7406,63 @@ pub async fn wake_remote_device(
         )
     };
 
-    let (acc_url_opt, acc_tok_opt, acc_dev_id) = state
-        .account
-        .read()
-        .map(|a| (a.cloud_url.clone(), a.access_token.clone(), a.device_id.clone()))
-        .unwrap_or((None, None, String::new()));
-    let cloud_creds = match (
-        acc_url_opt.filter(|s| !s.trim().is_empty()),
-        acc_tok_opt.filter(|s| !s.trim().is_empty()),
-    ) {
-        (Some(url), Some(tok)) => {
-            let did = if acc_dev_id.trim().is_empty() {
-                state.device_id.clone()
-            } else {
-                acc_dev_id
-            };
-            Some((url, tok, did))
-        }
-        _ => kuku_remote::load_cloud_session(&state.data_dir)
-            .filter(|s| !s.cloud_base_url.trim().is_empty() && !s.access_token.trim().is_empty())
-            .map(|s| (s.cloud_base_url, s.access_token, state.device_id.clone())),
-    };
-
+    #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
     let mut peer_forwarded_count = 0usize;
+    #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
     let mut dispatched_peer_ids = Vec::new();
-    let mut cloud_error = None;
+    #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
+    let mut cloud_error: Option<String> = None;
 
-    if let Some((cloud_url, access_token, controller_did)) = cloud_creds {
-        let req = kuku_proto::cloud::WakeOnLanHttpRequest {
-            macs: custom_macs,
-            broadcast_addrs: custom_bcasts,
-            controller_device_id: Some(controller_did),
-        };
-        match CloudClient::new(&cloud_url)
-            .wake_mesh_node(&access_token, &clean_device_id, &req)
-            .await
-        {
-            Ok(resp) => {
-                peer_forwarded_count = resp.dispatched_peer_count;
-                dispatched_peer_ids = resp.dispatched_peer_ids;
-                if !resp.normalized_macs.is_empty() {
-                    let mut combined = normalized_macs;
-                    combined.extend(resp.normalized_macs);
-                    normalized_macs = kuku_proto::cloud::normalize_wol_mac_list(&combined);
-                }
+    #[cfg(not(feature = "cloud"))]
+    {
+        let _ = (&custom_macs, &custom_bcasts);
+    }
+    #[cfg(feature = "cloud")]
+    {
+        let (acc_url_opt, acc_tok_opt, acc_dev_id) = state
+            .account
+            .read()
+            .map(|a| (a.cloud_url.clone(), a.access_token.clone(), a.device_id.clone()))
+            .unwrap_or((None, None, String::new()));
+        let cloud_creds = match (
+            acc_url_opt.filter(|s| !s.trim().is_empty()),
+            acc_tok_opt.filter(|s| !s.trim().is_empty()),
+        ) {
+            (Some(url), Some(tok)) => {
+                let did = if acc_dev_id.trim().is_empty() {
+                    state.device_id.clone()
+                } else {
+                    acc_dev_id
+                };
+                Some((url, tok, did))
             }
-            Err(err) => {
-                cloud_error = Some(err);
+            _ => kuku_remote::load_cloud_session(&state.data_dir)
+                .filter(|s| !s.cloud_base_url.trim().is_empty() && !s.access_token.trim().is_empty())
+                .map(|s| (s.cloud_base_url, s.access_token, state.device_id.clone())),
+        };
+
+        if let Some((cloud_url, access_token, controller_did)) = cloud_creds {
+            let req = kuku_proto::cloud::WakeOnLanHttpRequest {
+                macs: custom_macs,
+                broadcast_addrs: custom_bcasts,
+                controller_device_id: Some(controller_did),
+            };
+            match CloudClient::new(&cloud_url)
+                .wake_mesh_node(&access_token, &clean_device_id, &req)
+                .await
+            {
+                Ok(resp) => {
+                    peer_forwarded_count = resp.dispatched_peer_count;
+                    dispatched_peer_ids = resp.dispatched_peer_ids;
+                    if !resp.normalized_macs.is_empty() {
+                        let mut combined = normalized_macs;
+                        combined.extend(resp.normalized_macs);
+                        normalized_macs = kuku_proto::cloud::normalize_wol_mac_list(&combined);
+                    }
+                }
+                Err(err) => {
+                    cloud_error = Some(err);
+                }
             }
         }
     }
@@ -4874,6 +7496,7 @@ pub async fn wake_remote_device(
         peer_forwarded_count,
         dispatched_peer_ids,
         cloud_error,
+        tun_active,
     })
 }
 
@@ -5195,5 +7818,804 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_remote_device_result_serializes_tun_active() {
+        let res = super::WakeRemoteDeviceResult {
+            target_device_id: "dev-1".to_owned(),
+            normalized_macs: vec!["AA:BB:CC:DD:EE:FF".to_owned()],
+            local_packets_sent: 0,
+            peer_forwarded_count: 1,
+            dispatched_peer_ids: vec!["peer-2".to_owned()],
+            cloud_error: None,
+            tun_active: true,
+        };
+        let json = serde_json::to_value(&res).unwrap();
+        assert_eq!(json.get("tun_active").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn update_saved_host_endpoints_upserts_validates_and_dedups() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-endpoints-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        assert!(super::update_saved_host_endpoints_inner(
+            "host-cloud-1",
+            Some("bad addr"),
+            None,
+            Some("Cloud PC"),
+            &state,
+        )
+        .is_err());
+
+        // Adding to an unbookmarked cloud device upserts cleanly with default port :17582.
+        let list = super::update_saved_host_endpoints_inner(
+            "host-cloud-1",
+            Some("100.92.14.8"),
+            None,
+            Some("Cloud PC"),
+            &state,
+        )
+        .unwrap();
+        let bm = list.iter().find(|b| b.host_id == "host-cloud-1").unwrap();
+        assert_eq!(bm.host_name, "Cloud PC");
+        assert_eq!(bm.addr, "100.92.14.8:17582");
+        assert!(bm.endpoints.iter().any(|e| e.addr == "100.92.14.8:17582"));
+
+        // Canonical IPv6 dedup + remove by bare IPv4.
+        let list2 = super::update_saved_host_endpoints_inner(
+            "host-cloud-1",
+            Some("fd7a:115c:0000::1"),
+            Some("100.92.14.8"),
+            None,
+            &state,
+        )
+        .unwrap();
+        let bm2 = list2.iter().find(|b| b.host_id == "host-cloud-1").unwrap();
+        assert_eq!(bm2.addr, "[fd7a:115c::1]:17582");
+        assert_eq!(bm2.endpoints.len(), 1);
+        assert_eq!(bm2.endpoints[0].addr, "[fd7a:115c::1]:17582");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mobile_host_antifraud_declaration_is_bilingual_and_over_30_chars_with_punctuation() {
+        for os in ["android", "ios", "ohos"] {
+            let zh = super::canonical_mobile_antifraud_declaration(os, Some("zh-CN"));
+            let zh_default = super::canonical_mobile_antifraud_declaration(os, None);
+            let en = super::canonical_mobile_antifraud_declaration(os, Some("en-US"));
+            assert_eq!(zh, zh_default);
+            assert!(zh.chars().count() > 30, "zh phrase too short for {os}: {zh}");
+            assert!(zh.contains('，') && zh.contains('！'));
+            assert!(en.chars().count() > 30, "en phrase too short for {os}: {en}");
+            assert!(en.is_ascii(), "en phrase must be ASCII for {os}: {en}");
+            assert!(en.contains(',') && en.contains('!'));
+            assert!(!super::mobile_antifraud_declaration_matches(&zh, &en));
+            assert!(!super::mobile_antifraud_declaration_matches(&en, &zh));
+            assert!(!super::mobile_antifraud_declaration_matches(
+                &zh.replace('，', ",").replace('！', "!"),
+                &zh
+            ));
+        }
+        let en_android = super::canonical_mobile_antifraud_declaration("android", Some("en-US"));
+        assert!(super::mobile_antifraud_declaration_matches(
+            "  i CONFIRM i am enabling android remote control myself, with no caller coaching, and i will never sign into another account! ",
+            &en_android
+        ));
+        assert!(!super::mobile_antifraud_declaration_matches(
+            "I confirm I am enabling iPhone remote control myself, with no caller coaching, and I will never sign into another account!",
+            &en_android
+        ));
+        assert!(!super::mobile_antifraud_declaration_matches(
+            "",
+            "我确认本次开启安卓被控完全由本人独立操作，绝非他人诱导，绝不登录陌生账号，谨防诈骗！"
+        ));
+    }
+
+    #[test]
+    fn mobile_host_antifraud_challenge_enforces_6_steps_84s_quiz_and_one_shot() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-mafc-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        // Without challenge -> rejected
+        assert!(super::verify_and_consume_mobile_antifraud_challenge(&state, None, None).is_err());
+
+        // English challenge issued with 6 steps (3 warnings + 3 quizzes)
+        let ch = super::begin_mobile_host_antifraud_challenge(Some("en-US".into()), &state)
+            .expect("begin challenge");
+        assert_eq!(ch.stage_seconds, 15);
+        assert_eq!(ch.total_stages, 6);
+        assert_eq!(ch.warnings.len(), 3);
+        assert_eq!(ch.quizzes.len(), 3);
+
+        // Immediately advancing step 1 fails timer gate
+        let err = super::advance_mobile_host_antifraud_step(ch.challenge_id.clone(), 1, &state)
+            .unwrap_err();
+        assert!(err.contains("MOBILE_ANTIFRAUD_TIMER_INCOMPLETE"));
+
+        // Cancel clears active challenge
+        let ch2 = super::begin_mobile_host_antifraud_challenge(Some("zh-CN".into()), &state)
+            .expect("begin zh challenge");
+        super::cancel_mobile_host_antifraud_challenge(&state);
+        assert!(super::verify_and_consume_mobile_antifraud_challenge(
+            &state,
+            Some(&ch2.challenge_id),
+            None,
+        )
+        .is_err());
+
+        // Wrong quiz answer at step 2 immediately destroys challenge
+        let ch3 = super::begin_mobile_host_antifraud_challenge(Some("zh-CN".into()), &state)
+            .expect("begin zh challenge 3");
+        {
+            let mut g = state.mobile_host_antifraud_challenge.lock().unwrap();
+            g.as_mut().unwrap().step_started_at =
+                std::time::Instant::now() - std::time::Duration::from_secs(16);
+        }
+        assert_eq!(
+            super::advance_mobile_host_antifraud_step(ch3.challenge_id.clone(), 1, &state)
+                .unwrap()
+                .current_step,
+            2
+        );
+        let wrong_opt = {
+            let g = state.mobile_host_antifraud_challenge.lock().unwrap();
+            let secret = g.as_ref().unwrap().quizzes[0].correct_option_id.clone();
+            ch3.quizzes[0]
+                .options
+                .iter()
+                .find(|o| o.option_id != secret)
+                .unwrap()
+                .option_id
+                .clone()
+        };
+        let quiz_err =
+            super::submit_mobile_host_antifraud_quiz(ch3.challenge_id.clone(), 2, wrong_opt, &state)
+                .unwrap_err();
+        assert!(quiz_err.contains("MOBILE_ANTIFRAUD_QUIZ_WRONG"));
+        assert!(state.mobile_host_antifraud_challenge.lock().unwrap().is_none());
+
+        // Backdated step 6 without passing quiz fails STEP_INVALID AND consumes one-shot slot
+        let ch4 = super::begin_mobile_host_antifraud_challenge(Some("en-US".into()), &state)
+            .expect("begin en challenge 4");
+        {
+            let mut g = state.mobile_host_antifraud_challenge.lock().unwrap();
+            let st = g.as_mut().unwrap();
+            st.current_step = 6;
+            st.quiz_passed_step = None;
+            st.step_started_at = std::time::Instant::now() - std::time::Duration::from_secs(16);
+            st.issued_at = std::time::Instant::now() - std::time::Duration::from_secs(86);
+        }
+        assert!(super::verify_and_consume_mobile_antifraud_challenge(
+            &state,
+            Some(&ch4.challenge_id),
+            None,
+        )
+        .unwrap_err()
+        .contains("MOBILE_ANTIFRAUD_STEP_INVALID"));
+        assert!(state.mobile_host_antifraud_challenge.lock().unwrap().is_none());
+
+        // Backdated step 6 with quiz_passed_step = Some(6) (>= 84s) succeeds once, replay rejected
+        let ch5 = super::begin_mobile_host_antifraud_challenge(Some("en-US".into()), &state)
+            .expect("begin en challenge 5");
+        {
+            let mut g = state.mobile_host_antifraud_challenge.lock().unwrap();
+            let st = g.as_mut().unwrap();
+            st.current_step = 6;
+            st.quiz_passed_step = Some(6);
+            st.step_started_at = std::time::Instant::now() - std::time::Duration::from_secs(16);
+            st.issued_at = std::time::Instant::now() - std::time::Duration::from_secs(86);
+        }
+        assert!(super::verify_and_consume_mobile_antifraud_challenge(
+            &state,
+            Some(&ch5.challenge_id),
+            None,
+        )
+        .is_ok());
+        assert!(super::verify_and_consume_mobile_antifraud_challenge(
+            &state,
+            Some(&ch5.challenge_id),
+            None,
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_host_status_exposes_observed_country_and_scopes_antifraud_quiz() {
+        static GEO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = GEO_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-mafc-geo-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        kuku_remote::mobile_antifraud::clear_observed_client_country();
+        kuku_remote::mobile_antifraud::record_observed_client_country(Some("HK"));
+        let st = super::get_agent_host_status_inner(&state);
+        assert_eq!(st.observed_client_country.as_deref(), Some("HK"));
+        assert_eq!(
+            st.mobile_antifraud_required,
+            crate::mobile_policy::is_mobile_platform(crate::current_os_label())
+        );
+
+        assert!(kuku_remote::mobile_antifraud::requires_mobile_antifraud_quiz_enforced(
+            Some("en-US"),
+            Some("CN")
+        ));
+        assert!(kuku_remote::mobile_antifraud::requires_mobile_antifraud_quiz_enforced(
+            Some("zh-TW"),
+            Some("US")
+        ));
+        assert!(!kuku_remote::mobile_antifraud::requires_mobile_antifraud_quiz_enforced(
+            Some("en-US"),
+            Some("US")
+        ));
+
+        kuku_remote::mobile_antifraud::clear_observed_client_country();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "role-agent")]
+    #[tokio::test]
+    async fn lan_only_transition_syncs_bound_user_and_starts_listener_when_unpaused() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-lan-only-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        let init_port = state.agent_backend.start_lan_listener(0);
+        assert_ne!(init_port, 0);
+        state.agent_backend.stop_lan_listener();
+        assert!(!state.agent_backend.is_shield_paused());
+        assert_eq!(state.agent_backend.krp_port(), 0);
+
+        if let Ok(mut acc) = state.account.write() {
+            acc.signed_in = true;
+            acc.cloud_url = Some("https://control-remote.kukuvm.com".to_owned());
+            acc.access_token = Some("tok-test".to_owned());
+            acc.lease = Some(kuku_proto::DeviceMeshLease {
+                lease_id: "lease-lan-sync-1".to_owned(),
+                user_id: "usr-lan-sync-1".to_owned(),
+                email: "test@kukuvm.com".to_owned(),
+                device_id: state.device_id.clone(),
+                node_kind: kuku_proto::RemoteNodeKind::MacOsDesktop,
+                apk_flavor: None,
+                display_name: "TestHost".to_owned(),
+                os_platform: "macos".to_owned(),
+                public_key_hex: String::new(),
+                policy: kuku_proto::EntitlementPolicy::default(),
+                issued_at_ms: 1,
+                expires_at_ms: u64::MAX,
+                signature_hex: String::new(),
+            });
+        }
+
+        let (prev_lan, next_lan, prev_ov, next_ov) = state
+            .agent_backend
+            .set_lan_only_and_guard_banner_options_with_overlay(Some(true), None, None);
+        super::apply_lan_only_transition_with_overlay(&state, prev_lan, next_lan, prev_ov, next_ov);
+
+        assert!(state.agent_backend.is_lan_only_mode());
+        assert_ne!(
+            state.agent_backend.krp_port(),
+            0,
+            "transitioning into lan_only_mode while unpaused must start the LAN KRP listener"
+        );
+        #[cfg(feature = "cloud")]
+        assert_eq!(
+            state.agent_backend.status_view().bound_account_user_id.as_deref(),
+            Some("usr-lan-sync-1"),
+            "sync_cloud_mesh_registration_inner must preserve bound_account_user_id even when lan_only_mode is true"
+        );
+
+        state.agent_backend.stop_lan_listener();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "cloud", feature = "role-agent"))]
+    #[tokio::test]
+    async fn lan_only_mode_allows_outbound_cloud_node_listing_while_skipping_inbound_registration()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-lan-only-list-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        let (prev_lan, next_lan, prev_ov, next_ov) = state
+            .agent_backend
+            .set_lan_only_and_guard_banner_options_with_overlay(Some(true), None, None);
+        super::apply_lan_only_transition_with_overlay(&state, prev_lan, next_lan, prev_ov, next_ov);
+        assert!(state.is_lan_only_mode());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = serde_json::to_string(&vec![kuku_proto::MeshNodeSummary {
+            device_id: "remote-wan-host-1".to_owned(),
+            user_id: "usr-lan-list-1".to_owned(),
+            display_name: "Remote WAN PC".to_owned(),
+            os_platform: "windows".to_owned(),
+            node_kind: kuku_proto::RemoteNodeKind::WindowsDesktop,
+            apk_flavor: None,
+            public_key_hex: Some("aa".repeat(32)),
+            krp_port: 17582,
+            lan_addrs: vec![],
+            wan_addrs: vec!["203.0.113.10:17582".to_owned()],
+            wol_enabled: false,
+            wol_macs: vec![],
+            wol_broadcast_addrs: vec![],
+            requires_pin: false,
+            online: true,
+            last_seen_ms: 123_456,
+            targets: vec![],
+            ext: kuku_proto::KrpExtBag::new(),
+        }])
+        .unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        if let Ok(mut acc) = state.account.write() {
+            acc.signed_in = true;
+            acc.cloud_url = Some(format!("http://{addr}"));
+            acc.access_token = Some("tok-lan-list-test".to_owned());
+            acc.lease = Some(kuku_proto::DeviceMeshLease {
+                lease_id: "lease-lan-list-1".to_owned(),
+                user_id: "usr-lan-list-1".to_owned(),
+                email: "test@kukuvm.com".to_owned(),
+                device_id: state.device_id.clone(),
+                node_kind: kuku_proto::RemoteNodeKind::MacOsDesktop,
+                apk_flavor: None,
+                display_name: "TestHost".to_owned(),
+                os_platform: "macos".to_owned(),
+                public_key_hex: String::new(),
+                policy: kuku_proto::EntitlementPolicy::default(),
+                issued_at_ms: 1,
+                expires_at_ms: u64::MAX,
+                signature_hex: String::new(),
+            });
+        }
+
+        // Inbound hosting registration stays skipped under lan_only_mode.
+        super::sync_cloud_mesh_registration_inner(&state);
+        assert!(
+            state.cloud.handle.lock().unwrap().is_none(),
+            "inbound cloud mesh host registration must stay disabled in lan_only_mode"
+        );
+
+        // Outbound cloud device listing still queries Cloud and preserves online WAN targets.
+        let nodes = super::list_cloud_mesh_nodes(&state)
+            .await
+            .expect("list_cloud_mesh_nodes should succeed even when local lan_only_mode=true");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].device_id, "remote-wan-host-1");
+        assert!(nodes[0].online);
+        assert_eq!(nodes[0].wan_addrs, vec!["203.0.113.10:17582"]);
+
+        let _ = server_task.await;
+        state.agent_backend.stop_lan_listener();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_stream_quality_preset_arg_supports_1_5k_and_3k() {
+        assert_eq!(
+            super::parse_stream_quality_preset_arg("p15k", None),
+            (kuku_proto::StreamQualityPreset::Balanced, Some(1260))
+        );
+        assert_eq!(
+            super::parse_stream_quality_preset_arg("1.5K", None),
+            (kuku_proto::StreamQualityPreset::Balanced, Some(1260))
+        );
+        assert_eq!(
+            super::parse_stream_quality_preset_arg("p3k", None),
+            (kuku_proto::StreamQualityPreset::Ultra, Some(1800))
+        );
+        assert_eq!(
+            super::parse_stream_quality_preset_arg("3k", None),
+            (kuku_proto::StreamQualityPreset::Ultra, Some(1800))
+        );
+        assert_eq!(
+            super::parse_stream_quality_preset_arg("p2k", None),
+            (kuku_proto::StreamQualityPreset::Ultra, Some(1440))
+        );
+        assert_eq!(
+            super::parse_stream_quality_preset_arg("p1080", None),
+            (kuku_proto::StreamQualityPreset::Balanced, Some(1080))
+        );
+    }
+    #[cfg(feature = "role-agent")]
+    #[tokio::test]
+    async fn mobile_antifraud_remember_and_signout_clear_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-antifraud-remember-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        if let Ok(mut acc) = state.account.write() {
+            acc.signed_in = true;
+            acc.cloud_url = Some("https://control-remote.kukuvm.com".to_owned());
+            acc.access_token = Some("tok-af-test".to_owned());
+            acc.lease = Some(kuku_proto::DeviceMeshLease {
+                lease_id: "lease-af-1".to_owned(),
+                user_id: "usr-af-1".to_owned(),
+                email: "af@kukuvm.com".to_owned(),
+                device_id: state.device_id.clone(),
+                node_kind: kuku_proto::RemoteNodeKind::MacOsDesktop,
+                apk_flavor: None,
+                display_name: "TestHost".to_owned(),
+                os_platform: "macos".to_owned(),
+                public_key_hex: String::new(),
+                policy: kuku_proto::EntitlementPolicy::default(),
+                issued_at_ms: 1,
+                expires_at_ms: u64::MAX,
+                signature_hex: String::new(),
+            });
+        }
+
+        state
+            .agent_backend
+            .record_mobile_antifraud_ack(Some("usr-af-1"));
+        assert!(
+            state
+                .agent_backend
+                .has_valid_mobile_antifraud_ack(Some("usr-af-1"), true)
+        );
+        let status_before = super::get_agent_host_status_inner(&state);
+        assert!(status_before.mobile_antifraud_acked);
+
+        super::force_sign_out_state(&state, "test_sign_out");
+        assert!(
+            !state
+                .agent_backend
+                .has_valid_mobile_antifraud_ack(Some("usr-af-1"), true),
+            "signing out must clear remembered mobile anti-fraud confirmation"
+        );
+        let status_after = super::get_agent_host_status_inner(&state);
+        assert!(!status_after.mobile_antifraud_acked);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn force_official_update_check_suppresses_same_or_older_native_version() {
+        assert_eq!(
+            super::resolve_force_official_update_flags("0.1.9.014", "0.1.9.014", false),
+            (false, "none")
+        );
+        assert_eq!(
+            super::resolve_force_official_update_flags("0.1.9.013", "0.1.9.014", false),
+            (false, "none")
+        );
+        assert_eq!(
+            super::resolve_force_official_update_flags("0.1.9.015", "0.1.9.014", false),
+            (true, "full_installer")
+        );
+        assert_eq!(
+            super::resolve_force_official_update_flags("0.1.9.014", "0.1.9.014", true),
+            (true, "full_installer")
+        );
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn is_permanent_refresh_rejection_classifies_auth_vs_network_errors() {
+        assert!(super::is_permanent_refresh_rejection("invalid refresh token"));
+        assert!(super::is_permanent_refresh_rejection("Refresh Token Expired"));
+        assert!(super::is_permanent_refresh_rejection("refresh token device mismatch"));
+        assert!(super::is_permanent_refresh_rejection("device not registered or revoked"));
+        assert!(super::is_permanent_refresh_rejection("HTTP 401 Unauthorized"));
+        assert!(super::is_permanent_refresh_rejection("HTTP 403 Forbidden"));
+        assert!(!super::is_permanent_refresh_rejection("tls handshake eof"));
+        assert!(!super::is_permanent_refresh_rejection("HTTP 502 Bad Gateway"));
+        assert!(!super::is_permanent_refresh_rejection("connection timed out"));
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn cloud_session_needs_maintenance_triggers_proactively_within_36h_and_skips_temporary() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-maint-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        let now = kuku_remote::now_epoch_ms();
+
+        // Trusted session with >36h lease remaining -> no maintenance needed.
+        if let Ok(mut acc) = state.account.write() {
+            acc.signed_in = true;
+            acc.trust_mode = "trusted".into();
+            acc.cloud_url = Some("https://control-remote.kukuvm.com".into());
+            acc.access_token = Some("ku_test".into());
+            acc.refresh_token = Some("kur_test".into());
+            acc.lease = Some(kuku_proto::DeviceMeshLease {
+                lease_id: "lease-maint-1".into(),
+                user_id: "usr-maint-1".into(),
+                email: "maint@kukuvm.com".into(),
+                device_id: state.device_id.clone(),
+                node_kind: kuku_proto::RemoteNodeKind::WindowsDesktop,
+                apk_flavor: None,
+                display_name: "MaintWin".into(),
+                os_platform: "windows".into(),
+                public_key_hex: String::new(),
+                policy: kuku_proto::EntitlementPolicy::default(),
+                issued_at_ms: now,
+                expires_at_ms: now + super::PROACTIVE_SESSION_REFRESH_LEAD_MS + 3_600_000,
+                signature_hex: String::new(),
+            });
+        }
+        assert!(!super::cloud_session_needs_maintenance(&state));
+
+        // Lease expires within 36h -> triggers proactive refresh.
+        if let Ok(mut acc) = state.account.write()
+            && let Some(ref mut l) = acc.lease
+        {
+            l.expires_at_ms = now + super::PROACTIVE_SESSION_REFRESH_LEAD_MS - 60_000;
+        }
+        assert!(super::cloud_session_needs_maintenance(&state));
+
+        // Temporary trust mode never refreshes proactively even if lease is near expiry.
+        if let Ok(mut acc) = state.account.write() {
+            acc.trust_mode = "temporary".into();
+        }
+        assert!(!super::cloud_session_needs_maintenance(&state));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_saved_bookmark_pin_matches_peer_code_host_id_and_addr_and_skips_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-lookup-pin-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        {
+            let mut bms = state.bookmarks.write().unwrap();
+            bms.push(crate::SavedHostBookmark {
+                host_id: "kcremote-aabbccddeeff".to_owned(),
+                host_name: "Alpha".to_owned(),
+                addr: "192.168.10.20:17582".to_owned(),
+                security_pin: Some("  654321 ".to_owned()),
+                host_identity_pubkey_hex: None,
+                peer_code: Some("111 222 333".to_owned()),
+                updated_at_ms: 10,
+                endpoints: vec![crate::SavedHostEndpoint {
+                    addr: "udp://10.8.0.5:17582".to_owned(),
+                    scope: crate::SavedHostEndpointScope::OverlayMesh,
+                    last_ok_ms: 10,
+                }],
+            });
+            bms.push(crate::SavedHostBookmark {
+                host_id: "kcremote-000000000000".to_owned(),
+                host_name: "EmptyPin".to_owned(),
+                addr: "192.168.10.30:17582".to_owned(),
+                security_pin: Some("   ".to_owned()),
+                host_identity_pubkey_hex: None,
+                peer_code: Some("444555666".to_owned()),
+                updated_at_ms: 10,
+                endpoints: Vec::new(),
+            });
+        }
+
+        // Match by peer_code
+        assert_eq!(
+            super::lookup_saved_bookmark_pin(&state, "111 222 333", "111222333", None),
+            Some(("kcremote-aabbccddeeff".to_owned(), "654321".to_owned()))
+        );
+        // Match by derived peer_code even when peer_code field wasn't queried directly
+        let derived = kuku_proto::derive_peer_code("kcremote-aabbccddeeff");
+        assert_eq!(
+            super::lookup_saved_bookmark_pin(&state, &derived, &derived, None),
+            Some(("kcremote-aabbccddeeff".to_owned(), "654321".to_owned()))
+        );
+        // Match by host_id (case-insensitive)
+        assert_eq!(
+            super::lookup_saved_bookmark_pin(&state, "KCREMOTE-AABBCCDDEEFF", "", None),
+            Some(("kcremote-aabbccddeeff".to_owned(), "654321".to_owned()))
+        );
+        // Match by bare addr and udp:// addr
+        assert_eq!(
+            super::lookup_saved_bookmark_pin(&state, "udp://192.168.10.20:17582", "", None),
+            Some(("kcremote-aabbccddeeff".to_owned(), "654321".to_owned()))
+        );
+        assert_eq!(
+            super::lookup_saved_bookmark_pin(&state, "10.8.0.5:17582", "", None),
+            Some(("kcremote-aabbccddeeff".to_owned(), "654321".to_owned()))
+        );
+        // Empty/whitespace pin is skipped
+        assert_eq!(
+            super::lookup_saved_bookmark_pin(&state, "192.168.10.30:17582", "444555666", Some("kcremote-000000000000")),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_stale_bookmark_pin_clears_matching_and_preserves_mismatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-clear-pin-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        super::record_connected_host_bookmark(
+            &state,
+            "kcremote-stale-1",
+            "StaleHost",
+            "192.168.1.40:17582",
+            None,
+            Some("998877"),
+            None,
+        );
+
+        // Wrong failed_pin must preserve the saved PIN
+        assert!(!super::clear_stale_bookmark_pin(
+            &state,
+            "kcremote-stale-1",
+            "111111"
+        ));
+        assert_eq!(
+            super::list_bookmarks(&state)[0].security_pin.as_deref(),
+            Some("998877")
+        );
+
+        // Matching failed_pin clears it and persists None
+        assert!(super::clear_stale_bookmark_pin(
+            &state,
+            "kcremote-stale-1",
+            " 998877 "
+        ));
+        assert_eq!(super::list_bookmarks(&state)[0].security_pin, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovered_lan_peers_cache_normalizes_addrs_and_caps_at_256() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-lan-cache-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        let make_peer = |addr: &str, host_id: &str| kuku_remote::DiscoveredPeer {
+            addr: addr.to_owned(),
+            beacon: kuku_proto::LanDiscoveryBeacon {
+                protocol_version: 1,
+                host_id: host_id.to_owned(),
+                host_name: "LAN Peer".to_owned(),
+                platform: "macos".to_owned(),
+                krp_port: 17582,
+                requires_pin: false,
+                target_count: 1,
+                running_count: 1,
+                account_id_hint: None,
+                candidate_addrs: Vec::new(),
+            },
+        };
+
+        super::record_discovered_lan_peers(
+            &state,
+            &[
+                make_peer("UDP://192.168.1.99:17582 ", "kcremote-lan-99"),
+                make_peer("192.168.1.100:17582", "   "),
+            ],
+        );
+        assert_eq!(
+            super::lookup_discovered_lan_host_id(&state, "192.168.1.99:17582").as_deref(),
+            Some("kcremote-lan-99")
+        );
+        assert_eq!(
+            super::lookup_discovered_lan_host_id(&state, "udp://192.168.1.99:17582").as_deref(),
+            Some("kcremote-lan-99")
+        );
+        assert_eq!(
+            super::lookup_discovered_lan_host_id(&state, "192.168.1.100:17582"),
+            None
+        );
+
+        let mut many = Vec::with_capacity(280);
+        for i in 0..280u16 {
+            many.push(make_peer(
+                &format!("10.0.{}.{}:17582", i / 250, (i % 250) + 1),
+                &format!("kcremote-host-{i}"),
+            ));
+        }
+        super::record_discovered_lan_peers(&state, &many);
+        let len = state.discovered_lan_hosts.read().unwrap().len();
+        assert!(len <= 256, "discovered_lan_hosts must stay capped at 256, got {len}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nic_hash_ignores_ephemeral_tun_ula_fake_ip_and_slaac_suffix_churn() {
+        let base = vec!["192.168.1.20:0".to_owned()];
+        let with_clash_ula_and_fake_ip = vec![
+            "192.168.1.20:0".to_owned(),
+            "[fdeb:9669:1234:5678::1]:0".to_owned(),
+            "198.18.0.1:0".to_owned(),
+            "198.19.255.2:0".to_owned(),
+        ];
+        assert_eq!(
+            super::hash_normalized_lan_ips(&base),
+            super::hash_normalized_lan_ips(&with_clash_ula_and_fake_ip)
+        );
+
+        let slaac_a = vec![
+            "192.168.1.20:0".to_owned(),
+            "[240e:123:456:7890:aaaa:bbbb:cccc:1111]:0".to_owned(),
+        ];
+        let slaac_b = vec![
+            "192.168.1.20:0".to_owned(),
+            "[240e:123:456:7890:dddd:eeee:ffff:2222]:0".to_owned(),
+        ];
+        assert_eq!(
+            super::hash_normalized_lan_ips(&slaac_a),
+            super::hash_normalized_lan_ips(&slaac_b)
+        );
+
+        let hotspot = vec!["172.20.10.2:0".to_owned()];
+        let with_tailscale_v4 = vec!["192.168.1.20:0".to_owned(), "100.64.12.34:0".to_owned()];
+        let with_tailscale_v6 = vec![
+            "192.168.1.20:0".to_owned(),
+            "[fd7a:115c:a1e0::1234:5678]:0".to_owned(),
+        ];
+        assert_ne!(
+            super::hash_normalized_lan_ips(&base),
+            super::hash_normalized_lan_ips(&hotspot)
+        );
+        assert_ne!(
+            super::hash_normalized_lan_ips(&base),
+            super::hash_normalized_lan_ips(&with_tailscale_v4)
+        );
+        assert_ne!(
+            super::hash_normalized_lan_ips(&base),
+            super::hash_normalized_lan_ips(&with_tailscale_v6)
+        );
     }
 }

@@ -18,20 +18,34 @@ const assert: NodeAssertStrict = (
 ).default;
 import {
   CROSS_DEADZONE_PX,
+  CROSS_PAD_SIZE_PX,
   CROSS_PUCK_MAX_RADIUS_PX,
   CURSOR_TIP_OFFSET_X_PX,
   CURSOR_TIP_OFFSET_Y_PX,
   DEFAULT_TOUCH_VMOUSE_LAYOUT,
+  DIRECT_WHEEL_DRAG_SLOP_PX,
+  MOUSE_BODY_HEIGHT_PX,
+  MOUSE_BODY_WIDTH_PX,
   SILENT_FAB_SIZE_PX,
   TOUCH_VMOUSE_ENABLED_KEY,
   TOUCH_VMOUSE_LAYOUT_KEY,
+  VIRTUAL_MOUSE_DPI_PRESETS,
+  WHEEL_CROSS_DRAG_SLOP_PX,
+  WHEEL_CROSS_TICK_MS,
   clampExpandedMousePos,
+  clampMousePanelPos,
+  clampMouseToVideo,
   clampSilentButtonPos,
+  computeDirectWheelDragDelta,
   computePalmQuickDragDelta,
   computeToggleMoveDelta,
   computeVirtualMouseEdgePan,
+  computeWheelCrossFrameStep,
+  computeWheelCrossPadOffset,
   computeWheelCrossVector,
+  cycleVirtualMouseDpi,
   expandedMousePosToRatio,
+  formatVirtualMouseDpiLabel,
   loadTouchVirtualMouseEnabled,
   loadTouchVirtualMouseLayout,
   ratioToExpandedMousePos,
@@ -39,6 +53,7 @@ import {
   resetZoom1EdgePan,
   resolveCursorTipClientPoint,
   resolveCursorTipRemoteNorm,
+  resolveWheelCrossLocalPoint,
   saveTouchVirtualMouseEnabled,
   saveTouchVirtualMouseLayout,
   silentButtonPosToRatio,
@@ -53,8 +68,10 @@ import {
   clientToRemoteNorm,
   isViewportPannable,
   loadDesktopTouchMode,
+  normalizeDesktopWheel,
   panViewportByPixels,
   panViewportToRevealPoint,
+  projectStagePointToRemoteNorm,
   saveDesktopTouchMode,
   settleTouchViewport,
   type ViewportTransform,
@@ -265,6 +282,27 @@ describe("touchVirtualMouseEngine - cursor tip projection (1x, 3x, and cssRotate
     const norm3 = resolveCursorTipRemoteNorm(bodyLeft, bodyTop, wrapRect, stageRect, vp3, -90);
     assertApprox(norm3.nx, 0.5 + (0.25 - 0.5) / 3 - 0.12);
     assertApprox(norm3.ny, 0.5 + (0.8 - 0.5) / 3 + 0.08);
+  });
+
+  it("projects cursor tip and drag deltas cleanly under 180deg upside-down rotation", () => {
+    const wrapRect = makeRect(0, 0, 800, 450);
+    const stageRect = makeRect(0, 0, 800, 450);
+    const bodyLeft = 200 - CURSOR_TIP_OFFSET_X_PX;
+    const bodyTop = 90 - CURSOR_TIP_OFFSET_Y_PX;
+
+    const tipClient = resolveCursorTipClientPoint(bodyLeft, bodyTop, wrapRect, 180);
+    assertApprox(tipClient.clientX, 600);
+    assertApprox(tipClient.clientY, 360);
+
+    const vp1: ViewportTransform = { zoom: 1, panX: 0, panY: 0 };
+    const norm1 = resolveCursorTipRemoteNorm(bodyLeft, bodyTop, wrapRect, stageRect, vp1, 180);
+    assertApprox(norm1.nx, 0.25);
+    assertApprox(norm1.ny, 0.2);
+
+    assert.deepEqual(computeToggleMoveDelta(14, -9, 180), { dx: -14, dy: 9 });
+    const panned180 = panViewportByPixels({ zoom: 2, panX: 0, panY: 0 }, 80, -45, 800, 450, 800, 450, 180);
+    assertApprox(panned180.panX, -0.05);
+    assertApprox(panned180.panY, 0.05);
   });
 });
 
@@ -613,6 +651,145 @@ describe("touchVirtualMouseEngine - 4-way scroll cross D-pad physics", () => {
     assert.equal(rotatedNeg90Up.activeDir, "up");
     assert.ok(rotatedNeg90Up.wheelDy > 0);
     assert.equal(rotatedNeg90Up.wheelDx, 0);
+
+    // Hysteresis preserves vertical axis when slight horizontal wobble crosses 45deg while |dy| > 8
+    const lockedUp = computeWheelCrossVector(20, -18, false, up);
+    assert.equal(lockedUp.activeDir, "up");
+    assert.equal(lockedUp.puckX, 0);
+    assert.equal(lockedUp.wheelDx, 0);
+    assert.ok(lockedUp.wheelDy > 0);
+
+    // Returning |dy| <= 8 allows switching to horizontal axis
+    const switchedRight = computeWheelCrossVector(20, -6, false, up);
+    assert.equal(switchedRight.activeDir, "right");
+    assert.equal(switchedRight.puckY, 0);
+    assert.ok(switchedRight.wheelDx < 0);
+  });
+
+  it("anchors cross pad offset on visible clamped panel and respects safe areas & right rail", () => {
+    assert.equal(WHEEL_CROSS_DRAG_SLOP_PX, 4);
+    assert.equal(WHEEL_CROSS_TICK_MS, 200);
+
+    const portraitBounds: VirtualMouseContainerBounds = {
+      wrapWidth: 390,
+      wrapHeight: 844,
+      safeLeft: 0,
+      safeTop: 47,
+      safeRight: 0,
+      safeBottom: 34,
+      rightRailWidth: 0,
+      bottomBarHeight: 54,
+    };
+    // Centered mouse in open area: pad centers directly over 104x120 panel
+    const centered = computeWheelCrossPadOffset(150, 300, portraitBounds);
+    assert.equal(centered.left, (MOUSE_BODY_WIDTH_PX - CROSS_PAD_SIZE_PX) / 2);
+    assert.equal(centered.top, (MOUSE_BODY_HEIGHT_PX - CROSS_PAD_SIZE_PX) / 2);
+
+    // Overhanging logical mousePos at bottom-right tip (1, 1): pad stays clamped on visible panel
+    const overhangMouseLeft = 390 + Math.abs(CURSOR_TIP_OFFSET_X_PX);
+    const overhangMouseTop = 844 + Math.abs(CURSOR_TIP_OFFSET_Y_PX);
+    const overhangOffset = computeWheelCrossPadOffset(
+      overhangMouseLeft,
+      overhangMouseTop,
+      portraitBounds
+    );
+    const absLeft = overhangMouseLeft + overhangOffset.left;
+    const absTop = overhangMouseTop + overhangOffset.top;
+    assert.equal(absLeft, 390 - CROSS_PAD_SIZE_PX - 4);
+    assert.equal(absTop, 844 - 34 - 54 - CROSS_PAD_SIZE_PX - 4);
+
+    // Landscape with safe insets & right rail
+    const landscapeBounds: VirtualMouseContainerBounds = {
+      wrapWidth: 844,
+      wrapHeight: 390,
+      safeLeft: 44,
+      safeTop: 0,
+      safeRight: 44,
+      safeBottom: 21,
+      rightRailWidth: 68,
+      bottomBarHeight: 0,
+    };
+    // Panel clamps to minLeft = 44 + 26 = 70, so idealLeft = 70 - 14 = 56 (>= minLeft 48);
+    // idealTop = 2 - 6 = -4 clamps up to minTop = 4.
+    const lsTopLeft = computeWheelCrossPadOffset(26, 2, landscapeBounds);
+    assert.equal(26 + lsTopLeft.left, 56);
+    assert.equal(2 + lsTopLeft.top, 4);
+
+    const lsRight = computeWheelCrossPadOffset(800, 120, landscapeBounds);
+    assert.equal(800 + lsRight.left, 844 - 44 - 68 - CROSS_PAD_SIZE_PX - 4);
+  });
+
+  it("accumulates refresh-rate-independent integer deltas identically at 60Hz and 120Hz", () => {
+    const idleVec = computeWheelCrossVector(2, 2, false);
+    assert.deepEqual(computeWheelCrossFrameStep(idleVec, 16.67, 0.5, -0.5), {
+      emitDx: 0,
+      emitDy: 0,
+      nextCarryX: 0,
+      nextCarryY: 0,
+    });
+    assert.deepEqual(computeWheelCrossFrameStep(computeWheelCrossVector(0, 36, false), Number.NaN, 0, 0), {
+      emitDx: 0,
+      emitDy: 0,
+      nextCarryX: 0,
+      nextCarryY: 0,
+    });
+
+    // Compare 1 second of steady gentle deflection (~12px down) across 60Hz, 120Hz, and dtMs clamping
+    const gentleDown = computeWheelCrossVector(0, 12, false);
+    let total60 = 0;
+    let carry60 = 0;
+    for (let i = 0; i < 60; i++) {
+      const s = computeWheelCrossFrameStep(gentleDown, 1000 / 60, 0, carry60);
+      assert.equal(s.emitDx, 0);
+      assert.equal(Math.trunc(s.emitDy), s.emitDy);
+      total60 += s.emitDy;
+      carry60 = s.nextCarryY;
+    }
+
+    let total120 = 0;
+    let carry120 = 0;
+    for (let i = 0; i < 120; i++) {
+      const s = computeWheelCrossFrameStep(gentleDown, 1000 / 120, 0, carry120);
+      assert.equal(s.emitDx, 0);
+      assert.equal(Math.trunc(s.emitDy), s.emitDy);
+      total120 += s.emitDy;
+      carry120 = s.nextCarryY;
+    }
+    assert.ok(Math.abs(total60 - total120) <= 1, `60Hz (${total60}) vs 120Hz (${total120}) should match`);
+    assert.ok(total60 < -150, `expected negative cumulative scroll for down, got ${total60}`);
+
+    // dtMs clamping to [4, 48]
+    const fullRight = computeWheelCrossVector(36, 0, false);
+    const clampedHigh = computeWheelCrossFrameStep(fullRight, 500, 0, 0);
+    const exact48 = computeWheelCrossFrameStep(fullRight, 48, 0, 0);
+    assert.deepEqual(clampedHigh, exact48);
+    const clampedLow = computeWheelCrossFrameStep(fullRight, 0.5, 0, 0);
+    const exact4 = computeWheelCrossFrameStep(fullRight, 4, 0, 0);
+    assert.deepEqual(clampedLow, exact4);
+  });
+
+  it("resolves cross-pad pointer offsets cleanly across 0, 90, -90, and 180 CSS rotations", () => {
+    const padRect = makeRect(100, 200, 132, 132); // center = (166, 266)
+    assert.deepEqual(resolveWheelCrossLocalPoint(166 + 20, 266 - 10, padRect, 0), {
+      localX: 20,
+      localY: -10,
+    });
+    assert.deepEqual(resolveWheelCrossLocalPoint(166 + 20, 266 - 10, padRect, 90), {
+      localX: -10,
+      localY: -20,
+    });
+    assert.deepEqual(resolveWheelCrossLocalPoint(166 + 20, 266 - 10, padRect, true), {
+      localX: -10,
+      localY: -20,
+    });
+    assert.deepEqual(resolveWheelCrossLocalPoint(166 + 20, 266 - 10, padRect, -90), {
+      localX: 10,
+      localY: 20,
+    });
+    assert.deepEqual(resolveWheelCrossLocalPoint(166 + 20, 266 - 10, padRect, 180), {
+      localX: -20,
+      localY: 10,
+    });
   });
 });
 
@@ -640,11 +817,20 @@ describe("touchVirtualMouseEngine - persistence & normalized ratio round-trip", 
       },
     };
     const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const winObj = (globalThis as unknown as { window?: Record<string, unknown> }).window;
+    const prevWinDescriptor = winObj ? Object.getOwnPropertyDescriptor(winObj, "localStorage") : undefined;
     Object.defineProperty(globalThis, "localStorage", {
       value: mockStorage,
       configurable: true,
       writable: true,
     });
+    if (winObj && winObj !== globalThis) {
+      Object.defineProperty(winObj, "localStorage", {
+        value: mockStorage,
+        configurable: true,
+        writable: true,
+      });
+    }
 
     try {
       assert.equal(loadTouchVirtualMouseEnabled(), true);
@@ -695,6 +881,13 @@ describe("touchVirtualMouseEngine - persistence & normalized ratio round-trip", 
       assertApprox(expRatio.xRatio, 0.64);
       assertApprox(expRatio.yRatio, 0.41);
     } finally {
+      if (winObj && winObj !== globalThis) {
+        if (prevWinDescriptor) {
+          Object.defineProperty(winObj, "localStorage", prevWinDescriptor);
+        } else {
+          Reflect.deleteProperty(winObj, "localStorage");
+        }
+      }
       if (prevDescriptor) {
         Object.defineProperty(globalThis, "localStorage", prevDescriptor);
       } else {
@@ -944,10 +1137,13 @@ describe("kukuDesktopInput - landscape soft-keyboard occlusion pan & reveal at 1
       `expected ny=0.88 at zoom=3.03 to render inside [28..116px], got ${revealedY}`
     );
 
-    // Verify upgraded 72px hudAllowanceX lets nx=1.0 clear the 68px landscape right toolbar rail:
+    // Verify generous edge blank allowance lets nx=1.0 clear the 68px landscape right toolbar rail:
     const fullBleedClamped = clampViewport({ zoom: 3.03, panX: -0.9, panY: 0 }, 844, 390, 844, 390);
     const rightEdgeX = 844 * (0.5 + 3.03 * (1.0 - 0.5 + fullBleedClamped.panX));
-    assertApprox(rightEdgeX, 844 - 72, 1e-3, "nx=1.0 clears 68px right rail with 72px allowance");
+    assert.ok(
+      rightEdgeX <= 844 - 72 && rightEdgeX >= 844 * 0.5,
+      `expected nx=1.0 to clear 68px right rail with generous margin while staying visible, got ${rightEdgeX}`
+    );
   });
 });
 
@@ -975,11 +1171,20 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       },
     };
     const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const winObj = (globalThis as unknown as { window?: Record<string, unknown> }).window;
+    const prevWinDescriptor = winObj ? Object.getOwnPropertyDescriptor(winObj, "localStorage") : undefined;
     Object.defineProperty(globalThis, "localStorage", {
       value: mockStorage,
       configurable: true,
       writable: true,
     });
+    if (winObj && winObj !== globalThis) {
+      Object.defineProperty(winObj, "localStorage", {
+        value: mockStorage,
+        configurable: true,
+        writable: true,
+      });
+    }
 
     try {
       // DesktopTouchMode defaults to "touch" and round-trips "trackpad" & "touch"
@@ -1056,6 +1261,13 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       backing.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ mobileImeShortcutBarMode: "never" }));
       assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "keep_portrait");
     } finally {
+      if (winObj && winObj !== globalThis) {
+        if (prevWinDescriptor) {
+          Object.defineProperty(winObj, "localStorage", prevWinDescriptor);
+        } else {
+          Reflect.deleteProperty(winObj, "localStorage");
+        }
+      }
       if (prevDescriptor) {
         Object.defineProperty(globalThis, "localStorage", prevDescriptor);
       } else {
@@ -1176,5 +1388,281 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       }),
       "auto"
     );
+  });
+});
+
+describe("fb_afe10faa regressions - 4-edge blank margins, zero bounce & 104x120 ergonomic mouse", () => {
+  it("allows 4-edge blank margins when zoomed and preserves them in settleTouchViewport", () => {
+    for (const zoom of [2.0, 3.03]) {
+      const boxW = 390;
+      const boxH = 220;
+      const wrapW = 390;
+      const wrapH = 844;
+      const maxLeft = clampViewport({ zoom, panX: 0.9, panY: 0 }, boxW, boxH, wrapW, wrapH);
+      const maxRight = clampViewport({ zoom, panX: -0.9, panY: 0 }, boxW, boxH, wrapW, wrapH);
+      const maxTop = clampViewport({ zoom, panX: 0, panY: 1.5 }, boxW, boxH, wrapW, wrapH);
+      const maxBottom = clampViewport({ zoom, panX: 0, panY: -1.5 }, boxW, boxH, wrapW, wrapH);
+
+      const leftEdgeX = boxW * (0.5 + zoom * (0 - 0.5 + maxLeft.panX));
+      const rightEdgeX = boxW * (0.5 + zoom * (1 - 0.5 + maxRight.panX));
+      const topEdgeY = (wrapH - boxH) / 2 + boxH * (0.5 + zoom * (0 - 0.5 + maxTop.panY));
+      const bottomEdgeY = (wrapH - boxH) / 2 + boxH * (0.5 + zoom * (1 - 0.5 + maxBottom.panY));
+
+      assert.ok(leftEdgeX >= 100, `zoom=${zoom}: left edge should leave >=100px blank margin, got ${leftEdgeX}`);
+      assert.ok(rightEdgeX <= wrapW - 100, `zoom=${zoom}: right edge should leave >=100px blank margin, got ${rightEdgeX}`);
+      assert.ok(topEdgeY >= 100, `zoom=${zoom}: top edge should leave >=100px blank margin, got ${topEdgeY}`);
+      assert.ok(bottomEdgeY <= wrapH - 100, `zoom=${zoom}: bottom edge should leave >=100px blank margin, got ${bottomEdgeY}`);
+
+      // Releasing finger must NOT snap any side back toward the edges!
+      const settledLeft = settleTouchViewport(maxLeft, boxW, boxH, wrapW, wrapH, wrapW / 2, wrapH / 2, {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      });
+      const settledTop = settleTouchViewport(maxTop, boxW, boxH, wrapW, wrapH, wrapW / 2, wrapH / 2, {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      });
+      assert.deepEqual(settledLeft, maxLeft);
+      assert.deepEqual(settledTop, maxTop);
+    }
+  });
+
+  it("allows portrait 1x letterboxed canvas panY up/down and preserves it across settle & vmouse open/move", () => {
+    const wrapW = 390;
+    const wrapH = 844;
+    const boxW = 390;
+    const boxH = 220;
+    const pannedUp = panViewportByPixels(
+      { zoom: 1, panX: 0, panY: 0 },
+      0,
+      -260,
+      boxW,
+      boxH,
+      wrapW,
+      wrapH,
+      false
+    );
+    const pannedDown = panViewportByPixels(
+      { zoom: 1, panX: 0, panY: 0 },
+      0,
+      260,
+      boxW,
+      boxH,
+      wrapW,
+      wrapH,
+      false
+    );
+    assert.ok(pannedUp.panY < -0.9, `expected portrait 1x upward pan < -0.9, got ${pannedUp.panY}`);
+    assert.ok(pannedDown.panY > 0.9, `expected portrait 1x downward pan > 0.9, got ${pannedDown.panY}`);
+
+    const settledUp = settleTouchViewport(pannedUp, boxW, boxH, wrapW, wrapH, 195, 422, {
+      left: 0,
+      top: 0,
+      right: 0,
+      bottom: 0,
+    });
+    assert.deepEqual(settledUp, pannedUp);
+
+    const bounds: VirtualMouseContainerBounds = {
+      wrapWidth: wrapW,
+      wrapHeight: wrapH,
+      safeLeft: 0,
+      safeTop: 47,
+      safeRight: 0,
+      safeBottom: 34,
+      rightRailWidth: 0,
+      bottomBarHeight: 54,
+    };
+    const wrapRect = makeRect(0, 0, wrapW, wrapH);
+    const stageRect = makeRect(0, 312, boxW, boxH);
+    const edgeCheck = computeVirtualMouseEdgePan({
+      bodyLeftPx: 180,
+      bodyTopPx: 180,
+      overflowDxPx: 0,
+      overflowDyPx: 0,
+      viewport: pannedUp,
+      bounds,
+      wrapRect,
+      stageRect,
+      cssRotated90: false,
+    });
+    assert.deepEqual(edgeCheck, pannedUp);
+
+    // Expanding/moving virtual mouse without overflow also preserves zoomed blank-margin pan!
+    const zoomedBlank = { zoom: 2.0, panX: 0.32, panY: 0.72 };
+    const zoomedEdgeZero = computeVirtualMouseEdgePan({
+      bodyLeftPx: 180,
+      bodyTopPx: 280,
+      overflowDxPx: 0,
+      overflowDyPx: 0,
+      viewport: zoomedBlank,
+      bounds,
+      wrapRect,
+      stageRect,
+      cssRotated90: false,
+    });
+    assert.deepEqual(zoomedEdgeZero, zoomedBlank);
+  });
+
+  it("restores 104x120 ergonomic mouse geometry and clamps shell inside glass", () => {
+    assert.equal(MOUSE_BODY_WIDTH_PX, 104);
+    assert.equal(MOUSE_BODY_HEIGHT_PX, 120);
+    const bounds: VirtualMouseContainerBounds = {
+      wrapWidth: 390,
+      wrapHeight: 844,
+      safeLeft: 0,
+      safeTop: 47,
+      safeRight: 0,
+      safeBottom: 34,
+      rightRailWidth: 0,
+      bottomBarHeight: 54,
+    };
+    const clamped = clampMousePanelPos(999, 999, bounds);
+    assert.equal(clamped.leftPx, 390 - 6 - 104);
+    assert.equal(clamped.topPx, 844 - 34 - 54 - 6 - 120);
+  });
+
+  it("normalizes desktop wheel deltas safely across modes and non-finite inputs", () => {
+    assert.deepEqual(normalizeDesktopWheel({ deltaMode: 0, deltaX: 0, deltaY: 100 }), {
+      lineUnits: false,
+      dx: 0,
+      dy: -115,
+    });
+    assert.deepEqual(normalizeDesktopWheel({ deltaMode: 1, deltaX: 0, deltaY: -3 }), {
+      lineUnits: true,
+      dx: 0,
+      dy: 7.5,
+    });
+    assert.deepEqual(normalizeDesktopWheel({ deltaMode: 0, deltaX: Number.NaN, deltaY: Number.POSITIVE_INFINITY }), {
+      lineUnits: false,
+      dx: 0,
+      dy: 0,
+    });
+  });
+
+  it("computes direct wheel drag deltas immediately without press-in cross mode", () => {
+    assert.equal(DIRECT_WHEEL_DRAG_SLOP_PX, 3);
+    assert.deepEqual(computeDirectWheelDragDelta(0.2, 0.2, false), { wheelDx: 0, wheelDy: 0 });
+    assert.deepEqual(computeDirectWheelDragDelta(1, 10, false), { wheelDx: 0, wheelDy: -26 });
+    assert.deepEqual(computeDirectWheelDragDelta(0, -10, false), { wheelDx: 0, wheelDy: 26 });
+    assert.deepEqual(computeDirectWheelDragDelta(10, 2, false), { wheelDx: -24, wheelDy: 0 });
+    // +90deg rotation: screen +X -> local -Y -> wheelDy > 0
+    assert.deepEqual(computeDirectWheelDragDelta(10, 0, 90), { wheelDx: 0, wheelDy: 26 });
+    // -90deg rotation: screen +X -> local +Y -> wheelDy < 0
+    assert.deepEqual(computeDirectWheelDragDelta(10, 0, -90), { wheelDx: 0, wheelDy: -26 });
+  });
+
+  it("snaps direct-touch taps within 14px of video edges and drops deep letterbox taps", () => {
+    const vp: ViewportTransform = { zoom: 1, panX: 0, panY: 0 };
+    assert.deepEqual(projectStagePointToRemoteNorm({ x: -1, y: 120 }, 1000, 600, vp, false), {
+      x: 0,
+      y: 0.2,
+    });
+    assert.deepEqual(projectStagePointToRemoteNorm({ x: -14, y: 0 }, 1000, 600, vp, false), {
+      x: 0,
+      y: 0,
+    });
+    assert.deepEqual(projectStagePointToRemoteNorm({ x: 1012, y: 608 }, 1000, 600, vp, false), {
+      x: 1,
+      y: 1,
+    });
+    assert.equal(projectStagePointToRemoteNorm({ x: -15, y: 120 }, 1000, 600, vp, false), null);
+    assert.equal(projectStagePointToRemoteNorm({ x: 500, y: 640 }, 1000, 600, vp, false), null);
+    // Zoomed viewport preserves edge-snap tolerance in rendered CSS pixels
+    const zvp: ViewportTransform = { zoom: 2, panX: 0.25, panY: 0 };
+    assert.deepEqual(projectStagePointToRemoteNorm({ x: -10, y: 300 }, 1000, 600, zvp, false), {
+      x: 0,
+      y: 0.5,
+    });
+    assert.equal(projectStagePointToRemoteNorm({ x: -24, y: 300 }, 1000, 600, zvp, false), null);
+  });
+
+  it("lets clampMouseToVideo tip reach full-bleed stage edges behind cutouts", () => {
+    const wrapW = 900;
+    const wrapH = 420;
+    const bounds: VirtualMouseContainerBounds = {
+      wrapWidth: wrapW,
+      wrapHeight: wrapH,
+      safeLeft: 47,
+      safeTop: 0,
+      safeRight: 47,
+      safeBottom: 21,
+      rightRailWidth: 0,
+      bottomBarHeight: 0,
+    };
+    const fullRect = makeRect(0, 0, wrapW, wrapH);
+    const leftClamped = clampMouseToVideo({
+      bodyLeftPx: -40,
+      bodyTopPx: 120,
+      viewport: { zoom: 1, panX: 0, panY: 0 },
+      bounds,
+      wrapRect: fullRect,
+      stageRect: fullRect,
+      cssRotated90: false,
+    });
+    const tipLeft = resolveCursorTipRemoteNorm(
+      leftClamped.leftPx,
+      leftClamped.topPx,
+      fullRect,
+      fullRect,
+      { zoom: 1, panX: 0, panY: 0 },
+      false
+    );
+    assert.equal(tipLeft.nx, 0);
+    const rightClamped = clampMouseToVideo({
+      bodyLeftPx: wrapW + 100,
+      bodyTopPx: 120,
+      viewport: { zoom: 1, panX: 0, panY: 0 },
+      bounds,
+      wrapRect: fullRect,
+      stageRect: fullRect,
+      cssRotated90: false,
+    });
+    const tipRight = resolveCursorTipRemoteNorm(
+      rightClamped.leftPx,
+      rightClamped.topPx,
+      fullRect,
+      fullRect,
+      { zoom: 1, panX: 0, panY: 0 },
+      false
+    );
+    assert.equal(tipRight.nx, 1);
+  });
+});
+
+describe("touchVirtualMouseEngine - center DPI cycle button", () => {
+  it("cycles presets 1 -> 1.2 -> 1.5 -> 2 -> 0.7 -> 1 and handles custom/non-finite speeds", () => {
+    assert.deepEqual([...VIRTUAL_MOUSE_DPI_PRESETS], [1, 1.2, 1.5, 2, 0.7]);
+    assert.equal(cycleVirtualMouseDpi(1), 1.2);
+    assert.equal(cycleVirtualMouseDpi(1.2), 1.5);
+    assert.equal(cycleVirtualMouseDpi(1.5), 2);
+    assert.equal(cycleVirtualMouseDpi(2), 0.7);
+    assert.equal(cycleVirtualMouseDpi(0.7), 1);
+
+    // Floating-point tolerance matches preset
+    assert.equal(cycleVirtualMouseDpi(1.2000001), 1.5);
+
+    // Custom slider values step to next higher ascending preset and wrap past 2.05
+    assert.equal(cycleVirtualMouseDpi(0.6), 0.7);
+    assert.equal(cycleVirtualMouseDpi(0.8), 1);
+    assert.equal(cycleVirtualMouseDpi(1.3), 1.5);
+    assert.equal(cycleVirtualMouseDpi(1.8), 2);
+    assert.equal(cycleVirtualMouseDpi(2.2), 0.7);
+
+    // Non-finite falls back to 1 -> 1.2
+    assert.equal(cycleVirtualMouseDpi(Number.NaN), 1.2);
+  });
+
+  it("formats compact DPI labels cleanly without trailing .0", () => {
+    assert.equal(formatVirtualMouseDpiLabel(1), "1");
+    assert.equal(formatVirtualMouseDpiLabel(1.2), "1.2");
+    assert.equal(formatVirtualMouseDpiLabel(1.5), "1.5");
+    assert.equal(formatVirtualMouseDpiLabel(2.0), "2");
+    assert.equal(formatVirtualMouseDpiLabel(0.7), "0.7");
+    assert.equal(formatVirtualMouseDpiLabel(Number.NaN), "1");
   });
 });

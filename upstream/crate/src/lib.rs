@@ -8,11 +8,18 @@
 pub mod bridge;
 pub mod client;
 pub mod cloud;
+pub mod cloud_gate;
 pub mod discovery;
 pub mod e2ee;
 pub mod frame_ws;
+pub mod gfx_hybrid;
 pub mod h264_vt;
+pub mod host_totp;
+pub mod hw_fingerprint;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod linux_enc;
 pub mod mcp_core;
+pub mod mobile_antifraud;
 pub mod net_profile;
 pub mod p2p_config;
 #[cfg(feature = "piv")]
@@ -24,7 +31,11 @@ pub mod preflight;
 pub mod pty;
 pub mod relay_bundle;
 pub mod server;
+pub mod session_pop;
 pub mod shortcut;
+#[cfg(feature = "ssh-fallback")]
+pub mod ssh_client;
+pub mod ssh_fallback;
 pub mod sync;
 pub mod system_proxy;
 pub mod udp_fast;
@@ -80,29 +91,41 @@ pub use client::{
     KrpRemoteClient, LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore, LocalPortForwardInfo,
     RemoteCapturedSnapshot, cancel_pending_auth, current_connect_attempt_id,
     is_current_connect_auto_reconnect, set_auth_pending_notifier, submit_pending_auth,
-    with_auto_reconnect_connect, with_connect_attempt_id, with_relay_transport_override,
+    submit_pending_auth_with_totp, with_auto_reconnect_connect, with_connect_attempt_id,
+    with_relay_transport_override,
 };
 pub use cloud::{
-    AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
-    OFFICIAL_RELAY_OVERRIDE_ID, PersistedCloudSession, PrivateNodeAnnounceMeta, RelayRateLimiter,
-    SELF_HOSTED_FALLBACK_CONSENT_PREFIX, StandbySelfHostedConfig, VaultPutResult,
-    active_cloud_lease, cached_private_node_peers, clear_cloud_session, clear_standby_self_hosted,
-    connect_self_hosted_room, connect_self_hosted_room_relay_only, http_base_to_ws_signal,
-    init_cloud_authority_cache_dir,
-    list_private_node_peers, load_cloud_session,
-    load_self_hosted_relays, load_standby_self_hosted, measure_relay_rtt_ms, now_epoch_ms,
-    open_https_url_in_browser, prefer_official_relay_only, probe_direct_p2p_only,
-    probe_direct_p2p_only_with_self_hosted, probe_private_node_connection,
-    register_trusted_self_hosted_ws_urls, reset_network_transports, save_cloud_session,
-    save_self_hosted_relays, save_standby_self_hosted, select_nearest_official_relay_node,
-    set_active_cloud_lease, set_prefer_official_relay_only, set_trusted_cloud_authority_pubkey,
-    smart_connect_mesh_node, smart_connect_mesh_node_with_fallback_consent,
-    smart_connect_mesh_node_with_options, smart_connect_self_hosted_peer, spawn_cloud_mesh_agent,
-    spawn_private_node_standby_worker, spawn_standby_self_hosted_relay,
-    trusted_cloud_authority_pubkey, warmup_nearest_official_relay_nodes,
+    DirectEndpointProbeResult, OFFICIAL_RELAY_OVERRIDE_ID, PINNED_DIRECT_FAILED_PREFIX,
+    PrivateNodeAnnounceMeta, RelayRateLimiter, SELF_HOSTED_FALLBACK_CONSENT_PREFIX,
+    SelfHostedRelayProbeResult, SelfHostedStandbyLiveState, StandbySelfHostedConfig,
+    active_cloud_lease, cached_private_node_peers, clear_standby_self_hosted,
+    connect_self_hosted_room, connect_self_hosted_room_relay_only, is_mobile_mesh_target,
+    list_private_node_peers, load_self_hosted_relays, load_standby_self_hosted,
+    measure_relay_rtt_ms, normalize_pinned_direct_addr, now_epoch_ms, open_https_url_in_browser,
+    prefer_official_relay_only, probe_direct_endpoints, probe_direct_p2p_local,
+    probe_lan_only_direct_mesh_node, probe_private_node_connection, probe_self_hosted_node,
+    register_trusted_self_hosted_ws_urls, reset_network_transports, save_self_hosted_relays,
+    save_standby_self_hosted, set_prefer_official_relay_only, smart_connect_local_peer,
+    smart_connect_self_hosted_peer, smart_connect_self_hosted_peer_with_mode,
+    spawn_private_node_standby_worker, spawn_private_node_standby_worker_with_telemetry,
+    spawn_standby_self_hosted_relay, trusted_cloud_authority_pubkey,
+    with_explicit_custom_direct_addrs, with_pinned_direct_addr,
 };
+#[cfg(feature = "cloud")]
+pub use cloud::{
+    AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
+    PersistedCloudSession, VaultPutResult, clear_cloud_session, http_base_to_ws_signal,
+    init_cloud_authority_cache_dir, load_cloud_session, probe_direct_p2p_only,
+    probe_direct_p2p_only_with_self_hosted, save_cloud_session,
+    select_nearest_official_relay_node, set_active_cloud_lease, set_trusted_cloud_authority_pubkey,
+    smart_connect_mesh_node, smart_connect_mesh_node_with_fallback_consent,
+    smart_connect_mesh_node_with_options, spawn_cloud_mesh_agent,
+    warmup_nearest_official_relay_nodes,
+};
+pub use cloud_gate::{CLOUD_DISABLED_ERR, CLOUD_ENABLED, is_cloud_enabled};
 pub use discovery::{
     DiscoveredPeer, detect_local_lan_ips, is_endpoint_on_local_lan, scan_lan_peers,
+    scan_lan_peers_with_hints, scan_lan_peers_with_hints_excluding_self,
     spawn_lan_discovery_responder,
 };
 pub use e2ee::{
@@ -110,7 +133,8 @@ pub use e2ee::{
     E2EE_HANDSHAKE_MAGIC, E2EE_INNER_BINARY, E2EE_INNER_TEXT, E2EE_SEALED_FRAME_MAGIC,
     E2eeClientHandshake, HostIdentityKeypair, KRP_CLEAR_FRAME_MAGIC, KRP_WEAK_FRAME_MAGIC,
     KrpE2eeHalfCipher, TrustedControllerVault, accept_client_e2ee_init,
-    active_controller_identity, append_security_audit_record, compute_pin_channel_binding,
+    active_controller_identity, append_security_audit_record, compute_host_totp_channel_binding,
+    compute_pin_channel_binding,
     default_trusted_controller_scopes, ed25519_pubkey_fingerprint, get_global_pinned_host_key,
     init_global_controller_identity, init_global_pinned_hosts, is_client_e2ee_init_frame,
     is_direct_bulk_media_binary, is_relay_allowed_krp_ws_frame,
@@ -119,6 +143,12 @@ pub use e2ee::{
     verify_controller_transcript_signature, verify_dynamic_token_channel_binding,
     verify_exact_pin_channel_binding, verify_host_transcript_signature,
     verify_or_pin_global_host_key, with_controller_identity_scope, zeroize_bytes, zeroize_string,
+};
+pub use host_totp::{
+    HOST_TOTP_DIGITS, HOST_TOTP_FILE_NAME, HOST_TOTP_PERIOD_SECS, HOST_TOTP_RECOVERY_COUNT,
+    HostTotpBeginSetupResult, HostTotpVault, HostTotpVaultSnapshot, base32_decode_nopad,
+    base32_encode_nopad, build_otpauth_uri, compute_totp_for_step, host_totp_domain_string,
+    normalize_host_totp_input, now_unix_secs,
 };
 pub use pty::{
     ExecCommandOutcome, HydratedTerminalSession, KukuMuxProbeInfo, MAX_CONCURRENT_TERMINALS,
@@ -135,9 +165,13 @@ pub use mcp_core::{
     build_mcp_tool_definitions, check_json_depth, project_snapshot_coord_to_remote_norm,
 };
 pub use net_profile::{
-    active_network_profile, apply_network_profile, apply_verified_endpoint_directive,
-    init_network_profile_cache, refresh_network_profile_from_cloud,
+    LocalNetworkProfileOverride, active_network_profile, apply_network_profile,
+    apply_verified_endpoint_directive, get_local_network_profile_override,
+    init_network_profile_cache, set_local_network_profile_override,
+    shared_cloud_network_profile,
 };
+#[cfg(feature = "cloud")]
+pub use net_profile::refresh_network_profile_from_cloud;
 pub use preflight::{
     LocalNatKind, UdpPreflightReport, UdpPreflightState, classify_nat_from_observed_endpoints,
     execute_udp_preflight, invalidate_udp_preflight_cache, probe_multi_edge_udp_and_nat,
@@ -153,7 +187,8 @@ pub use server::{
     AuthBruteForceGuard, HostClipboardSnapshot, RemoteHostBackend,
     clear_host_auth_brute_force_lockout, compress_rgba_fast, connect_host_to_relay_ws,
     connect_host_to_relay_ws_with_paired_notify, is_lan_only_allowed_ip,
-    is_lan_only_allowed_peer_desc, is_lan_or_private_ip, is_lan_or_private_peer_desc,
+    is_lan_only_allowed_ip_with_policy, is_lan_only_allowed_peer_desc,
+    is_lan_only_allowed_peer_desc_with_policy, is_lan_or_private_ip, is_lan_or_private_peer_desc,
     rotate_host_reconnect_secret_epoch, spawn_krp_host_server,
 };
 pub use shortcut::{
@@ -161,13 +196,22 @@ pub use shortcut::{
     create_linux_xdg_shortcut, create_macos_remote_wrapper, create_native_remote_shortcut,
     create_windows_remote_shortcut, wrap_png_in_ico,
 };
-pub use vault::{
-    PersistedMcpLocalPolicy, SavedHostBookmark, ZeroizingBytes, ZeroizingString, ZeroizingVec,
-    atomic_write_bytes, atomic_write_string, load_mcp_local_policy, load_or_create_master_key,
-    load_saved_host_bookmarks, open_pin, read_mcp_audit_tail, resolve_remote_data_dir,
-    save_mcp_local_policy, save_saved_host_bookmarks, seal_pin, with_migrate_lock,
+#[cfg(feature = "ssh-fallback")]
+pub use ssh_client::SshFallbackSessionManager;
+pub use ssh_fallback::{
+    DEVICE_SSH_FALLBACKS_FILE, DeviceSshFallbackConfig, DeviceSshFallbackPublicSummary,
+    DeviceSshFallbackSaveInput, SshFallbackAuthKind, SshTestConnectionResult,
+    load_local_ssh_fallbacks, save_local_ssh_fallbacks,
 };
-pub use ws::{base64_decode, base64_encode, rustls_http_client_config};
+pub use vault::{
+    PersistedMcpLocalPolicy, SavedHostBookmark, SavedHostEndpoint, SavedHostEndpointScope,
+    ZeroizingBytes, ZeroizingString, ZeroizingVec, atomic_write_bytes, atomic_write_string,
+    classify_endpoint_scope, is_overlay_ip, is_overlay_peer_desc, load_mcp_local_policy,
+    load_or_create_master_key, load_saved_host_bookmarks, merge_bookmark_endpoints, open_pin,
+    parse_endpoint_ip, read_mcp_audit_tail, resolve_remote_data_dir, save_mcp_local_policy,
+    save_saved_host_bookmarks, seal_pin, with_migrate_lock,
+};
+pub use ws::{apply_tcp_notsent_lowat, base64_decode, base64_encode, rustls_http_client_config};
 
 /// Spawns `fut` onto the active Tokio runtime when present, or onto a dedicated background runtime
 /// thread so callers outside a Tokio context (e.g. AppKit main thread in Tauri `setup`) never panic.
@@ -683,6 +727,7 @@ mod tests {
                 target_count: 0,
                 running_count: 0,
                 account_id_hint: None,
+                candidate_addrs: Vec::new(),
             }),
             shutdown_rx,
         );

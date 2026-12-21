@@ -7,16 +7,19 @@ authors.workspace = true
 description = "Shared UI-agnostic backend for KuKu Remote desktop (Full Tauri + Lite cpui) and mobile flavors"
 
 [features]
-default = ["role-controller", "role-agent"]
+default = ["role-controller", "role-agent", "cloud"]
+cloud = ["kuku-remote/cloud"]
 role-controller = []
 role-agent = []
+ssh-fallback = ["kuku-remote/ssh-fallback"]
 community-build = []
+community-unrestricted-mobile-host = ["community-build"]
 
 [dependencies]
 kuku-core.workspace = true
 kuku-apk.workspace = true
 kuku-proto.workspace = true
-kuku-remote.workspace = true
+kuku-remote = { path = "../crate", default-features = false, features = ["piv"] }
 serde.workspace = true
 serde_json.workspace = true
 ed25519-dalek.workspace = true
@@ -43,6 +46,7 @@ windows = { version = "0.62", features = [
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
@@ -61,4 +65,5 @@ windows = { version = "0.62", features = [
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Shell_PropertiesSystem",
 ] }

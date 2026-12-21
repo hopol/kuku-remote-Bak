@@ -293,6 +293,7 @@ gh attestation verify <下载的安装包路径> --repo kukuvm/kuku-remote
 | 仓库 | 职责 |
 |---|---|
 | [`kukuvm/kuku-relay`](https://github.com/kukuvm/kuku-relay) | 私有自建与社区贡献中继服务端 |
+| [`kukuvm/kuku-gfx`](https://github.com/kukuvm/kuku-gfx) | 零堆分配无损屏幕图块编解码、4 相位旋转脏区差分与 SIMD/WASM 微内核 |
 | [`kukuvm/kuku-proto`](https://github.com/kukuvm/kuku-proto) | `KRP v1` 二进制帧编解码与协议契约库 |
 | [`kukuvm/kuku-core`](https://github.com/kukuvm/kuku-core) | 多点触控、键位映射、宏与输入领域模型库 |
 | [`kukuvm/kuku-apk`](https://github.com/kukuvm/kuku-apk) | 纯 Rust APK / APKS / AXML / ARSC 解析库 |
@@ -318,6 +319,18 @@ cargo build --release -p kuku-remote-agent
 ## 社区致谢
 
 感谢 **[LINUX DO](https://linux.do/)**，以及所有贡献代码、反馈与建议的朋友，包括 [@WilliamWang1721](https://github.com/WilliamWang1721)、[@jtao1395](https://github.com/jtao1395) 与 [@ultraypy](https://github.com/ultraypy)。
+
+---
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=kukuvm%2Fkuku-remote&type=date&legend=bottom-right">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&theme=dark&legend=bottom-right" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
+ </picture>
+</a>
 
 ---
 

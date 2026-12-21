@@ -15,6 +15,9 @@
 use super::*;
 
 #[cfg(any(target_os = "linux", test))]
+use crate::linux::portal_input::extract_connector_from_monitor_name;
+
+#[cfg(any(target_os = "linux", test))]
 use kuku_proto::CursorShapeKind;
 #[cfg(target_os = "linux")]
 use kuku_proto::NavActionCode;
@@ -589,7 +592,28 @@ pub fn swizzle_bgra_to_rgba_into(
 /// redundant downstream compression while even a 1-pixel terminal cursor blink is detected.
 #[cfg(any(target_os = "linux", test))]
 pub fn hash_rgba_dirty_grid(rgba: &[u8], width: u32, height: u32) -> u64 {
-    let base = super::fast_hash_frame_u64(rgba);
+    // Fast sampled grid hash for large (>2 MiB, e.g. 1080p/4K) polled frames (X11 / DRM):
+    // scans every 4th row plus the bottom row to cut full-frame hash CPU by ~4x while still
+    // catching edge/taskbar/cursor updates; smaller frames hash 100% of bytes.
+    let row_bytes = (width as usize).saturating_mul(4);
+    let base = if rgba.len() > 2 * 1024 * 1024
+        && height >= 16
+        && row_bytes > 0
+        && rgba.len() == row_bytes.saturating_mul(height as usize)
+    {
+        let h_usize = height as usize;
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15 ^ (rgba.len() as u64);
+        for y in (0..h_usize).step_by(4) {
+            let start = y * row_bytes;
+            let row_h = super::fast_hash_frame_u64(&rgba[start..start + row_bytes]);
+            h = h.rotate_left(13) ^ row_h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        }
+        let last_start = (h_usize - 1) * row_bytes;
+        h.rotate_left(7)
+            ^ super::fast_hash_frame_u64(&rgba[last_start..last_start + row_bytes])
+    } else {
+        super::fast_hash_frame_u64(rgba)
+    };
     base ^ ((u64::from(width) << 32) | u64::from(height))
 }
 
@@ -890,8 +914,8 @@ pub fn should_prefer_uinput_first(
 }
 
 /// Builds a concise remediation hint when screen capture or GUI input injection is unavailable.
-/// Surfaces `sudo usermod -aG input $USER` ONLY when `!input_ok` (i.e. neither XTest, `/dev/uinput`,
-/// nor `ydotool`/`xdotool` is available).
+/// Prioritizes privilege-isolated `xdg-desktop-portal` on Wayland and optional isolated systemd Root
+/// DRM/KMS daemon for lockscreen/unattended use rather than adding the user to the global `input` group.
 #[cfg(any(target_os = "linux", test))]
 pub fn format_linux_permission_hint(
     has_gui: bool,
@@ -911,10 +935,10 @@ pub fn format_linux_permission_hint(
     if is_wayland {
         let mut missing = Vec::new();
         if !screen_ok {
-            missing.push("click \"Grant Wayland Screen & Input\" to authorize xdg-desktop-portal + PipeWire (with persistent RestoreToken), or install grim on wlroots / Root DRM service for unattended capture");
+            missing.push("click \"Grant Wayland Screen & Input\" to authorize xdg-desktop-portal + PipeWire (with persistent RestoreToken, no root or input group needed), or install the optional isolated systemd Root DRM/KMS pre-login service for unattended / lockscreen control");
         }
         if !input_ok {
-            missing.push("authorize Wayland RemoteDesktop portal input, or grant /dev/uinput access via `sudo usermod -aG input $USER` (then re-login) or install ydotool");
+            missing.push("authorize Wayland RemoteDesktop portal input via xdg-desktop-portal (no input group needed), or install the optional isolated systemd Root DRM/KMS pre-login service");
         }
         return Some(format!(
             "Wayland session missing permissions/tools: {}",
@@ -927,7 +951,7 @@ pub fn format_linux_permission_hint(
     }
     if !input_ok {
         missing.push(
-            "install libXtst.so.6 (libxtst6), grant /dev/uinput access (`sudo usermod -aG input $USER` and re-login), or install xdotool",
+            "install libXtst.so.6 (libxtst6), install the optional isolated systemd Root pre-login service, or install xdotool",
         );
     }
     Some(format!(
@@ -1642,7 +1666,7 @@ fn run_command_stdout_bounded_inner(
             let _ = tx.send(buf);
         });
 
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + timeout.min(Duration::from_millis(60));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1724,7 +1748,7 @@ fn run_command_stdin_detached_safe(bin: &str, args: &[&str], stdin_bytes: &[u8],
         }
     }
 
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + timeout.min(Duration::from_millis(60));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
@@ -1770,6 +1794,7 @@ static LINUX_TOPOLOGY_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(target_os = "linux")]
 struct MonitorCacheState {
+    generation: u64,
     fetched_at: Option<Instant>,
     has_initial_snapshot: bool,
     topology_sig: u64,
@@ -1781,9 +1806,15 @@ static LINUX_MONITOR_CACHE: OnceLock<Mutex<MonitorCacheState>> = OnceLock::new()
 
 #[cfg(target_os = "linux")]
 pub fn invalidate_monitor_cache() {
+    if let Some(cache) = NIRI_LAYOUT_CACHE.get()
+        && let Ok(mut cache) = cache.lock()
+    {
+        cache.invalidate();
+    }
     if let Some(lk) = LINUX_MONITOR_CACHE.get()
         && let Ok(mut g) = lk.lock()
     {
+        g.generation = g.generation.wrapping_add(1);
         g.fetched_at = None;
     }
 }
@@ -1999,6 +2030,145 @@ pub fn parse_sway_outputs_json(raw_json: &str) -> Vec<DesktopMonitorInfo> {
     out
 }
 
+/// niri's IPC rectangles already include fractional scale and output transforms.
+#[cfg(any(target_os = "linux", test))]
+fn parse_niri_outputs_json(raw: &[u8]) -> Vec<DesktopMonitorInfo> {
+    // The IPC object order is not guaranteed. Keep display ordinals stable across polls.
+    let Ok(outputs) = serde_json::from_slice::<std::collections::BTreeMap<String, serde_json::Value>>(raw)
+    else {
+        return Vec::new();
+    };
+    let mut monitors = Vec::new();
+    for (connector, output) in outputs {
+        let Some(logical) = output.get("logical").filter(|it| it.is_object()) else {
+            continue; // disabled output
+        };
+        let dim = |key: &str| u32::try_from(logical.get(key)?.as_u64()?).ok().filter(|&v| v > 0);
+        let pos = |key: &str| i32::try_from(logical.get(key)?.as_i64()?).ok();
+        let (Some(width), Some(height), Some(origin_x), Some(origin_y)) =
+            (dim("width"), dim("height"), pos("x"), pos("y"))
+        else {
+            continue;
+        };
+        if connector.is_empty() || connector.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let refresh_rate = output
+            .get("current_mode")
+            .and_then(|v| usize::try_from(v.as_u64()?).ok())
+            .and_then(|mode| output.get("modes")?.get(mode)?.get("refresh_rate")?.as_u64())
+            .map(|mhz| ((mhz as f64) / 1000.0).round().clamp(1.0, 500.0) as u32)
+            .unwrap_or(60);
+        let idx = monitors.len();
+        let primary = idx == 0;
+        let suffix = if primary { " (Primary)" } else { "" };
+        monitors.push(DesktopMonitorInfo {
+            id: format!("display-{idx}"),
+            name: format!("Display {} · {connector} [niri]{suffix}", idx + 1),
+            width,
+            height,
+            origin_x,
+            origin_y,
+            refresh_rate,
+            is_primary: primary,
+            is_virtual: connector.starts_with("HEADLESS-") || connector.starts_with("Virtual-"),
+            native_id: fnv1a_str_id(&connector),
+        });
+    }
+    monitors
+}
+
+#[cfg(target_os = "linux")]
+const NIRI_PROBE_RETRY: Duration = Duration::from_millis(250);
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct NiriLayoutCache {
+    generation: u64,
+    probing: bool,
+    snapshot: Option<(Instant, Vec<DesktopMonitorInfo>)>,
+    retry_after: Option<Instant>,
+}
+
+#[cfg(target_os = "linux")]
+impl NiriLayoutCache {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.snapshot = None;
+        self.retry_after = None;
+    }
+
+    fn get_or_probe(
+        cache: &Mutex<Self>,
+        probe: impl FnOnce() -> Vec<DesktopMonitorInfo>,
+    ) -> Vec<DesktopMonitorInfo> {
+        let generation = {
+            let Ok(mut cached) = cache.lock() else {
+                return Vec::new();
+            };
+            let now = Instant::now();
+            if let Some((checked_at, monitors)) = &cached.snapshot
+                && now.saturating_duration_since(*checked_at) < Duration::from_secs(5)
+            {
+                return monitors.clone();
+            }
+            if cached.probing || cached.retry_after.is_some_and(|retry| now < retry) {
+                return Vec::new();
+            }
+            cached.probing = true;
+            cached.generation
+        };
+
+        // Never hold the cache mutex while waiting for a compositor subprocess.
+        let monitors = probe();
+        let Ok(mut cached) = cache.lock() else {
+            return Vec::new();
+        };
+        cached.probing = false;
+        if cached.generation != generation {
+            return Vec::new(); // The result belongs to the invalidated topology.
+        }
+        let now = Instant::now();
+        if monitors.is_empty() {
+            cached.snapshot = None;
+            // A slow/missing compositor is not an authoritative empty layout.
+            cached.retry_after = Some(now + NIRI_PROBE_RETRY);
+        } else {
+            cached.snapshot = Some((now, monitors.clone()));
+            cached.retry_after = None;
+        }
+        monitors
+    }
+}
+
+#[cfg(target_os = "linux")]
+static NIRI_LAYOUT_CACHE: OnceLock<Mutex<NiriLayoutCache>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn is_niri_session() -> bool {
+    non_empty_env("NIRI_SOCKET").is_some()
+        || non_empty_env("XDG_CURRENT_DESKTOP").is_some_and(|value| {
+            value.split(':').any(|desktop| desktop.eq_ignore_ascii_case("niri"))
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn niri_logical_monitors() -> Vec<DesktopMonitorInfo> {
+    if !is_niri_session() {
+        return Vec::new();
+    }
+    NiriLayoutCache::get_or_probe(
+        NIRI_LAYOUT_CACHE.get_or_init(|| Mutex::new(NiriLayoutCache::default())),
+        || {
+            run_command_stdout_strict_max(
+                "niri", &["msg", "--json", "outputs"], Duration::from_millis(60), 256 * 1024,
+            )
+            .map(|bytes| parse_niri_outputs_json(&bytes))
+            .unwrap_or_default()
+        },
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
     if crate::linux_service::is_linux_prelogin_service_mode() {
@@ -2021,6 +2191,10 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
         let portal_mons = crate::linux::pipewire_capture::list_portal_monitors();
         if !portal_mons.is_empty() {
             return portal_mons;
+        }
+        let niri_mons = niri_logical_monitors();
+        if !niri_mons.is_empty() {
+            return niri_mons;
         }
         if (non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some() || command_exists("hyprctl"))
             && let Some(stdout) =
@@ -2048,7 +2222,7 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
     if !wayland
         && has_x11_env()
         && let Some(stdout) =
-            run_command_stdout_bounded("xrandr", &["--query"], Duration::from_millis(900), 256 * 1024)
+            run_command_stdout_bounded("xrandr", &["--current"], Duration::from_millis(900), 256 * 1024)
     {
         let txt = String::from_utf8_lossy(&stdout);
         let parsed = parse_xrandr_monitors(&txt);
@@ -2100,6 +2274,7 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
         if !has_gui_session() {
             let lk = LINUX_MONITOR_CACHE.get_or_init(|| {
                 Mutex::new(MonitorCacheState {
+                    generation: 0,
                     fetched_at: None,
                     has_initial_snapshot: false,
                     topology_sig: 0,
@@ -2120,22 +2295,36 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
 
         let lk = LINUX_MONITOR_CACHE.get_or_init(|| {
             Mutex::new(MonitorCacheState {
+                generation: 0,
                 fetched_at: None,
                 has_initial_snapshot: false,
                 topology_sig: 0,
                 monitors: Vec::new(),
             })
         });
-        if let Ok(g) = lk.lock()
-            && let Some(ts) = g.fetched_at
-            && ts.elapsed() < Duration::from_millis(1500)
-        {
-            return g.monitors.clone();
-        }
+        // A Wayland/DRM fallback during a transient niri probe failure must not
+        // outlive the retry window. Positive niri layouts are cached separately.
+        let ttl = if is_niri_session() {
+            NIRI_PROBE_RETRY
+        } else {
+            Duration::from_secs(5)
+        };
+        let generation = if let Ok(g) = lk.lock() {
+            if let Some(ts) = g.fetched_at
+                && ts.elapsed() < ttl
+            {
+                return g.monitors.clone();
+            }
+            Some(g.generation)
+        } else {
+            None
+        };
 
         let fresh = query_monitors_uncached();
         let sig = super::hash_monitor_topology(&fresh);
-        if let Ok(mut g) = lk.lock() {
+        if let Ok(mut g) = lk.lock()
+            && generation == Some(g.generation)
+        {
             if g.has_initial_snapshot && g.topology_sig != sig {
                 LINUX_TOPOLOGY_EPOCH.fetch_add(1, Ordering::AcqRel);
             }
@@ -2309,6 +2498,33 @@ fn build_linux_permission_hint(screen_ok: bool, input_ok: bool) -> Option<String
 #[cfg(target_os = "linux")]
 static LINUX_INPUT_HINT_LOGGED: AtomicBool = AtomicBool::new(false);
 
+pub fn linux_desktop_has_capture_capability() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if crate::linux_service::is_linux_prelogin_service_mode() {
+            return true;
+        }
+        if !has_gui_session() {
+            return false;
+        }
+        if crate::linux::helper_ipc::is_helper_connected_or_available() {
+            return true;
+        }
+        if is_wayland_session() {
+            let portal_probe = crate::linux::portal_dbus::probe_portal_desktop_available();
+            let pw_ok = crate::linux::pipewire_dl::PipeWireLib::is_available();
+            return (portal_probe.screencast_available && pw_ok)
+                || (has_wayland_env() && command_exists("grim"));
+        }
+        let (x11_ok, _) = probe_x11_and_xtest_capabilities();
+        x11_ok || (has_wayland_env() && command_exists("grim"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 pub fn core_capture_input_permissions() -> (bool, bool) {
     #[cfg(target_os = "linux")]
     {
@@ -2322,9 +2538,30 @@ pub fn core_capture_input_permissions() -> (bool, bool) {
 }
 
 #[cfg(target_os = "linux")]
+static HELPER_DRM_SCREEN_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn helper_has_screen_capture_ready() -> bool {
+    let cell = HELPER_DRM_SCREEN_CACHE
+        .get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(60), false)));
+    if let Ok(g) = cell.lock()
+        && g.0.elapsed() < Duration::from_secs(3)
+    {
+        return g.1;
+    }
+    let ready = crate::linux::helper_ipc::helper_list_drm_monitors()
+        .is_some_and(|resp| resp.probe.active_crtcs > 0 || !resp.monitors.is_empty());
+    if let Ok(mut g) = cell.lock() {
+        *g = (Instant::now(), ready);
+    }
+    ready
+}
+
+#[cfg(target_os = "linux")]
 fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatus {
     let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
     let helper_ok = !prelogin && crate::linux::helper_ipc::is_helper_connected_or_available();
+    let helper_screen_ok = helper_ok && helper_has_screen_capture_ready();
     let uinput_ok = probe_uinput_writable();
     if prelogin {
         let drm = crate::linux::drm_capture::probe_drm_kms_status();
@@ -2375,7 +2612,12 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
         crate::linux::portal_dbus::PortalProbeInfo::default()
     };
     let pw_ok = wayland && crate::linux::pipewire_dl::PipeWireLib::is_available();
-    let portal_ready = portal_active || (portal_probe.screencast_available && pw_ok && portal_tok_saved);
+    let portal_silent_failed =
+        wayland && crate::linux::pipewire_capture::is_portal_silent_restore_failed();
+    let portal_ready = portal_active
+        || (portal_probe.screencast_available && pw_ok && portal_tok_saved && !portal_silent_failed);
+    let root_drm_ok = unsafe { libc::geteuid() == 0 }
+        && crate::linux::drm_capture::probe_drm_kms_status().active_crtcs > 0;
     let wayland_capture_ok = has_wayland_env() && command_exists("grim");
     let cli_input_ok = if wayland {
         command_exists("ydotool")
@@ -2386,12 +2628,14 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
         (has_x11_env() && command_exists("xdotool")) || command_exists("ydotool")
     };
     let screen_ok = if wayland {
-        gui && (portal_ready || helper_ok || wayland_capture_ok)
+        gui && (portal_ready || helper_screen_ok || root_drm_ok || wayland_capture_ok)
     } else {
-        gui && (x11_ok || helper_ok || wayland_capture_ok)
+        gui && (x11_ok || helper_screen_ok || root_drm_ok || wayland_capture_ok)
     };
-    let portal_input_ready =
-        portal_active || (portal_probe.remote_desktop_available && portal_tok_saved);
+    let portal_input_active =
+        crate::linux::pipewire_capture::active_portal_input_backend_label().is_some();
+    let portal_input_ready = portal_input_active
+        || (portal_probe.remote_desktop_available && portal_tok_saved && !portal_silent_failed);
     let input_ok = if wayland {
         gui && (portal_input_ready || uinput_ok || helper_ok || cli_input_ok)
     } else {
@@ -2488,9 +2732,53 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
     }
 }
 
+#[cfg(target_os = "linux")]
+static LINUX_PERM_CACHE: OnceLock<Mutex<(Instant, DesktopPermissionStatus)>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn invalidate_permission_status_cache() {
+    if let Some(cell) = LINUX_PERM_CACHE.get()
+        && let Ok(mut g) = cell.lock()
+    {
+        g.0 = Instant::now() - Duration::from_secs(60);
+    }
+}
+
+pub fn invalidate_linux_capture_caches() {
+    #[cfg(target_os = "linux")]
+    {
+        invalidate_permission_status_cache();
+        invalidate_monitor_cache();
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_screen_capture_granted_fast() -> bool {
+    if LINUX_CAPTURE_SEQ.load(Ordering::Acquire) > 0 {
+        return true;
+    }
+    if let Some(cell) = LINUX_PERM_CACHE.get()
+        && let Ok(g) = cell.lock()
+        && g.0.elapsed() < Duration::from_millis(2500)
+    {
+        return g.1.screen_capture_granted;
+    }
+    permission_status().screen_capture_granted
+}
+
 pub fn permission_status() -> DesktopPermissionStatus {
     #[cfg(target_os = "linux")]
     {
+        let cell = LINUX_PERM_CACHE
+            .get_or_init(|| Mutex::new((Instant::now(), compute_linux_permission_status(true))));
+        if let Ok(mut g) = cell.lock() {
+            if g.0.elapsed() < Duration::from_millis(2500) {
+                return g.1.clone();
+            }
+            let fresh = compute_linux_permission_status(true);
+            *g = (Instant::now(), fresh.clone());
+            return fresh;
+        }
         compute_linux_permission_status(true)
     }
     #[cfg(not(target_os = "linux"))]
@@ -2517,19 +2805,72 @@ pub fn permission_status() -> DesktopPermissionStatus {
 pub fn request_permission(kind: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
+        let wants_input = matches!(kind, "accessibility" | "input" | "all");
+        let wants_screen = matches!(kind, "screen" | "capture" | "all");
         if is_wayland_session() && !crate::linux_service::is_linux_prelogin_service_mode() {
-            let probe = crate::linux::portal_dbus::probe_portal_desktop_available();
-            if probe.screencast_available
-                && crate::linux::pipewire_dl::PipeWireLib::is_available()
+            if super::is_linux_prefer_drm_capture()
+                && crate::linux::helper_ipc::is_helper_connected_or_available()
             {
+                invalidate_linux_capture_caches();
+                let st = permission_status();
+                return match kind {
+                    "screen" | "capture" => st.screen_capture_granted,
+                    "accessibility" | "input" => st.input_control_granted,
+                    _ => st.screen_capture_granted && st.input_control_granted,
+                };
+            }
+            invalidate_permission_status_cache();
+            crate::linux::portal_dbus::invalidate_portal_probe_cache();
+            let probe = crate::linux::portal_dbus::probe_portal_desktop_available();
+            let pw_ok = crate::linux::pipewire_dl::PipeWireLib::is_available();
+            if !probe.dbus_reachable || !probe.screencast_available || !pw_ok {
+                tracing::warn!(
+                    kind,
+                    dbus_reachable = probe.dbus_reachable,
+                    screencast_available = probe.screencast_available,
+                    remote_desktop_available = probe.remote_desktop_available,
+                    pipewire_available = pw_ok,
+                    "Wayland Portal/PipeWire unavailable for interactive permission request; \
+                     install the optional isolated systemd Root DRM pre-login service for unattended / lockscreen control"
+                );
+            } else {
+                if wants_input && !probe.remote_desktop_available {
+                    tracing::warn!(
+                        kind,
+                        "Wayland org.freedesktop.portal.RemoteDesktop is unavailable on this compositor; \
+                         install the optional isolated systemd Root DRM pre-login service for input control"
+                    );
+                }
                 if let Err(err) = crate::linux::pipewire_capture::ensure_portal_session(true) {
-                    tracing::warn!(%err, "Interactive Wayland Portal authorization failed or cancelled");
+                    tracing::warn!(
+                        %err,
+                        kind,
+                        remote_desktop_available = probe.remote_desktop_available,
+                        "Interactive Wayland Portal authorization failed or cancelled"
+                    );
                 } else {
                     invalidate_monitor_cache();
                 }
             }
         }
+        invalidate_permission_status_cache();
         let st = permission_status();
+        if wants_screen && !st.screen_capture_granted {
+            tracing::warn!(
+                kind,
+                capture_backend = ?st.capture_backend,
+                hint = ?st.permission_hint,
+                "Linux screen capture permission remains unavailable after request"
+            );
+        }
+        if wants_input && !st.input_control_granted {
+            tracing::warn!(
+                kind,
+                input_backend = ?st.input_backend,
+                hint = ?st.permission_hint,
+                "Linux input control permission remains unavailable after request (requires Wayland RemoteDesktop Portal, X11 libXtst, or optional isolated systemd Root DRM pre-login service)"
+            );
+        }
         match kind {
             "screen" | "capture" => st.screen_capture_granted,
             "accessibility" | "input" => st.input_control_granted,
@@ -2574,13 +2915,168 @@ struct CapturedRgbaSlot {
     width: u32,
     height: u32,
     seq: u32,
-    rgba: Vec<u8>,
+    rgba: std::sync::Arc<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_FRAME_NOTIFY: OnceLock<std::sync::RwLock<Option<std::sync::Weak<tokio::sync::Notify>>>> =
+    OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn register_frame_notify(notify: &std::sync::Arc<tokio::sync::Notify>) {
+    let cell = LINUX_FRAME_NOTIFY.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(guard) = cell.read()
+        && guard
+            .as_ref()
+            .is_some_and(|w| w.ptr_eq(&std::sync::Arc::downgrade(notify)))
+    {
+        return;
+    }
+    if let Ok(mut guard) = cell.write() {
+        *guard = Some(std::sync::Arc::downgrade(notify));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn notify_frame_waiters() {
+    if let Some(cell) = LINUX_FRAME_NOTIFY.get()
+        && let Ok(guard) = cell.read()
+        && let Some(weak) = guard.as_ref()
+        && let Some(notify) = weak.upgrade()
+    {
+        notify.notify_waiters();
+    }
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_RGBA_POOL_CAP: usize = 4;
+
+#[cfg(target_os = "linux")]
+static LINUX_RGBA_POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+const LINUX_RGBA_DEFERRED_CAP: usize = 3;
+
+#[cfg(target_os = "linux")]
+static LINUX_RGBA_DEFERRED_RECYCLE: OnceLock<Mutex<Vec<std::sync::Arc<Vec<u8>>>>> =
+    OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn push_pooled_rgba_vec(mut buf: Vec<u8>) {
+    if buf.capacity() >= 640 * 360 * 4 && buf.capacity() <= 7680 * 4320 * 4 {
+        buf.clear();
+        let pool =
+            LINUX_RGBA_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(LINUX_RGBA_POOL_CAP)));
+        if let Ok(mut guard) = pool.lock()
+            && guard.len() < LINUX_RGBA_POOL_CAP
+        {
+            guard.push(buf);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn drain_deferred_rgba_recycle() {
+    let Some(def) = LINUX_RGBA_DEFERRED_RECYCLE.get() else {
+        return;
+    };
+    let ready: Vec<Vec<u8>> = if let Ok(mut guard) = def.lock() {
+        let mut drained = Vec::new();
+        let mut idx = 0;
+        while idx < guard.len() {
+            if std::sync::Arc::strong_count(&guard[idx]) == 1 {
+                let arc = guard.swap_remove(idx);
+                if let Ok(buf) = std::sync::Arc::try_unwrap(arc) {
+                    drained.push(buf);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        drained
+    } else {
+        return;
+    };
+    for buf in ready {
+        push_pooled_rgba_vec(buf);
+    }
+}
+
+/// Pops a pre-allocated resident RGBA scratch buffer from the Linux capture pool, avoiding
+/// per-frame `mmap` / soft page-fault churn on 4K desktop capture.
+#[cfg(target_os = "linux")]
+pub(crate) fn take_pooled_rgba_vec(required_len: usize) -> Vec<u8> {
+    drain_deferred_rgba_recycle();
+    let pool =
+        LINUX_RGBA_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(LINUX_RGBA_POOL_CAP)));
+    let mut picked: Option<Vec<u8>> = None;
+    if let Ok(mut guard) = pool.lock() {
+        if required_len == 0 {
+            if let Some(idx) = guard
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, b)| b.capacity())
+                .map(|(i, _)| i)
+            {
+                picked = Some(guard.swap_remove(idx));
+            }
+        } else if let Some(idx) = guard.iter().position(|b| b.capacity() >= required_len) {
+            picked = Some(guard.swap_remove(idx));
+        } else if let Some(idx) = guard
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, b)| b.capacity())
+            .map(|(i, _)| i)
+        {
+            picked = Some(guard.swap_remove(idx));
+        }
+    }
+    let mut buf = picked.unwrap_or_default();
+    if required_len == 0 {
+        buf.clear();
+    } else {
+        buf.resize(required_len, 0);
+    }
+    buf
+}
+
+#[cfg(target_os = "linux")]
+pub fn recycle_rgba_arc(arc: std::sync::Arc<Vec<u8>>) {
+    drain_deferred_rgba_recycle();
+    if arc.capacity() < 640 * 360 * 4 || arc.capacity() > 7680 * 4320 * 4 {
+        return;
+    }
+    match std::sync::Arc::try_unwrap(arc) {
+        Ok(buf) => push_pooled_rgba_vec(buf),
+        Err(arc) => {
+            let def = LINUX_RGBA_DEFERRED_RECYCLE
+                .get_or_init(|| Mutex::new(Vec::with_capacity(LINUX_RGBA_DEFERRED_CAP)));
+            if let Ok(mut guard) = def.lock() {
+                if guard.len() >= LINUX_RGBA_DEFERRED_CAP {
+                    guard.remove(0);
+                }
+                guard.push(arc);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn notify_capture_worker() {
+    if let Some((lock, cvar)) = LINUX_CAPTURE_CTRL.get() {
+        if let Ok(mut g) = lock.try_lock() {
+            g.pending_frame_wake = true;
+        }
+        cvar.notify_all();
+    }
 }
 
 #[cfg(target_os = "linux")]
 struct CaptureControlState {
     active: bool,
+    defer_portal_close: bool,
     force_seed_frame: bool,
+    pending_frame_wake: bool,
     monitor: Option<DesktopMonitorInfo>,
     latest_slot: Option<CapturedRgbaSlot>,
     worker_started: bool,
@@ -2595,7 +3091,9 @@ fn capture_ctrl() -> &'static (Mutex<CaptureControlState>, Condvar) {
         (
             Mutex::new(CaptureControlState {
                 active: false,
+                defer_portal_close: false,
                 force_seed_frame: true,
+                pending_frame_wake: false,
                 monitor: None,
                 latest_slot: None,
                 worker_started: false,
@@ -2603,6 +3101,14 @@ fn capture_ctrl() -> &'static (Mutex<CaptureControlState>, Condvar) {
             Condvar::new(),
         )
     })
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub fn is_capture_active() -> bool {
+    LINUX_CAPTURE_ACTIVE.load(Ordering::Acquire)
 }
 
 #[cfg(target_os = "linux")]
@@ -3041,16 +3547,6 @@ impl Drop for X11CaptureSession {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn extract_connector_from_monitor_name(name: &str) -> Option<&str> {
-    let after_dot = name.split("·").nth(1)?.trim();
-    let conn = after_dot.split_whitespace().next()?.trim();
-    if conn.is_empty() || conn.eq_ignore_ascii_case("X11") || conn.eq_ignore_ascii_case("Wayland") {
-        None
-    } else {
-        Some(conn)
-    }
-}
 
 #[cfg(target_os = "linux")]
 fn capture_wayland_grim_ppm(mon: &DesktopMonitorInfo) -> Option<(u32, u32, Vec<u8>)> {
@@ -3109,6 +3605,18 @@ fn capture_wayland_grim_full_desktop() -> Option<(u32, u32, Vec<u8>)> {
     parse_ppm_p6_to_rgba(&ppm).ok()
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn should_use_direct_root_drm_fallback(
+    captured_already: bool,
+    portal_unchanged: bool,
+    has_portal_frame: bool,
+    prelogin_mode: bool,
+    is_root_euid: bool,
+) -> bool {
+    !captured_already && !portal_unchanged && !has_portal_frame && !prelogin_mode && is_root_euid
+}
+
 #[cfg(target_os = "linux")]
 static ACTIVE_CAPTURE_USING_DRM: AtomicBool = AtomicBool::new(false);
 
@@ -3133,11 +3641,23 @@ fn linux_capture_worker_loop() {
                 let idle_expired = monotonic_ms().saturating_sub(LINUX_LAST_POLL_MS.load(Ordering::Acquire))
                     > CAPTURE_IDLE_TIMEOUT_MS;
                 if !g.active || g.monitor.is_none() || idle_expired {
+                    let should_close_portal = super::is_linux_close_portal_on_idle()
+                        && (idle_expired || !g.defer_portal_close);
                     g.active = false;
+                    LINUX_CAPTURE_ACTIVE.store(false, Ordering::Release);
                     drop(g);
                     // Tear down X11 MIT-SHM segment & connection immediately on idle/stop (0% CPU).
-                    // Keep Wayland Portal Session open and pause PipeWire streams (`set_active(false)`).
-                    crate::linux::pipewire_capture::pause_portal_streams_idle();
+                    // Close the Wayland Portal Session when idle (only when a rotated restore_token
+                    // makes reopen safe) so GNOME/KDE's screencast indicator disappears, or keep it
+                    // open with paused PipeWire streams during the disconnect grace window / fallback.
+                    if should_close_portal {
+                        crate::linux::pipewire_capture::shutdown_portal_session_on_idle();
+                    } else {
+                        crate::linux::pipewire_capture::pause_portal_streams_idle();
+                    }
+                    if crate::linux_service::is_linux_prelogin_service_mode() {
+                        crate::linux::drm_capture::release_drm_card_pool();
+                    }
                     ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
                     x11_sess = None;
                     x11_multi_sessions.clear();
@@ -3176,6 +3696,8 @@ fn linux_capture_worker_loop() {
 
         let tick_start = Instant::now();
         let mut captured_dims: Option<(u32, u32)> = None;
+        let mut portal_arc_frame: Option<(u32, u32, std::sync::Arc<Vec<u8>>)> = None;
+        let mut portal_unchanged = false;
         let mut already_scaled = false;
         let mut using_wayland_grim = false;
         let wayland_sess = is_wayland_session();
@@ -3234,29 +3756,43 @@ fn linux_capture_worker_loop() {
         } else if wayland_sess {
             x11_sess = None;
             x11_multi_sessions.clear();
-            if let Some(d) = crate::linux::pipewire_capture::capture_portal_monitor_into(
+            match crate::linux::pipewire_capture::capture_portal_monitor_arc(
                 &mon,
                 max_short,
                 include_cursor,
-                &mut scratch_rgba,
+                force_seed || !has_emitted_seed,
             ) {
-                captured_dims = Some(d);
-                already_scaled = true;
-                if ACTIVE_CAPTURE_USING_DRM.swap(false, Ordering::AcqRel) {
-                    invalidate_monitor_cache();
+                Some(crate::linux::pipewire_capture::PortalCaptureOutcome::NewFrame {
+                    width,
+                    height,
+                    rgba,
+                }) => {
+                    portal_arc_frame = Some((width, height, rgba));
+                    if ACTIVE_CAPTURE_USING_DRM.swap(false, Ordering::AcqRel) {
+                        invalidate_monitor_cache();
+                    }
                 }
-            } else if crate::linux::helper_ipc::is_helper_connected_or_available()
-                && let Some(d) = crate::linux::helper_ipc::helper_capture_drm_into(
-                    &mon,
-                    max_short,
-                    include_cursor,
-                    &mut scratch_rgba,
-                )
-            {
-                captured_dims = Some(d);
-                already_scaled = true;
-                if !ACTIVE_CAPTURE_USING_DRM.swap(true, Ordering::AcqRel) {
-                    invalidate_monitor_cache();
+                Some(crate::linux::pipewire_capture::PortalCaptureOutcome::Unchanged) => {
+                    portal_unchanged = true;
+                    if ACTIVE_CAPTURE_USING_DRM.swap(false, Ordering::AcqRel) {
+                        invalidate_monitor_cache();
+                    }
+                }
+                None => {
+                    if crate::linux::helper_ipc::is_helper_connected_or_available()
+                        && let Some(d) = crate::linux::helper_ipc::helper_capture_drm_into(
+                            &mon,
+                            max_short,
+                            include_cursor,
+                            &mut scratch_rgba,
+                        )
+                    {
+                        captured_dims = Some(d);
+                        already_scaled = true;
+                        if !ACTIVE_CAPTURE_USING_DRM.swap(true, Ordering::AcqRel) {
+                            invalidate_monitor_cache();
+                        }
+                    }
                 }
             }
         }
@@ -3419,7 +3955,12 @@ fn linux_capture_worker_loop() {
         // succeeds with zero X11 errors — returning a 100% solid black framebuffer (`RGB = 0,0,0`)!
         // Therefore, Wayland sessions MUST capture via native Wayland (`Portal+PipeWire` / `DRM` / `grim`)
         // and never touch `X11CaptureSession`.
-        } else if captured_dims.is_none() && !prelogin_mode && wayland_sess {
+        } else if captured_dims.is_none()
+            && !portal_unchanged
+            && portal_arc_frame.is_none()
+            && !prelogin_mode
+            && wayland_sess
+        {
             x11_sess = None;
             if let Some((gw, gh, grgba)) = capture_wayland_grim_ppm(&mon) {
                 scratch_rgba = grgba;
@@ -3427,7 +3968,11 @@ fn linux_capture_worker_loop() {
                 using_wayland_grim = true;
                 ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
             }
-        } else if captured_dims.is_none() && !prelogin_mode {
+        } else if captured_dims.is_none()
+            && !portal_unchanged
+            && portal_arc_frame.is_none()
+            && !prelogin_mode
+        {
             if has_x11_env() {
                 if x11_sess.is_none() {
                     x11_sess = X11CaptureSession::open();
@@ -3467,38 +4012,99 @@ fn linux_capture_worker_loop() {
             }
         }
 
-        if let Some((raw_w, raw_h)) = captured_dims {
-            let (out_w, out_h, candidate_rgba) = if !already_scaled
-                && let Some(scaled) =
-                    super::downscale_rgba_short_edge(raw_w, raw_h, &scratch_rgba, max_short)
-            {
-                scaled
+        if should_use_direct_root_drm_fallback(
+            captured_dims.is_some(),
+            portal_unchanged,
+            portal_arc_frame.is_some(),
+            prelogin_mode,
+            unsafe { libc::geteuid() == 0 },
+        ) && let Some(d) = crate::linux::drm_capture::capture_drm_monitor_into(
+            &mon,
+            max_short,
+            include_cursor,
+            &mut scratch_rgba,
+        ) {
+            static LOGGED_ROOT_DRM_FALLBACK: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_ROOT_DRM_FALLBACK.swap(true, Ordering::Relaxed) {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "video.capture",
+                    "activated direct root DRM/KMS fallback in GUI mode",
+                );
+            }
+            captured_dims = Some(d);
+            already_scaled = true;
+            ACTIVE_CAPTURE_USING_DRM.store(true, Ordering::Release);
+        }
+
+        if let Some((out_w, out_h, candidate_arc)) = portal_arc_frame {
+            // Event-driven PipeWire frames are already dirty-gated by the compositor and delivered
+            // zero-copy via `Arc<Vec<u8>>`; skip full-frame memcpy and dirty grid hashing.
+            has_emitted_seed = true;
+            let mut next_seq = LINUX_CAPTURE_SEQ.load(Ordering::Acquire).wrapping_add(1);
+            if next_seq == 0 {
+                next_seq = 1;
+            }
+            let evicted = if let Ok(mut g) = lock.lock() {
+                g.latest_slot.replace(CapturedRgbaSlot {
+                    width: out_w,
+                    height: out_h,
+                    seq: next_seq,
+                    rgba: candidate_arc,
+                })
             } else {
-                (raw_w, raw_h, scratch_rgba.clone())
+                None
+            };
+            if let Some(old) = evicted {
+                recycle_rgba_arc(old.rgba);
+            }
+            LINUX_CAPTURE_SEQ.store(next_seq, Ordering::Release);
+            notify_frame_waiters();
+        } else if let Some((raw_w, raw_h)) = captured_dims {
+            let scaled_opt = if !already_scaled {
+                super::downscale_rgba_short_edge(raw_w, raw_h, &scratch_rgba, max_short)
+            } else {
+                None
+            };
+            let (out_w, out_h, cur_hash) = if let Some((sw, sh, ref scaled)) = scaled_opt {
+                (sw, sh, hash_rgba_dirty_grid(scaled, sw, sh))
+            } else {
+                (raw_w, raw_h, hash_rgba_dirty_grid(&scratch_rgba, raw_w, raw_h))
             };
 
-            let cur_hash = hash_rgba_dirty_grid(&candidate_rgba, out_w, out_h);
             let must_emit = !has_emitted_seed || force_seed || cur_hash != last_dirty_hash;
             if must_emit {
                 last_dirty_hash = cur_hash;
                 has_emitted_seed = true;
+                let candidate_arc = if let Some((_, _, scaled)) = scaled_opt {
+                    std::sync::Arc::new(scaled)
+                } else {
+                    let next_scratch = take_pooled_rgba_vec(0);
+                    std::sync::Arc::new(std::mem::replace(&mut scratch_rgba, next_scratch))
+                };
                 let mut next_seq = LINUX_CAPTURE_SEQ.load(Ordering::Acquire).wrapping_add(1);
                 if next_seq == 0 {
                     next_seq = 1;
                 }
-                if let Ok(mut g) = lock.lock() {
-                    g.latest_slot = Some(CapturedRgbaSlot {
+                let evicted = if let Ok(mut g) = lock.lock() {
+                    g.latest_slot.replace(CapturedRgbaSlot {
                         width: out_w,
                         height: out_h,
                         seq: next_seq,
-                        rgba: candidate_rgba,
-                    });
+                        rgba: candidate_arc,
+                    })
+                } else {
+                    None
+                };
+                if let Some(old) = evicted {
+                    recycle_rgba_arc(old.rgba);
                 }
                 LINUX_CAPTURE_SEQ.store(next_seq, Ordering::Release);
+                notify_frame_waiters();
             }
         }
 
-        let req_fps = LINUX_TARGET_FPS.load(Ordering::Relaxed).clamp(5, 120);
+        let req_fps = LINUX_TARGET_FPS.load(Ordering::Relaxed).clamp(5, 144);
         let eff_fps = if using_wayland_grim {
             req_fps.min(20)
         } else {
@@ -3509,10 +4115,15 @@ fn linux_capture_worker_loop() {
         if let Some(rem) = budget.checked_sub(elapsed)
             && !rem.is_zero()
         {
-            let g = lock.lock().unwrap_or_else(|p| p.into_inner());
-            if g.active && !g.force_seed_frame {
-                let _ = cvar.wait_timeout(g, rem);
+            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if g.active && !g.force_seed_frame && !g.pending_frame_wake {
+                let (mut waited, _) = cvar.wait_timeout(g, rem).unwrap_or_else(|p| p.into_inner());
+                waited.pending_frame_wake = false;
+            } else {
+                g.pending_frame_wake = false;
             }
+        } else if let Ok(mut g) = lock.lock() {
+            g.pending_frame_wake = false;
         }
     }
 }
@@ -3520,11 +4131,11 @@ fn linux_capture_worker_loop() {
 pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        if !permission_status().screen_capture_granted {
+        if !is_screen_capture_granted_fast() {
             return false;
         }
         LINUX_LAST_POLL_MS.store(monotonic_ms(), Ordering::Release);
-        LINUX_TARGET_FPS.store(fps.clamp(12, 120), Ordering::Relaxed);
+        LINUX_TARGET_FPS.store(fps.clamp(12, 144), Ordering::Relaxed);
         let (lock, cvar) = capture_ctrl();
         let mut spawn_worker = false;
         if let Ok(mut g) = lock.lock() {
@@ -3538,8 +4149,13 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
             if !g.active || mon_changed {
                 g.force_seed_frame = true;
             }
+            if !g.active {
+                crate::linux::pipewire_capture::reset_portal_silent_restore_backoff();
+            }
             g.monitor = Some(monitor.clone());
+            g.defer_portal_close = false;
             g.active = true;
+            LINUX_CAPTURE_ACTIVE.store(true, Ordering::Release);
             if !g.worker_started {
                 g.worker_started = true;
                 spawn_worker = true;
@@ -3560,23 +4176,59 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn stop_capture_inner(defer_portal_close: bool) {
+    // 1. Mark inactive and clear frame slots FIRST so the capture worker cannot race to reopen
+    //    a Wayland portal session while teardown is in progress.
+    let (lock, cvar) = capture_ctrl();
+    let evicted = if let Ok(mut g) = lock.lock() {
+        g.active = false;
+        LINUX_CAPTURE_ACTIVE.store(false, Ordering::Release);
+        g.defer_portal_close = defer_portal_close;
+        g.latest_slot.take()
+    } else {
+        LINUX_CAPTURE_ACTIVE.store(false, Ordering::Release);
+        None
+    };
+    if let Some(old) = evicted {
+        recycle_rgba_arc(old.rgba);
+    }
+    if let Some(pool) = LINUX_RGBA_POOL.get()
+        && let Ok(mut p) = pool.lock()
+    {
+        p.clear();
+    }
+    LINUX_CAPTURE_SEQ.store(0, Ordering::Release);
+    cvar.notify_all();
+
+    // 2. Now safely pause or close the portal session (serialized under PORTAL_OPEN_LOCK).
+    if !defer_portal_close && super::is_linux_close_portal_on_idle() {
+        crate::linux::pipewire_capture::shutdown_portal_session_on_idle();
+    } else {
+        crate::linux::pipewire_capture::pause_portal_streams_idle();
+    }
+    if !defer_portal_close && crate::linux_service::is_linux_prelogin_service_mode() {
+        crate::linux::drm_capture::release_drm_card_pool();
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn pause_capture_on_disconnect() {
+    stop_capture_inner(true);
+}
+
 pub fn stop_capture() {
     #[cfg(target_os = "linux")]
     {
-        crate::linux::pipewire_capture::pause_portal_streams_idle();
-        let (lock, cvar) = capture_ctrl();
-        if let Ok(mut g) = lock.lock() {
-            g.active = false;
-            g.latest_slot = None;
-        }
-        LINUX_CAPTURE_SEQ.store(0, Ordering::Release);
-        cvar.notify_all();
+        stop_capture_inner(false);
     }
 }
 
 pub fn set_h264_mode(_enabled: bool) {}
 pub fn set_hevc_mode(_enabled: bool) {}
 pub fn set_h264_bitrate(_bitrate_bps: u32) {}
+#[allow(dead_code)]
+pub fn set_h264_quality_bounds(_ratio: f32, _qp_min: u8, _qp_max: u8) {}
 
 pub fn set_max_height(max_h: u32) {
     #[cfg(target_os = "linux")]
@@ -3595,7 +4247,7 @@ pub fn set_max_height(max_h: u32) {
 pub fn set_capture_fps(fps: u32) {
     #[cfg(target_os = "linux")]
     {
-        LINUX_TARGET_FPS.store(fps.clamp(12, 120), Ordering::Relaxed);
+        LINUX_TARGET_FPS.store(fps.clamp(12, 144), Ordering::Relaxed);
         let (_, cvar) = capture_ctrl();
         cvar.notify_all();
     }
@@ -3621,7 +4273,7 @@ pub fn wake_capture(wake_fps: u32) {
     {
         LINUX_LAST_POLL_MS.store(monotonic_ms(), Ordering::Release);
         if wake_fps > 0 {
-            LINUX_TARGET_FPS.store(wake_fps.clamp(12, 120), Ordering::Relaxed);
+            LINUX_TARGET_FPS.store(wake_fps.clamp(12, 144), Ordering::Relaxed);
         }
         let (lock, cvar) = capture_ctrl();
         if let Ok(mut g) = lock.lock() {
@@ -3630,8 +4282,11 @@ pub fn wake_capture(wake_fps: u32) {
                 && let Some(first_mon) = g.monitor.clone().or_else(|| list_monitors().into_iter().next())
             {
                 let needs_spawn = !g.worker_started;
+                crate::linux::pipewire_capture::reset_portal_silent_restore_backoff();
                 g.monitor = Some(first_mon);
+                g.defer_portal_close = false;
                 g.active = true;
+                LINUX_CAPTURE_ACTIVE.store(true, Ordering::Release);
                 g.worker_started = true;
                 drop(g);
                 if needs_spawn {
@@ -3682,6 +4337,20 @@ pub fn latest_h264_seq() -> u32 {
     0
 }
 
+#[cfg(target_os = "linux")]
+pub fn latest_captured_rgba_arc() -> Option<(u32, u32, u32, std::sync::Arc<Vec<u8>>)> {
+    LINUX_LAST_POLL_MS.store(monotonic_ms(), Ordering::Release);
+    let (lock, _) = capture_ctrl();
+    let g = lock.lock().ok()?;
+    let slot = g.latest_slot.as_ref()?;
+    Some((
+        slot.width,
+        slot.height,
+        slot.seq,
+        std::sync::Arc::clone(&slot.rgba),
+    ))
+}
+
 pub fn take_captured_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
     #[cfg(target_os = "linux")]
     {
@@ -3692,7 +4361,7 @@ pub fn take_captured_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
         let is_newer =
             since_seq == 0 || (slot.seq != since_seq && slot.seq.wrapping_sub(since_seq) < 0x8000_0000);
         if is_newer {
-            Some((slot.width, slot.height, slot.seq, slot.rgba.clone()))
+            Some((slot.width, slot.height, slot.seq, (*slot.rgba).clone()))
         } else {
             None
         }
@@ -3783,6 +4452,10 @@ pub fn supports_host_cursor_cloak() -> bool {
 }
 
 pub fn startup_recover_host_cursor_cloak() {
+    #[cfg(target_os = "linux")]
+    if !cfg!(test) && !crate::linux_service::is_linux_prelogin_service_mode() {
+        crate::linux::privacy_curtain::mutter_gamma::recover_orphaned_mutter_gamma_on_startup();
+    }
     // XFixesHideCursor is automatically undone by the X server when the owning X11 Display*
     // connection closes on process exit/crash, so nothing lingers across restarts.
 }
@@ -4961,7 +5634,7 @@ fn dispatch_input_cli_fallback(
     if !has_xdotool && !has_ydotool {
         let hint = build_linux_permission_hint(permission_status().screen_capture_granted, false)
             .unwrap_or_else(|| {
-                "Linux desktop GUI input injection unavailable; grant /dev/uinput (`sudo usermod -aG input $USER`) or install libxtst6 / ydotool".into()
+                "Linux desktop GUI input injection unavailable; authorize Wayland RemoteDesktop Portal, install libxtst6 (X11), or install the optional isolated systemd Root DRM pre-login service".into()
             });
         return Err(format!("CAPABILITY_UNSUPPORTED: {hint}"));
     }
@@ -5115,6 +5788,35 @@ fn dispatch_input_cli_fallback(
     }
 }
 
+/// A portal session may capture only one screen; the uinput device still spans
+/// every niri output. Identify the captured monitor before converting to EV_ABS.
+#[cfg(any(target_os = "linux", test))]
+fn niri_uinput_target<'a>(
+    monitor: &'a DesktopMonitorInfo,
+    outputs: &'a [DesktopMonitorInfo],
+) -> Option<&'a DesktopMonitorInfo> {
+    if outputs.is_empty() {
+        return None;
+    }
+    if monitor.id == super::ALL_MONITORS_TARGET_ID {
+        // Retain the selected canvas bounds; the mapping denominator spans all outputs.
+        return Some(monitor);
+    }
+    let connector = extract_connector_from_monitor_name(&monitor.name);
+    if let Some(output) = outputs.iter().find(|m| {
+        (monitor.name.contains(" [niri]") && m.native_id == monitor.native_id)
+            || connector.is_some_and(|name| extract_connector_from_monitor_name(&m.name) == Some(name))
+    }) {
+        return Some(output);
+    }
+    let mut matches = outputs.iter().filter(|m| {
+        (m.origin_x, m.origin_y, m.width, m.height)
+            == (monitor.origin_x, monitor.origin_y, monitor.width, monitor.height)
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() { None } else { Some(first) }
+}
+
 #[cfg(target_os = "linux")]
 fn try_dispatch_via_uinput(
     monitor: &DesktopMonitorInfo,
@@ -5144,9 +5846,28 @@ fn try_dispatch_via_uinput(
                 }
                 ok
             } else {
-                let all_mons = list_monitors();
+                let compositor = if is_wayland_session()
+                    && !crate::linux_service::is_linux_prelogin_service_mode()
+                {
+                    niri_logical_monitors()
+                } else {
+                    Vec::new()
+                };
+                let fallback;
+                let (target, outputs) = if let Some(target) = niri_uinput_target(monitor, &compositor) {
+                    (target, compositor.as_slice())
+                } else {
+                    fallback = list_monitors();
+                    (monitor, fallback.as_slice())
+                };
                 let (abs_x, abs_y) =
-                    map_monitor_point_to_uinput_abs(monitor, &all_mons, *x_or_dx, *y_or_dy);
+                    map_monitor_point_to_uinput_abs(target, outputs, *x_or_dx, *y_or_dy);
+                let (dodge_gx, dodge_gy) =
+                    super::map_pointer_to_monitor(target, *x_or_dx, *y_or_dy);
+                fire_linux_host_guard_dodge_hook(
+                    dodge_gx.round() as i32,
+                    dodge_gy.round() as i32,
+                );
                 let ok = with_uinput_injector(|inj| {
                     if inj.inject_pointer_abs(abs_x, abs_y, cur_btns) {
                         Ok(())
@@ -5156,7 +5877,7 @@ fn try_dispatch_via_uinput(
                 })
                 .is_some();
                 if ok {
-                    let (gx, gy) = super::map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
+                    let (gx, gy) = super::map_pointer_to_monitor(target, *x_or_dx, *y_or_dy);
                     state.last_abs_x = gx;
                     state.last_abs_y = gy;
                     state.seeded_abs = true;
@@ -5365,6 +6086,7 @@ fn try_dispatch_via_xtest(
                 }
                 let px = state.last_abs_x.round() as c_int;
                 let py = state.last_abs_y.round() as c_int;
+                fire_linux_host_guard_dodge_hook(px, py);
                 let (_, had_err) = conn.x11.with_error_trap(|| unsafe {
                     if *relative {
                         if *x_or_dx != 0 || *y_or_dy != 0 {
@@ -6045,6 +6767,11 @@ fn schedule_linux_power_suspend(hibernate: bool) -> Result<String, String> {
             .name("kuku-linux-pwr".into())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(800));
+                #[cfg(feature = "role-agent")]
+                crate::agent_host::notify_active_host_power_evict(
+                    "host_power_suspend",
+                    "被控端已进入休眠，远程连接已自动断开",
+                );
                 kuku_remote::cloud::notify_host_power_suspending_and_wait(
                     Duration::from_millis(400),
                 );
@@ -6164,23 +6891,59 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                     if cfg!(test) {
                         return Ok("locked Linux session".into());
                     }
-                    let locked_specific = non_empty_env("XDG_SESSION_ID").is_some()
-                        && run_command_stdout_bounded(
+                    let locked_session = if let Some(sid) = non_empty_env("XDG_SESSION_ID") {
+                        run_command_stdout_bounded(
+                            "loginctl",
+                            &["lock-session", sid.as_str()],
+                            Duration::from_millis(900),
+                            1024,
+                        )
+                        .is_some()
+                    } else {
+                        run_command_stdout_bounded(
                             "loginctl",
                             &["lock-session"],
                             Duration::from_millis(900),
                             1024,
                         )
-                        .is_some();
-                    if locked_specific
-                        || run_command_stdout_bounded(
-                            "loginctl",
-                            &["lock-sessions"],
-                            Duration::from_millis(900),
-                            1024,
-                        )
                         .is_some()
-                        || spawn_fire_and_forget("xdg-screensaver", &["lock"])
+                    };
+                    let locked_dbus = !locked_session
+                        && ((command_exists("gdbus")
+                            && run_command_stdout_bounded(
+                                "gdbus",
+                                &[
+                                    "call",
+                                    "--session",
+                                    "--dest",
+                                    "org.gnome.ScreenSaver",
+                                    "--object-path",
+                                    "/org/gnome/ScreenSaver",
+                                    "--method",
+                                    "org.gnome.ScreenSaver.Lock",
+                                ],
+                                Duration::from_millis(900),
+                                1024,
+                            )
+                            .is_some())
+                            || (command_exists("dbus-send")
+                                && run_command_stdout_bounded(
+                                    "dbus-send",
+                                    &[
+                                        "--session",
+                                        "--type=method_call",
+                                        "--dest=org.freedesktop.ScreenSaver",
+                                        "/ScreenSaver",
+                                        "org.freedesktop.ScreenSaver.Lock",
+                                    ],
+                                    Duration::from_millis(900),
+                                    1024,
+                                )
+                                .is_some()));
+                    if locked_session
+                        || locked_dbus
+                        || (command_exists("xdg-screensaver")
+                            && spawn_fire_and_forget("xdg-screensaver", &["lock"]))
                     {
                         return Ok("locked Linux session".into());
                     }
@@ -6563,28 +7326,39 @@ pub fn get_clipboard() -> Result<String, String> {
         if !has_gui_session() {
             return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
         }
-        let candidates: &[(&str, &[&str])] = if has_wayland_env() {
+        let has_wl_paste = command_exists("wl-paste");
+        let has_xclip = command_exists("xclip");
+        let has_xsel = command_exists("xsel");
+        let wayland_env = has_wayland_env();
+        let use_wl_paste = if wayland_env {
+            has_wl_paste
+        } else {
+            !(has_xclip || has_xsel)
+        };
+        let candidates: &[(&str, &[&str])] = if use_wl_paste {
             &[
                 ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]),
                 ("wl-paste", &["--no-newline", "--type", "text/plain"]),
-                ("xclip", &["-selection", "clipboard", "-o"]),
-                ("xsel", &["--clipboard", "--output"]),
             ]
         } else {
             &[
                 ("xclip", &["-selection", "clipboard", "-o"]),
                 ("xsel", &["--clipboard", "--output"]),
-                ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]),
-                ("wl-paste", &["--no-newline", "--type", "text/plain"]),
             ]
         };
         const MAX_CLIP_BYTES: usize = 4 * 1024 * 1024;
         for &(bin, args) in candidates {
-            if !command_exists(bin) {
+            let exists = match bin {
+                "wl-paste" => has_wl_paste,
+                "xclip" => has_xclip,
+                "xsel" => has_xsel,
+                _ => command_exists(bin),
+            };
+            if !exists {
                 continue;
             }
             if let Some(out) =
-                run_command_stdout_bounded(bin, args, Duration::from_millis(850), MAX_CLIP_BYTES)
+                run_command_stdout_bounded(bin, args, Duration::from_millis(350), MAX_CLIP_BYTES)
             {
                 return Ok(String::from_utf8_lossy(&out).into_owned());
             }
@@ -6706,6 +7480,166 @@ pub fn poll_clipboard_seq_probe() -> u64 {
     0
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub fn is_wayland_data_control_interface(iface: &str) -> bool {
+    matches!(
+        iface.trim(),
+        "zwlr_data_control_manager_v1" | "ext_data_control_manager_v1"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn classify_passive_clipboard_poll_support(
+    is_wayland: bool,
+    wayland_data_control_ok: bool,
+) -> bool {
+    !is_wayland || wayland_data_control_ok
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+fn probe_wayland_data_control_protocol() -> bool {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union WlArgument {
+        _u: u32,
+        o: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct WlRegistryListener {
+        global: Option<
+            unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_char, u32),
+        >,
+        global_remove: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32)>,
+    }
+
+    unsafe extern "C" fn on_wl_registry_global(
+        data: *mut c_void,
+        _registry: *mut c_void,
+        _name: u32,
+        interface: *const c_char,
+        _version: u32,
+    ) {
+        if data.is_null() || interface.is_null() {
+            return;
+        }
+        let Ok(iface_name) = unsafe { CStr::from_ptr(interface) }.to_str() else {
+            return;
+        };
+        if is_wayland_data_control_interface(iface_name) {
+            let found = unsafe { &*(data.cast::<AtomicBool>()) };
+            found.store(true, Ordering::Release);
+        }
+    }
+
+    unsafe {
+        let h = sys_dl::open_any(&[c"libwayland-client.so.0", c"libwayland-client.so"]);
+        if h.is_null() {
+            return false;
+        }
+        let Some(wl_display_connect) = sys_dl::load_sym::<
+            unsafe extern "C" fn(*const c_char) -> *mut c_void,
+        >(h, c"wl_display_connect") else {
+            return false;
+        };
+        let Some(wl_display_disconnect) =
+            sys_dl::load_sym::<unsafe extern "C" fn(*mut c_void)>(h, c"wl_display_disconnect")
+        else {
+            return false;
+        };
+        let Some(wl_display_roundtrip) = sys_dl::load_sym::<unsafe extern "C" fn(*mut c_void) -> c_int>(
+            h,
+            c"wl_display_roundtrip",
+        ) else {
+            return false;
+        };
+        let Some(wl_proxy_marshal_array_constructor) = sys_dl::load_sym::<
+            unsafe extern "C" fn(*mut c_void, u32, *mut WlArgument, *const c_void) -> *mut c_void,
+        >(h, c"wl_proxy_marshal_array_constructor") else {
+            return false;
+        };
+        let Some(wl_proxy_add_listener) = sys_dl::load_sym::<
+            unsafe extern "C" fn(*mut c_void, *mut *const c_void, *mut c_void) -> c_int,
+        >(h, c"wl_proxy_add_listener") else {
+            return false;
+        };
+        let Some(wl_proxy_destroy) =
+            sys_dl::load_sym::<unsafe extern "C" fn(*mut c_void)>(h, c"wl_proxy_destroy")
+        else {
+            return false;
+        };
+        let Some(wl_registry_interface) =
+            sys_dl::load_sym::<*const c_void>(h, c"wl_registry_interface")
+        else {
+            return false;
+        };
+        if wl_registry_interface.is_null() {
+            return false;
+        }
+
+        let explicit_disp = if non_empty_env("WAYLAND_DISPLAY").is_some() {
+            None
+        } else if let Some(orig) = non_empty_env("KUKU_ORIG_WAYLAND_DISPLAY") {
+            CString::new(orig).ok()
+        } else {
+            return false;
+        };
+        let disp_ptr = explicit_disp.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        let display = wl_display_connect(disp_ptr);
+        if display.is_null() {
+            return false;
+        }
+
+        const WL_DISPLAY_GET_REGISTRY: u32 = 1;
+        let mut args = [WlArgument { o: ptr::null_mut() }];
+        let registry = wl_proxy_marshal_array_constructor(
+            display,
+            WL_DISPLAY_GET_REGISTRY,
+            args.as_mut_ptr(),
+            wl_registry_interface,
+        );
+        if registry.is_null() {
+            wl_display_disconnect(display);
+            return false;
+        }
+
+        let found = AtomicBool::new(false);
+        let listener = WlRegistryListener {
+            global: Some(on_wl_registry_global),
+            global_remove: None,
+        };
+        let listener_ptr = (&raw const listener).cast::<*const c_void>().cast_mut();
+        let data_ptr = (&raw const found).cast_mut().cast::<c_void>();
+        if wl_proxy_add_listener(registry, listener_ptr, data_ptr) == 0 {
+            let _ = wl_display_roundtrip(display);
+        }
+        wl_proxy_destroy(registry);
+        wl_display_disconnect(display);
+        found.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+fn probe_wayland_data_control_protocol() -> bool {
+    false
+}
+
+pub fn supports_passive_clipboard_poll() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if !is_wayland_session() {
+            return classify_passive_clipboard_poll_support(false, false);
+        }
+        static WAYLAND_DATA_CONTROL_PROBE: OnceLock<bool> = OnceLock::new();
+        let ok = *WAYLAND_DATA_CONTROL_PROBE.get_or_init(probe_wayland_data_control_protocol);
+        classify_passive_clipboard_poll_support(true, ok)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct LinuxClipboardSeqState {
@@ -6742,71 +7676,119 @@ fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> (u64, u64
     (g.seq, g.updated_at_ms)
 }
 
+#[cfg(any(target_os = "linux", test))]
+enum LinuxUriProbeOutcome {
+    Empty,
+    Cut,
+    Files {
+        fingerprint: String,
+        files: Vec<super::LocalClipboardFileEntry>,
+    },
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_uri_probe_outcome(
+    include_files: bool,
+    raw: &str,
+    is_gnome: bool,
+) -> LinuxUriProbeOutcome {
+    let (is_cut, decoded_paths) = parse_linux_clipboard_uris(raw, is_gnome);
+    if is_cut {
+        return LinuxUriProbeOutcome::Cut;
+    }
+    if decoded_paths.is_empty() {
+        return LinuxUriProbeOutcome::Empty;
+    }
+    if include_files {
+        let files = super::build_clipboard_file_entries(&decoded_paths, 64);
+        if files.is_empty() {
+            return LinuxUriProbeOutcome::Empty;
+        }
+        let fingerprint = format!(
+            "files:{}",
+            files
+                .iter()
+                .map(|f| f.local_path.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        LinuxUriProbeOutcome::Files { fingerprint, files }
+    } else {
+        let fingerprint = format!("files:{}", decoded_paths.join("\n"));
+        LinuxUriProbeOutcome::Files {
+            fingerprint,
+            files: Vec::new(),
+        }
+    }
+}
+
 #[cfg_attr(test, allow(unreachable_code))]
-pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+pub fn read_local_clipboard_bundle_ex(
+    include_files: bool,
+) -> Result<super::LocalClipboardBundle, String> {
     #[cfg(test)]
     {
-        return super::test_clipboard_get_bundle();
+        return super::test_clipboard_get_bundle_ex(include_files);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = include_files;
     #[cfg(target_os = "linux")]
     {
         if !has_gui_session() {
             return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
         }
-        let uri_candidates: &[(&str, &[&str], bool)] = if has_wayland_env() {
+        let has_wl_paste = command_exists("wl-paste");
+        let has_xclip = command_exists("xclip");
+        let has_xsel = command_exists("xsel");
+        let wayland_env = has_wayland_env();
+        let use_wl_paste = if wayland_env { has_wl_paste } else { !has_xclip };
+        let uri_candidates: &[(&str, &[&str], bool)] = if use_wl_paste {
             &[
                 ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
                 ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
-                ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
-                ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
             ]
         } else {
             &[
                 ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
                 ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
-                ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
-                ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
             ]
         };
         for &(bin, args, is_gnome) in uri_candidates {
-            if !command_exists(bin) {
+            let exists = match bin {
+                "wl-paste" => has_wl_paste,
+                "xclip" => has_xclip,
+                _ => command_exists(bin),
+            };
+            if !exists {
                 continue;
             }
             if let Some(out) =
-                run_command_stdout_bounded(bin, args, Duration::from_millis(650), 256 * 1024)
+                run_command_stdout_bounded(bin, args, Duration::from_millis(350), 256 * 1024)
             {
                 let raw = String::from_utf8_lossy(&out);
-                let (is_cut, decoded_paths) = parse_linux_clipboard_uris(&raw, is_gnome);
-                if is_cut {
-                    break;
-                }
-                let files = super::build_clipboard_file_entries(&decoded_paths, 64);
-                if !files.is_empty() {
-                    let fp = format!(
-                        "files:{}",
-                        files
-                            .iter()
-                            .map(|f| f.local_path.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    );
-                    let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
-                    let age_ms = super::clipboard_age_ms(updated_at_ms);
-                    return Ok(super::LocalClipboardBundle {
-                        kind: "files".into(),
-                        text: String::new(),
-                        files,
-                        seq,
-                        updated_at_ms,
-                        age_ms,
-                        image_png_base64: None,
-                        image_sha256: None,
-                    });
+                match classify_linux_uri_probe_outcome(include_files, &raw, is_gnome) {
+                    LinuxUriProbeOutcome::Cut => break,
+                    LinuxUriProbeOutcome::Empty => {}
+                    LinuxUriProbeOutcome::Files { fingerprint, files } => {
+                        let (seq, updated_at_ms) =
+                            bump_or_read_linux_clip_seq(&fingerprint, false);
+                        let age_ms = super::clipboard_age_ms(updated_at_ms);
+                        return Ok(super::LocalClipboardBundle {
+                            kind: "files".into(),
+                            text: String::new(),
+                            files,
+                            seq,
+                            updated_at_ms,
+                            age_ms,
+                            image_png_base64: None,
+                            image_sha256: None,
+                        });
+                    }
                 }
             }
         }
 
-        let has_tool = command_exists("wl-paste") || command_exists("xclip") || command_exists("xsel");
+        let has_tool = has_wl_paste || has_xclip || has_xsel;
         match get_clipboard() {
             Ok(text) if !text.is_empty() => {
                 let fp = format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()));
@@ -6895,6 +7877,14 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
     }
 }
 
+pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+    read_local_clipboard_bundle_ex(crate::is_clipboard_file_sync_enabled())
+}
+
+pub fn open_files_and_folders_privacy_settings() -> Result<bool, String> {
+    Ok(false)
+}
+
 #[cfg_attr(test, allow(unreachable_code))]
 pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
     #[cfg(test)]
@@ -6965,23 +7955,36 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
 
 #[cfg(target_os = "linux")]
 fn read_linux_clipboard_image_png() -> Option<Vec<u8>> {
-    let probes: &[(&str, &[&str], &str, &[&str])] = if has_wayland_env() {
-        &[
-            ("wl-paste", &["--list-types"], "wl-paste", &["--no-newline", "--type", "image/png"]),
-            ("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"], "xclip", &["-selection", "clipboard", "-o", "-t", "image/png"]),
-        ]
+    let has_wl_paste = command_exists("wl-paste");
+    let has_xclip = command_exists("xclip");
+    let wayland_env = has_wayland_env();
+    let use_wl_paste = if wayland_env { has_wl_paste } else { !has_xclip };
+    let probes: &[(&str, &[&str], &str, &[&str])] = if use_wl_paste {
+        &[(
+            "wl-paste",
+            &["--list-types"],
+            "wl-paste",
+            &["--no-newline", "--type", "image/png"],
+        )]
     } else {
-        &[
-            ("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"], "xclip", &["-selection", "clipboard", "-o", "-t", "image/png"]),
-            ("wl-paste", &["--list-types"], "wl-paste", &["--no-newline", "--type", "image/png"]),
-        ]
+        &[(
+            "xclip",
+            &["-selection", "clipboard", "-o", "-t", "TARGETS"],
+            "xclip",
+            &["-selection", "clipboard", "-o", "-t", "image/png"],
+        )]
     };
     for &(list_bin, list_args, read_bin, read_args) in probes {
-        if !command_exists(list_bin) {
+        let exists = match list_bin {
+            "wl-paste" => has_wl_paste,
+            "xclip" => has_xclip,
+            _ => command_exists(list_bin),
+        };
+        if !exists {
             continue;
         }
         let Some(types_raw) =
-            run_command_stdout_bounded(list_bin, list_args, Duration::from_millis(450), 64 * 1024)
+            run_command_stdout_bounded(list_bin, list_args, Duration::from_millis(350), 64 * 1024)
         else {
             continue;
         };
@@ -7458,7 +8461,7 @@ pub fn is_virtual_display_ready() -> bool {
         let cache = LINUX_VDD_READY_CACHE.get_or_init(|| {
             let init = run_command_stdout_bounded(
                 "xrandr",
-                &["--query"],
+                &["--current"],
                 Duration::from_millis(700),
                 256 * 1024,
             )
@@ -7466,11 +8469,11 @@ pub fn is_virtual_display_ready() -> bool {
             Mutex::new((Instant::now(), init))
         });
         if let Ok(mut g) = cache.lock() {
-            if g.0.elapsed() >= Duration::from_secs(5) {
+            if g.0.elapsed() >= Duration::from_secs(30) {
                 g.0 = Instant::now();
                 g.1 = run_command_stdout_bounded(
                     "xrandr",
-                    &["--query"],
+                    &["--current"],
                     Duration::from_millis(700),
                     256 * 1024,
                 )
@@ -7564,8 +8567,19 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
 pub fn prepare_virtual_display_driver(
     activate_now: bool,
 ) -> Result<super::VirtualDisplayHostStatus, String> {
+    prepare_virtual_display_driver_with_preset(activate_now, None, None, None)
+}
+
+pub fn prepare_virtual_display_driver_with_preset(
+    activate_now: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    hi_dpi: Option<bool>,
+) -> Result<super::VirtualDisplayHostStatus, String> {
     if activate_now {
-        let _ = create_virtual_display(1920, 1080, 60, false, None, None)?;
+        let w = width.unwrap_or(1920).clamp(800, 3840);
+        let h = height.unwrap_or(1080).clamp(600, 2160);
+        let _ = create_virtual_display(w, h, 60, hi_dpi.unwrap_or(false), None, None)?;
     }
     Ok(virtual_display_host_status())
 }
@@ -8021,83 +9035,555 @@ pub fn inspect_ui_tree(
 }
 
 #[cfg(target_os = "linux")]
-static LINUX_DIMMED_OUTPUTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static PRIVACY_EMERGENCY_EXITED: AtomicBool = AtomicBool::new(false);
 
-/// Linux X11 Privacy Screen Blackout via hardware CRTC LUT brightness (`xrandr --brightness 0.0`):
-/// Dims physical connected outputs to pure black while keeping the X11 framebuffer 100% visible
-/// to remote capture and mouse/keyboard input completely unaffected.
-pub fn set_privacy_blackout(enabled: bool) {
+#[cfg(target_os = "linux")]
+type PrivacyEmergencyCallback = std::sync::Arc<dyn Fn() + Send + Sync + 'static>;
+
+#[cfg(target_os = "linux")]
+static PRIVACY_EMERGENCY_CALLBACK: OnceLock<Mutex<Option<PrivacyEmergencyCallback>>> =
+    OnceLock::new();
+
+#[cfg(target_os = "linux")]
+struct ActiveLinuxPrivacySession {
+    session_id: u64,
+    is_wayland: bool,
+    helper_engaged: bool,
+    prelogin_guard:
+        Option<std::sync::Arc<Mutex<crate::linux::privacy_curtain::LinuxPrivacyGuard>>>,
+    dimmed_x11_outputs: Vec<String>,
+    stop_flag: std::sync::Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+static NEXT_PRIVACY_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_os = "linux")]
+static LINUX_PRIVACY_RUNTIME: OnceLock<Mutex<Option<ActiveLinuxPrivacySession>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn clear_linux_privacy_runtime_if_session_matches(session_id: u64) {
+    if let Ok(mut g) = LINUX_PRIVACY_RUNTIME
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        && g.as_ref().is_some_and(|s| s.session_id == session_id)
+    {
+        *g = None;
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn register_privacy_emergency_exit_callback(
+    cb: std::sync::Arc<dyn Fn() + Send + Sync + 'static>,
+) {
+    let cell = PRIVACY_EMERGENCY_CALLBACK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(cb);
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_HOST_GUARD_DODGE_HOOK: OnceLock<
+    std::sync::Arc<dyn Fn(i32, i32) + Send + Sync + 'static>,
+> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn register_linux_host_guard_dodge_hook(
+    cb: std::sync::Arc<dyn Fn(i32, i32) + Send + Sync + 'static>,
+) {
+    let _ = LINUX_HOST_GUARD_DODGE_HOOK.set(cb);
+}
+
+#[cfg(target_os = "linux")]
+pub fn clear_host_guard_dodge_state() {
+    // Dodge state is cleared synchronously inside `desktop_tray.rs` when repositioning/hiding.
+}
+
+#[cfg(target_os = "linux")]
+fn fire_linux_host_guard_dodge_hook(sx: i32, sy: i32) {
+    if let Some(cb) = LINUX_HOST_GUARD_DODGE_HOOK.get() {
+        cb(sx, sy);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn take_privacy_emergency_exited() -> bool {
+    PRIVACY_EMERGENCY_EXITED.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(target_os = "linux")]
+fn fire_privacy_emergency_exit_callback() {
+    let cb = PRIVACY_EMERGENCY_CALLBACK
+        .get()
+        .and_then(|c| c.lock().ok().and_then(|g| g.clone()));
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_x11_outputs(prev: Vec<String>) {
+    if !has_x11_env() {
+        return;
+    }
+    if !prev.is_empty() {
+        for name in prev {
+            let _ = Command::new("xrandr")
+                .args(["--output", &name, "--brightness", "1.0"])
+                .status();
+        }
+    } else if let Some(stdout) = run_command_stdout_bounded(
+        "xrandr",
+        &["--query"],
+        Duration::from_millis(900),
+        256 * 1024,
+    ) {
+        let txt = String::from_utf8_lossy(&stdout);
+        for line in txt.lines() {
+            if line.contains(" connected")
+                && let Some(name) = line.split_whitespace().next()
+            {
+                let _ = Command::new("xrandr")
+                    .args(["--output", name, "--brightness", "1.0"])
+                    .status();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dim_x11_outputs() -> Vec<String> {
+    let mut dimmed = Vec::new();
+    if !has_x11_env() {
+        return dimmed;
+    }
+    if let Some(stdout) = run_command_stdout_bounded(
+        "xrandr",
+        &["--query"],
+        Duration::from_millis(900),
+        256 * 1024,
+    ) {
+        let txt = String::from_utf8_lossy(&stdout);
+        for line in txt.lines() {
+            if line.contains(" connected")
+                && let Some(name) = line.split_whitespace().next()
+                && Command::new("xrandr")
+                    .args(["--output", name, "--brightness", "0.0"])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            {
+                dimmed.push(name.to_owned());
+            }
+        }
+    }
+    dimmed
+}
+
+#[cfg(target_os = "linux")]
+fn teardown_linux_privacy_session(restore_x11_when_empty: bool) {
+    let taken = LINUX_PRIVACY_RUNTIME
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(mut sess) = taken {
+        sess.stop_flag.store(true, Ordering::Release);
+        if let Some(jh) = sess.worker.take() {
+            let _ = jh.join();
+        }
+        let had_prelogin_guard = sess.prelogin_guard.is_some();
+        if let Some(pg) = sess.prelogin_guard.take()
+            && let Ok(mut guard) = pg.lock()
+        {
+            guard.release_now();
+        }
+        if sess.helper_engaged && !crate::linux_service::is_linux_prelogin_service_mode() {
+            let _ = crate::linux::helper_ipc::helper_set_privacy_blackout(false, false, false);
+        }
+        if !sess.is_wayland && !had_prelogin_guard {
+            restore_x11_outputs(sess.dimmed_x11_outputs);
+        }
+    } else if restore_x11_when_empty
+        && !is_wayland_session()
+        && !crate::linux_service::is_linux_prelogin_service_mode()
+    {
+        restore_x11_outputs(Vec::new());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
+    let mut elapsed = 0u64;
+    while elapsed < total_ms {
+        if stop_flag.load(Ordering::Acquire) {
+            return true;
+        }
+        let step = (total_ms - elapsed).min(100);
+        std::thread::sleep(Duration::from_millis(step));
+        elapsed += step;
+    }
+    stop_flag.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "linux")]
+pub fn shutdown_for_process_exit() {
+    teardown_linux_privacy_session(false);
+    super::set_blackout_cursor_cloak(false);
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn check_linux_privacy_blackout_support(
+    enabled: bool,
+    is_wayland: bool,
+    mutter_gamma_ok: bool,
+    helper_backlight_ok: bool,
+) -> Result<(), String> {
+    if enabled && is_wayland && !mutter_gamma_ok && !helper_backlight_ok {
+        return Err(crate::linux::privacy_curtain::format_wayland_unsupported_error(
+            "当前 Wayland 合成器不支持 Mutter DisplayConfig Gamma LUT 调暗，且未检测到 Root Helper 可控背光 (/sys/class/backlight/*)",
+        ));
+    }
+    Ok(())
+}
+
+/// Linux Real Privacy Curtain (`Issue #48`):
+/// - On GNOME/Mutter Wayland: Layer 1 CRTC gamma LUT blackout via `org.gnome.Mutter.DisplayConfig`
+///   (keeping PipeWire `ScreenCast` & DRM `GETFB2` alive, periodically re-asserted against `gsd-color`)
+///   + Layer 2 Root Helper backlight off (`/sys/class/backlight/*`) and `evdev` `EVIOCGRAB` input lock.
+/// - On X11: `xrandr --brightness 0.0` + Layer 2 Root Helper `evdev` input lock if connected.
+pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        if cfg!(test) || !has_x11_env() {
-            if enabled {
+        if cfg!(test) {
+            return Ok(());
+        }
+        if !enabled {
+            teardown_linux_privacy_session(true);
+            PRIVACY_EMERGENCY_EXITED.store(false, Ordering::Release);
+            return Ok(());
+        }
+
+        // Tear down any previous active curtain cleanly before re-enabling.
+        teardown_linux_privacy_session(false);
+        PRIVACY_EMERGENCY_EXITED.store(false, Ordering::Release);
+
+        let wayland = is_wayland_session();
+        let is_prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+
+        // Pre-login service mode runs as root without a user desktop session D-Bus:
+        // engage LinuxPrivacyGuard directly instead of silently succeeding.
+        if is_prelogin {
+            let mut guard = crate::linux::privacy_curtain::LinuxPrivacyGuard::new();
+            let resp = guard.enable(true, true);
+            if !resp.backlight_dimmed {
+                guard.release_now();
                 super::set_blackout_cursor_cloak(false);
+                return Err(
+                    crate::linux::privacy_curtain::format_wayland_unsupported_error(
+                        resp.message.as_deref().unwrap_or(
+                            "no controllable /sys/class/backlight found in pre-login service mode",
+                        ),
+                    ),
+                );
             }
-            return;
-        }
-        if enabled && list_monitors().is_empty() {
-            super::set_blackout_cursor_cloak(false);
-            return;
-        }
-        let store = LINUX_DIMMED_OUTPUTS.get_or_init(|| Mutex::new(Vec::new()));
-        if enabled {
-            let mut dimmed = Vec::new();
-            if let Some(stdout) = run_command_stdout_bounded(
-                "xrandr",
-                &["--query"],
-                Duration::from_millis(900),
-                256 * 1024,
-            ) {
-                let txt = String::from_utf8_lossy(&stdout);
-                for line in txt.lines() {
-                    if line.contains(" connected")
-                        && let Some(name) = line.split_whitespace().next()
-                        && Command::new("xrandr")
-                            .args(["--output", name, "--brightness", "0.0"])
-                            .status()
-                            .is_ok_and(|s| s.success())
-                    {
-                        dimmed.push(name.to_owned());
+            let session_id = NEXT_PRIVACY_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+            let shared_guard = std::sync::Arc::new(Mutex::new(guard));
+            let worker_guard = std::sync::Arc::clone(&shared_guard);
+            let stop_flag = std::sync::Arc::new(AtomicBool::new(false));
+            let thread_stop = std::sync::Arc::clone(&stop_flag);
+            let worker = match std::thread::Builder::new()
+                .name("kuku-linux-privacy-hb".into())
+                .spawn(move || {
+                    let mut emergency_triggered = false;
+                    while !sleep_interruptible(
+                        &thread_stop,
+                        crate::linux::privacy_curtain::PRIVACY_HEARTBEAT_INTERVAL_MS,
+                    ) {
+                        let hb = worker_guard.lock().ok().map(|g| g.heartbeat());
+                        match hb {
+                            Some(r) if r.emergency_exited => {
+                                emergency_triggered = true;
+                                break;
+                            }
+                            Some(r) if r.ok => {}
+                            _ => {
+                                emergency_triggered = true;
+                                break;
+                            }
+                        }
                     }
+                    if let Ok(mut g) = worker_guard.lock() {
+                        g.release_now();
+                    }
+                    if emergency_triggered {
+                        clear_linux_privacy_runtime_if_session_matches(session_id);
+                        PRIVACY_EMERGENCY_EXITED.store(true, Ordering::Release);
+                        super::set_blackout_cursor_cloak(false);
+                        fire_privacy_emergency_exit_callback();
+                    }
+                }) {
+                Ok(jh) => jh,
+                Err(e) => {
+                    if let Ok(mut g) = shared_guard.lock() {
+                        g.release_now();
+                    }
+                    super::set_blackout_cursor_cloak(false);
+                    return Err(format!("failed to spawn privacy heartbeat thread: {e}"));
                 }
+            };
+            if let Ok(mut g) = LINUX_PRIVACY_RUNTIME
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+            {
+                *g = Some(ActiveLinuxPrivacySession {
+                    session_id,
+                    is_wayland: wayland,
+                    helper_engaged: false,
+                    prelogin_guard: Some(shared_guard),
+                    dimmed_x11_outputs: Vec::new(),
+                    stop_flag,
+                    worker: Some(worker),
+                });
             }
-            if let Ok(mut g) = store.lock() {
-                *g = dimmed;
+            return Ok(());
+        }
+
+        if wayland {
+            // Layer 1: GNOME/Mutter DisplayConfig CRTC gamma blackout.
+            let mut mutter_guard =
+                crate::linux::privacy_curtain::mutter_gamma::MutterGammaGuard::default();
+            let mutter_res = mutter_guard.save_and_blackout();
+            let mutter_ok = mutter_res.is_ok();
+
+            // Layer 2: Root Helper backlight off + evdev EVIOCGRAB local input lock.
+            let helper_resp =
+                crate::linux::helper_ipc::helper_set_privacy_blackout(true, true, true);
+            let backlight_dimmed = helper_resp.as_ref().is_some_and(|r| r.backlight_dimmed);
+            let helper_engaged = helper_resp
+                .as_ref()
+                .is_some_and(|r| r.ok || r.input_locked || r.backlight_dimmed);
+
+            if let Err(err) = check_linux_privacy_blackout_support(
+                true,
+                true,
+                mutter_ok,
+                backlight_dimmed,
+            ) {
+                if helper_engaged {
+                    let _ =
+                        crate::linux::helper_ipc::helper_set_privacy_blackout(false, false, false);
+                }
+                mutter_guard.restore();
+                super::set_blackout_cursor_cloak(false);
+                let mut detail_parts = Vec::new();
+                if let Err(m_err) = mutter_res {
+                    detail_parts.push(m_err);
+                }
+                match helper_resp.and_then(|r| r.message) {
+                    Some(h_msg) => detail_parts.push(format!("helper: {h_msg}")),
+                    None if !backlight_dimmed => {
+                        detail_parts.push("no helper backlight control available".to_owned());
+                    }
+                    None => {}
+                }
+                let detail = if detail_parts.is_empty() {
+                    err
+                } else {
+                    crate::linux::privacy_curtain::format_wayland_unsupported_error(
+                        &detail_parts.join(" | "),
+                    )
+                };
+                return Err(detail);
+            }
+
+            let session_id = NEXT_PRIVACY_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+            let stop_flag = std::sync::Arc::new(AtomicBool::new(false));
+            let thread_stop = std::sync::Arc::clone(&stop_flag);
+            let worker = match std::thread::Builder::new()
+                .name("kuku-linux-privacy-hb".into())
+                .spawn(move || {
+                    let mut emergency_triggered = false;
+                    let mut consecutive_hb_failures: u32 = 0;
+                    let mut layer2_lost = false;
+                    while !sleep_interruptible(
+                        &thread_stop,
+                        crate::linux::privacy_curtain::PRIVACY_HEARTBEAT_INTERVAL_MS,
+                    ) {
+                        if helper_engaged && !layer2_lost {
+                            match crate::linux::helper_ipc::helper_privacy_heartbeat() {
+                                Some(hb) if hb.emergency_exited => {
+                                    emergency_triggered = true;
+                                    break;
+                                }
+                                Some(hb) if hb.ok => {
+                                    consecutive_hb_failures = 0;
+                                }
+                                _ => {
+                                    consecutive_hb_failures += 1;
+                                    if consecutive_hb_failures >= 2 {
+                                        if !mutter_guard.has_saved() {
+                                            tracing::warn!(
+                                                consecutive_hb_failures,
+                                                "Privacy helper heartbeat failed twice in Wayland backlight-only mode; exiting privacy curtain"
+                                            );
+                                            emergency_triggered = true;
+                                            break;
+                                        }
+                                        layer2_lost = true;
+                                        tracing::warn!(
+                                            consecutive_hb_failures,
+                                            "Privacy helper Layer 2 lost; keeping Mutter Layer 1 gamma curtain active"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if mutter_guard.has_saved()
+                            && let Err(e) = mutter_guard.reassert_blackout()
+                        {
+                            tracing::debug!(error = %e, "Mutter gamma reassert transient error");
+                        }
+                    }
+
+                    // Always restore Mutter gamma ramps before leaving thread.
+                    mutter_guard.restore();
+                    if emergency_triggered {
+                        let _ = crate::linux::helper_ipc::helper_set_privacy_blackout(
+                            false, false, false,
+                        );
+                        clear_linux_privacy_runtime_if_session_matches(session_id);
+                        PRIVACY_EMERGENCY_EXITED.store(true, Ordering::Release);
+                        super::set_blackout_cursor_cloak(false);
+                        fire_privacy_emergency_exit_callback();
+                    }
+                }) {
+                Ok(jh) => jh,
+                Err(e) => {
+                    // `mutter_guard` was moved into the closure and dropped, triggering `Drop::drop` restore.
+                    if helper_engaged {
+                        let _ = crate::linux::helper_ipc::helper_set_privacy_blackout(
+                            false, false, false,
+                        );
+                    }
+                    super::set_blackout_cursor_cloak(false);
+                    return Err(format!("failed to spawn privacy heartbeat thread: {e}"));
+                }
+            };
+
+            if let Ok(mut g) = LINUX_PRIVACY_RUNTIME
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+            {
+                *g = Some(ActiveLinuxPrivacySession {
+                    session_id,
+                    is_wayland: true,
+                    helper_engaged,
+                    prelogin_guard: None,
+                    dimmed_x11_outputs: Vec::new(),
+                    stop_flag,
+                    worker: Some(worker),
+                });
+            }
+            return Ok(());
+        }
+
+        // X11 path: xrandr --brightness 0.0 + optional Root Helper evdev lock & heartbeat.
+        if !has_x11_env() {
+            super::set_blackout_cursor_cloak(false);
+            return Ok(());
+        }
+        if list_monitors().is_empty() {
+            super::set_blackout_cursor_cloak(false);
+            return Ok(());
+        }
+        let dimmed = dim_x11_outputs();
+        let helper_resp = crate::linux::helper_ipc::helper_set_privacy_blackout(true, true, true);
+        let helper_engaged = helper_resp
+            .as_ref()
+            .is_some_and(|r| r.ok || r.input_locked || r.backlight_dimmed);
+
+        let session_id = NEXT_PRIVACY_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let stop_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let worker = if helper_engaged {
+            let thread_stop = std::sync::Arc::clone(&stop_flag);
+            let outputs_for_escape = dimmed.clone();
+            match std::thread::Builder::new()
+                .name("kuku-linux-privacy-hb".into())
+                .spawn(move || {
+                    let mut emergency_triggered = false;
+                    let mut consecutive_hb_failures: u32 = 0;
+                    let mut layer2_lost = false;
+                    while !sleep_interruptible(
+                        &thread_stop,
+                        crate::linux::privacy_curtain::PRIVACY_HEARTBEAT_INTERVAL_MS,
+                    ) {
+                        if !layer2_lost {
+                            match crate::linux::helper_ipc::helper_privacy_heartbeat() {
+                                Some(hb) if hb.emergency_exited => {
+                                    emergency_triggered = true;
+                                    break;
+                                }
+                                Some(hb) if hb.ok => {
+                                    consecutive_hb_failures = 0;
+                                }
+                                _ => {
+                                    consecutive_hb_failures += 1;
+                                    if consecutive_hb_failures >= 2 {
+                                        layer2_lost = true;
+                                        tracing::warn!(
+                                            consecutive_hb_failures,
+                                            "Privacy helper Layer 2 lost on X11; keeping xrandr curtain active"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if emergency_triggered {
+                        let _ = crate::linux::helper_ipc::helper_set_privacy_blackout(
+                            false, false, false,
+                        );
+                        restore_x11_outputs(outputs_for_escape);
+                        clear_linux_privacy_runtime_if_session_matches(session_id);
+                        PRIVACY_EMERGENCY_EXITED.store(true, Ordering::Release);
+                        super::set_blackout_cursor_cloak(false);
+                        fire_privacy_emergency_exit_callback();
+                    }
+                }) {
+                Ok(jh) => Some(jh),
+                Err(e) => {
+                    let _ =
+                        crate::linux::helper_ipc::helper_set_privacy_blackout(false, false, false);
+                    restore_x11_outputs(dimmed);
+                    super::set_blackout_cursor_cloak(false);
+                    return Err(format!("failed to spawn privacy heartbeat thread: {e}"));
+                }
             }
         } else {
-            let prev = store
-                .lock()
-                .ok()
-                .map(|mut g| std::mem::take(&mut *g))
-                .unwrap_or_default();
-            if !prev.is_empty() {
-                for name in prev {
-                    let _ = Command::new("xrandr")
-                        .args(["--output", &name, "--brightness", "1.0"])
-                        .status();
-                }
-            } else if let Some(stdout) = run_command_stdout_bounded(
-                "xrandr",
-                &["--query"],
-                Duration::from_millis(900),
-                256 * 1024,
-            ) {
-                let txt = String::from_utf8_lossy(&stdout);
-                for line in txt.lines() {
-                    if line.contains(" connected")
-                        && let Some(name) = line.split_whitespace().next()
-                    {
-                        let _ = Command::new("xrandr")
-                            .args(["--output", name, "--brightness", "1.0"])
-                            .status();
-                    }
-                }
-            }
+            None
+        };
+
+        if let Ok(mut g) = LINUX_PRIVACY_RUNTIME
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+        {
+            *g = Some(ActiveLinuxPrivacySession {
+                session_id,
+                is_wayland: false,
+                helper_engaged,
+                prelogin_guard: None,
+                dimmed_x11_outputs: dimmed,
+                stop_flag,
+                worker,
+            });
         }
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = enabled;
+        Ok(())
     }
 }
 
@@ -8108,6 +9594,49 @@ pub fn set_privacy_blackout(enabled: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn niri_cache_probe_does_not_hold_mutex_or_publish_invalidated_result() {
+        let cache = Mutex::new(NiriLayoutCache::default());
+        let result = NiriLayoutCache::get_or_probe(&cache, || {
+            // This callback stands in for a slow IPC read. An invalidator can
+            // take the lock, and a second caller does not queue behind the IPC.
+            cache
+                .try_lock()
+                .expect("probe must not hold cache lock")
+                .invalidate();
+            assert!(NiriLayoutCache::get_or_probe(&cache, || panic!("duplicate probe")).is_empty());
+            parse_niri_outputs_json(br#"{"DP-1":{"logical":{"x":0,"y":0,"width":1280,"height":720}}}"#)
+        });
+        assert!(result.is_empty());
+        let result = NiriLayoutCache::get_or_probe(&cache, || {
+            parse_niri_outputs_json(br#"{"DP-2":{"logical":{"x":-50,"y":0,"width":1920,"height":1080}}}"#)
+        });
+        assert_eq!(result[0].origin_x, -50);
+        assert_eq!(
+            NiriLayoutCache::get_or_probe(&cache, || panic!("fresh snapshot should be reused"))[0].width,
+            1920
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn niri_cache_failed_probe_retries_without_positive_ttl() {
+        let cache = Mutex::new(NiriLayoutCache::default());
+        assert!(NiriLayoutCache::get_or_probe(&cache, Vec::new).is_empty());
+        {
+            let mut state = cache.lock().unwrap();
+            assert!(state.snapshot.is_none());
+            let now = Instant::now();
+            assert!(state.retry_after.unwrap() <= now + NIRI_PROBE_RETRY);
+            state.retry_after = Some(now);
+        }
+        let found = NiriLayoutCache::get_or_probe(&cache, || {
+            parse_niri_outputs_json(br#"{"DP-1":{"logical":{"x":0,"y":0,"width":1280,"height":720}}}"#)
+        });
+        assert_eq!(found[0].width, 1280);
+    }
 
     #[test]
     fn parses_xrandr_multi_monitor_primary_first_and_skips_lid_closed_outputs() {
@@ -8149,6 +9678,44 @@ DP-2 disconnected (normal left inverted right x axis y axis)
         assert_eq!((mons[2].width, mons[2].height), (1600, 900));
         assert_eq!((mons[2].origin_x, mons[2].origin_y), (4480, -120));
         assert_eq!(mons[2].refresh_rate, 90);
+    }
+
+    #[test]
+    fn niri_layout_maps_rotated_and_fractionally_scaled_outputs() {
+        let raw = br#"{
+          "eDP-1":{"logical":{"x":1200,"y":1067,"width":1706,"height":1066,"scale":1.5,"transform":"Normal"},"current_mode":0,"modes":[{"width":2560,"height":1600,"refresh_rate":165002}]},
+          "HDMI-A-1":{"logical":{"x":1200,"y":0,"width":1706,"height":1066,"scale":1.5,"transform":"Normal"}},
+          "DP-1":{"logical":{"x":0,"y":0,"width":1200,"height":1920,"scale":1.0,"transform":"90"},"current_mode":0,"modes":[{"width":1920,"height":1200,"refresh_rate":60002}]},
+          "DP-2":{"logical":null},
+          "DP-3":{"logical":{"x":2147483648,"y":0,"width":1,"height":1}}
+        }"#;
+        let out = parse_niri_outputs_json(raw);
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].width, out[0].height), (1200, 1920));
+        assert_eq!((out[2].origin_x, out[2].origin_y, out[2].width, out[2].height), (1200, 1067, 1706, 1066));
+        assert_eq!(out[2].refresh_rate, 165);
+        assert_eq!(out[2].native_id, fnv1a_str_id("eDP-1"));
+
+        // Even a portal with only one captured output must normalize against all three.
+        let mut capture = out[2].clone();
+        capture.native_id = 4321; // PipeWire node id, not connector hash
+        capture.name = "Display 1 · eDP-1 [Portal] (Primary)".into();
+        let target = niri_uinput_target(&capture, &out).unwrap();
+        let abs = map_monitor_point_to_uinput_abs(target, &out, 0, 0);
+        assert_eq!(abs, (27071, 32798));
+        assert_ne!(abs, map_monitor_point_to_uinput_abs(&capture, &[capture.clone()], 0, 0));
+        assert_eq!(map_monitor_point_to_uinput_abs(target, &out, 65535, 65535), (65535, 65535));
+    }
+
+    #[test]
+    fn niri_layout_retains_signed_origins_and_skips_invalid_output() {
+        let raw = br#"{"Virtual-1":{"logical":{"x":-1280,"y":-720,"width":1280,"height":720}},
+            "DP-2":{"logical":{"x":0,"y":0,"width":0,"height":1080}}}"#;
+        let out = parse_niri_outputs_json(raw);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].origin_x, out[0].origin_y), (-1280, -720));
+        assert!(out[0].is_virtual);
+        assert!(parse_niri_outputs_json(b"not json").is_empty());
     }
 
     #[test]
@@ -8386,17 +9953,22 @@ DP-2 disconnected (normal left inverted right x axis y axis)
             map_monitor_point_to_uinput_abs(&m1, &[m0, m1.clone()], 65_535, 65_535);
         assert_eq!((right_x, right_y), (65_535, 65_535));
 
-        // Hint surfaces `sudo usermod -aG input $USER` ONLY when `!input_ok`
+        // Wayland & X11 hints prioritize Portal / libXtst / optional isolated Root DRM service (never input group exposure)
         assert!(format_linux_permission_hint(true, true, true, true, true).is_none());
         let wayland_screen_missing =
             format_linux_permission_hint(true, true, false, false, true).expect("missing wayland screen hint");
         assert!(wayland_screen_missing.contains("xdg-desktop-portal"));
+        assert!(!wayland_screen_missing.contains("usermod -aG input"));
         let wayland_missing =
             format_linux_permission_hint(true, true, false, true, false).expect("missing input hint");
-        assert!(wayland_missing.contains("sudo usermod -aG input $USER"));
+        assert!(wayland_missing.contains("RemoteDesktop") || wayland_missing.contains("xdg-desktop-portal"));
+        assert!(wayland_missing.contains("Root DRM"));
+        assert!(!wayland_missing.contains("usermod -aG input"));
         let x11_missing =
             format_linux_permission_hint(true, false, true, true, false).expect("missing x11 input hint");
-        assert!(x11_missing.contains("sudo usermod -aG input $USER"));
+        assert!(x11_missing.contains("libXtst"));
+        assert!(x11_missing.contains("Root"));
+        assert!(!x11_missing.contains("usermod -aG input"));
     }
 
     #[test]
@@ -8457,5 +10029,76 @@ DP-2 disconnected (normal left inverted right x axis y axis)
             encode_file_uri("/home/user/My Doc#1.pdf"),
             "file:///home/user/My%20Doc%231.pdf"
         );
+    }
+
+    #[test]
+    fn linux_wayland_data_control_and_passive_poll_classification_are_exact() {
+        assert!(is_wayland_data_control_interface("zwlr_data_control_manager_v1"));
+        assert!(is_wayland_data_control_interface("ext_data_control_manager_v1"));
+        assert!(!is_wayland_data_control_interface("wl_data_device_manager"));
+        assert!(!is_wayland_data_control_interface("zwp_primary_selection_device_manager_v1"));
+
+        // X11 always supports passive polling
+        assert!(classify_passive_clipboard_poll_support(false, false));
+        assert!(classify_passive_clipboard_poll_support(false, true));
+        // Wayland requires zwlr/ext_data_control_manager_v1
+        assert!(!classify_passive_clipboard_poll_support(true, false));
+        assert!(classify_passive_clipboard_poll_support(true, true));
+    }
+
+    #[test]
+    fn linux_privacy_blackout_requires_real_layer_on_wayland_and_allows_x11_or_disable() {
+        let err = check_linux_privacy_blackout_support(true, true, false, false).unwrap_err();
+        assert!(err.starts_with("PRIVACY_BLACKOUT_WAYLAND_UNSUPPORTED:"));
+        assert!(check_linux_privacy_blackout_support(true, true, true, false).is_ok());
+        assert!(check_linux_privacy_blackout_support(true, true, false, true).is_ok());
+        assert!(check_linux_privacy_blackout_support(true, true, true, true).is_ok());
+        assert!(check_linux_privacy_blackout_support(false, true, false, false).is_ok());
+        assert!(check_linux_privacy_blackout_support(true, false, false, false).is_ok());
+        assert!(check_linux_privacy_blackout_support(false, false, false, false).is_ok());
+    }
+
+    #[test]
+    fn linux_clipboard_uri_probe_reports_files_even_when_include_files_is_false() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kuku-clip-uri-test-{}-{}.txt",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp, b"hello").unwrap();
+        let uri = encode_file_uri(&tmp.to_string_lossy());
+        let raw = format!("copy\n{uri}\n");
+
+        match classify_linux_uri_probe_outcome(false, &raw, true) {
+            LinuxUriProbeOutcome::Files { fingerprint, files } => {
+                assert!(fingerprint.starts_with("files:"));
+                assert!(files.is_empty());
+            }
+            _ => panic!("expected Files outcome when include_files == false"),
+        }
+
+        match classify_linux_uri_probe_outcome(true, &raw, true) {
+            LinuxUriProbeOutcome::Files { files, .. } => {
+                assert_eq!(files.len(), 1);
+            }
+            _ => panic!("expected populated Files outcome when include_files == true"),
+        }
+
+        assert!(matches!(
+            classify_linux_uri_probe_outcome(false, "cut\nfile:///tmp/a\n", true),
+            LinuxUriProbeOutcome::Cut
+        ));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn direct_root_drm_fallback_triggers_only_when_gui_root_capture_yields_no_frames() {
+        assert!(should_use_direct_root_drm_fallback(false, false, false, false, true));
+        assert!(!should_use_direct_root_drm_fallback(true, false, false, false, true));
+        assert!(!should_use_direct_root_drm_fallback(false, true, false, false, true));
+        assert!(!should_use_direct_root_drm_fallback(false, false, true, false, true));
+        assert!(!should_use_direct_root_drm_fallback(false, false, false, true, true));
+        assert!(!should_use_direct_root_drm_fallback(false, false, false, false, false));
     }
 }

@@ -2,16 +2,18 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import { markerForDevice } from "../utils/deviceMarker";
 import { DeviceBadge } from "./DeviceGlyph";
 import { ConnectionPanel } from "./ConnectionPanel";
 import { remoteApi } from "../api/remote";
 import { FirstConnection, HostForm, WorkspaceHeader, WorkspaceRail } from "./WorkspaceChrome";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
-import { Plus, Search, ShieldAlert, Trash2 } from "lucide-react";
+import { Lock, Plus, Search, ShieldAlert, Trash2, X } from "lucide-react";
 import {
   dedupeBookmarks,
   extractBookmarkPeerCode,
@@ -22,6 +24,7 @@ import type {
   AgentHostStatusView,
   ConnectedHostView,
   DesktopPermissionStatus,
+  DeviceSshFallbackSummary,
   DiscoveredPeer,
   MeshNodeSummary,
   PrivateCloudStatusView,
@@ -29,6 +32,8 @@ import type {
   RemoteNodeKind,
   RemoteTargetSummary,
   SavedHostBookmark,
+  SavedHostEndpoint,
+  SavedHostEndpointScope,
 } from "../types/remote";
 import {
   isDeviceOnScreenWall,
@@ -36,11 +41,20 @@ import {
 } from "../utils/screenWallEngine";
 import { DeviceGroupManagerModal } from "./DeviceGroupManagerModal";
 import {
+  partitionOnlineOffline,
+  sortDevicesByPriority,
+  type DeviceSortMeta,
+} from "../utils/deviceGrouping";
+import {
   useCustomDeviceGroups,
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
 import { GroupFolderIcon, KukuLogo, WirelessSecondDisplayIcon } from "./Icons";
 import {
+  inferEndpointScope,
+  isLanEndpointAddr,
+  isOverlayMeshAddr,
+  normalizeManualEndpointInput,
   resolveHostTransportSummary,
   resolveIncomingControllerTransport,
 } from "../utils/lanTransport";
@@ -50,6 +64,7 @@ import {
   WorkbenchDeviceManagerView,
   WorkbenchToolboxView,
   dispatchWakeOnLanWithFeedback,
+  type ActiveWorkbenchDeviceItem,
   type WorkbenchDeviceItem,
   type WorkbenchPlatformKind,
 } from "./BentoDeviceWorkbench";
@@ -57,6 +72,7 @@ import { hasActiveDevicePowerWebhook } from "../utils/devicePowerWebhook";
 import { isNodeWolConfigured } from "../utils/wolVisibility";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { DeviceRouteModeOverride } from "../utils/deviceRouteOverride";
+import type { EndpointSelectionPayload } from "./EndpointSwitchPopover";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
 import {
   formatRelativeOfflineAgo,
@@ -69,6 +85,10 @@ import {
   shouldShowDesktopThumbnail,
   type HostSessionScopeMap,
 } from "../utils/hostSessionScope";
+import {
+  hasSmartConnectRelayOrCloud,
+  resolveBookmarkConnectAction,
+} from "../utils/bookmarkConnectRouting";
 
 export interface DesktopSplitHomeProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -94,6 +114,7 @@ export interface DesktopSplitHomeProps {
     | "assist";
   onChangeSection: (sec: "devices" | "wall" | "stage" | "transfer" | "terminal") => void;
   transferSubView?: ReactNode;
+  cloudEnabled?: boolean;
   account: AccountSessionView | null;
   privateCloud: PrivateCloudStatusView | null;
   hosts: ConnectedHostView[];
@@ -107,6 +128,7 @@ export interface DesktopSplitHomeProps {
   desktopPermissions?: DesktopPermissionStatus | null;
   onRequestCapturePerm?: () => void;
   onOpenA11yWizard?: () => void;
+  onRequestWindowsAdmin?: () => void;
   wallCount: number;
   wallPinnedItems: PersistedWallItem[];
   searchQuery: string;
@@ -116,7 +138,7 @@ export interface DesktopSplitHomeProps {
   onScanLan: () => void;
   onRefreshSync: () => void;
   onOpenAddModal: () => void;
-  onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
+  onOpenAuthModal: (mode: "qr" | "login" | "register") => void;
   onOpenSettings: (
     section?: SettingsMenuSection | "announcements",
     opts?: { toggleIfActive?: boolean }
@@ -156,6 +178,7 @@ export interface DesktopSplitHomeProps {
   ) => void;
   onRefreshHostTargets: (hostId: string) => void;
   onDisconnectHost: (hostId: string) => void;
+  onHostPowerActionSent?: (hostId: string, action: "reboot" | "shutdown") => void;
   onToggleLocalHosting: (enable: boolean) => void;
   onDisconnectAllControllers: () => void;
   onUpdateHostPreferences?: (opts: {
@@ -164,7 +187,9 @@ export interface DesktopSplitHomeProps {
     closeToTray?: boolean;
     silentAutostart?: boolean;
     lanOnlyMode?: boolean;
+    lanAllowOverlayMesh?: boolean;
     guardBannerMode?: string;
+    mobileGuardOverlayMode?: string;
   }) => void;
   onShowToast: (msg: string) => void;
   pendingConnect?: {
@@ -176,23 +201,47 @@ export interface DesktopSplitHomeProps {
   onCancelPendingConnect?: () => void;
   onRemoveBookmark?: (hostId: string, addr: string, label: string) => void;
   onRemoveCloudDevice?: (deviceId: string, lanAddrs: string[], displayName: string) => void;
+  onUpdateHostEndpoints?: (
+    hostId: string,
+    addAddr?: string | null,
+    removeAddr?: string | null,
+    hostName?: string | null
+  ) => Promise<void> | void;
   localAvatar?: string;
   onOpenAvatarPicker?: () => void;
   hasWirelessSecondDisplayTarget?: boolean;
   onOpenWirelessSecondDisplay?: (preferredHostId?: string) => void;
-  onOpenPortMapping?: (deviceId?: string) => void;
+  onOpenPortMapping?: (
+    deviceId?: string,
+    options?: { autoConnectIfOnline?: boolean }
+  ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
   portMappingTotalActiveCount?: number;
+  sshFallbackByDevice?: Record<string, DeviceSshFallbackSummary>;
+  onOpenSshFallbackConfig?: (device: {
+    deviceId: string;
+    displayName: string;
+    defaultHostHint?: string;
+  }) => void;
+  onOpenSshFallbackTerminal?: (device: {
+    deviceId: string;
+    displayName: string;
+    osPlatform: string;
+  }) => void;
   effectiveSelfHostedRelayId?: string | null;
   selectedOfficialNodeId?: string | null;
   onWakeSuccess?: (deviceId: string) => void;
   onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
+  onReconnectWithEndpoint?: (deviceId: string, payload: EndpointSelectionPayload) => void;
   /** Host currently shown in the inline terminal section (highlights its sidebar device cell). */
   terminalHostId?: string | null;
   terminalTargetId?: string | null;
+  agentOnlyModeEnabled?: boolean;
+  onOpenSecuritySettings?: () => void;
 }
 
-type SidebarItem = WorkbenchDeviceItem;
+type SidebarItem = ActiveWorkbenchDeviceItem;
+type BookmarkWorkbenchItem = Extract<WorkbenchDeviceItem, { kind: "bookmark" }>;
 
 function detectPlatformKind(
   osPlatform: string,
@@ -232,6 +281,15 @@ function isVmEntry(targets: RemoteTargetSummary[], nodeKind?: string | null): bo
   );
 }
 
+function endpointScopeLabel(
+  t: (key: string) => string,
+  scope: SavedHostEndpointScope
+): string {
+  if (scope === "local_lan") return t("hosts.endpointScopeLan");
+  if (scope === "overlay_mesh") return t("hosts.endpointScopeOverlay");
+  return t("hosts.endpointScopeCustom");
+}
+
 function formatDurationShort(connectedAtMs: number, nowMs: number): string {
   const secs = Math.max(0, Math.floor((nowMs - connectedAtMs) / 1000));
   const mm = String(Math.floor(secs / 60)).padStart(2, "0");
@@ -266,6 +324,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     desktopPermissions = null,
     onRequestCapturePerm,
     onOpenA11yWizard,
+    onRequestWindowsAdmin,
     wallPinnedItems,
     searchQuery,
     setSearchQuery,
@@ -281,26 +340,35 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onOpenTransferForTarget,
     onOpenTerminalForTarget,
     onConnectCloudNode,
+    onConnectAddr,
     onConnectAssistInput,
     onControlTarget,
     onRefreshHostTargets,
     onDisconnectHost,
+    onHostPowerActionSent,
     onDisconnectAllControllers,
     onShowToast,
     pendingConnect = null,
     onCancelPendingConnect,
     onRemoveCloudDevice,
+    onUpdateHostEndpoints,
     hasWirelessSecondDisplayTarget = false,
     onOpenWirelessSecondDisplay,
     onOpenPortMapping,
     portMappingActiveCountByDevice,
     portMappingTotalActiveCount = 0,
+    sshFallbackByDevice,
+    onOpenSshFallbackConfig,
+    onOpenSshFallbackTerminal,
     effectiveSelfHostedRelayId = null,
     selectedOfficialNodeId = null,
     onWakeSuccess,
     onReconnectWithRouteMode,
+    onReconnectWithEndpoint,
     terminalHostId = null,
     terminalTargetId = null,
+    agentOnlyModeEnabled = false,
+    onOpenSecuritySettings,
   } = props;
 
   const [paneMode, setPaneMode] = useState<"device" | "manager" | "assist" | "toolbox">("device");
@@ -309,10 +377,14 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     rawTitle: string;
     draft: string;
   } | null>(null);
+  const [endpointDraft, setEndpointDraft] = useState("");
+  const [endpointBusy, setEndpointBusy] = useState(false);
   const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<{
     deviceId: string;
     lanAddrs: string[];
     displayName: string;
+    isBookmark?: boolean;
+    bookmarkAddr?: string;
   } | null>(null);
   const [deviceLayout, setDeviceLayout] = useState<"list" | "cards">("list");
   const [connectionSide, setConnectionSide] = useState("send");
@@ -329,6 +401,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   } = useCustomDeviceGroups();
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [macPermDismissed, setMacPermDismissed] = useState(false);
+  const [winAdminBannerDismissed, setWinAdminBannerDismissed] = useState(false);
   const [partnerIdInput, setPartnerIdInput] = useState("");
   const [partnerCodeInput, setPartnerCodeInput] = useState("");
   const [remoteApps, setRemoteApps] = useState<RemoteAppEntry[]>([]);
@@ -338,6 +411,11 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const apkPickerRef = useRef<HTMLInputElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    setEndpointDraft("");
+    setEndpointBusy(false);
+  }, [mgrRemarkModal?.deviceId]);
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -366,8 +444,65 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     [cloudNodes]
   );
 
+  const discoveredById = useMemo(() => {
+    const map = new Map<string, DiscoveredPeer>();
+    for (const peer of discovered) {
+      const hid = peer.beacon.host_id?.trim();
+      if (!hid) continue;
+      const existing = map.get(hid);
+      if (!existing || (existing.beacon.krp_port <= 0 && peer.beacon.krp_port > 0)) {
+        map.set(hid, peer);
+      }
+    }
+    return map;
+  }, [discovered]);
+
+  const bookmarksById = useMemo(
+    () => new Map(dedupeBookmarks(bookmarks).map((b) => [b.host_id, b])),
+    [bookmarks]
+  );
+
+  const resolveCustomDirectEndpoint = useCallback(
+    (deviceId: string): { addr: string; pin: string | null; requiresPin: boolean } | null => {
+      const bm = bookmarksById.get(deviceId);
+      if (!bm) return null;
+      const isDialableDirect = (raw: string | undefined | null) => {
+        const trimmed = (raw ?? "").trim();
+        return trimmed.length > 0 && !trimmed.toLowerCase().startsWith("peer:");
+      };
+      const candidate =
+        (bm.endpoints ?? []).find((ep) => isDialableDirect(ep.addr))?.addr.trim() ||
+        (isDialableDirect(bm.addr) ? bm.addr.trim() : "");
+      if (!candidate) return null;
+      return {
+        addr: candidate,
+        pin: bm.security_pin ?? null,
+        requiresPin: Boolean(bm.security_pin?.trim()),
+      };
+    },
+    [bookmarksById]
+  );
+
   const resolveRemovableDevice = useCallback(
-    (item: WorkbenchDeviceItem): { deviceId: string; lanAddrs: string[]; displayName: string } | null => {
+    (
+      item: WorkbenchDeviceItem
+    ): {
+      deviceId: string;
+      lanAddrs: string[];
+      displayName: string;
+      isBookmark?: boolean;
+      bookmarkAddr?: string;
+    } | null => {
+      if (item.kind === "bookmark") {
+        if (!props.onRemoveBookmark) return null;
+        return {
+          deviceId: item.bookmark.host_id,
+          lanAddrs: item.bookmark.addr ? [item.bookmark.addr] : [],
+          displayName: item.displayTitle,
+          isBookmark: true,
+          bookmarkAddr: item.bookmark.addr,
+        };
+      }
       if (!onRemoveCloudDevice) return null;
       if (item.kind === "cloud") {
         return {
@@ -386,7 +521,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       }
       return null;
     },
-    [cloudNodeMap, onRemoveCloudDevice]
+    [cloudNodeMap, onRemoveCloudDevice, props.onRemoveBookmark]
   );
 
   const sidebarItems = useMemo<SidebarItem[]>(() => {
@@ -486,53 +621,79 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       ) {
         continue;
       }
-      const vmHost = isVmEntry(n.targets, n.node_kind);
-      if (vmHost && n.targets.length > 0) {
-        for (const tg of n.targets) {
-          const devId = `${n.device_id}:${tg.id}`;
-          const meta = deviceMetaMap[devId] ?? deviceMetaMap[n.device_id];
-          const rawTitle = tg.name || n.display_name;
+      const lanPeer = discoveredById.get(n.device_id);
+      const lanPeerAddr = lanPeer?.addr.trim() ?? "";
+      const lanReachable = Boolean(!n.online && lanPeer && lanPeer.beacon.krp_port > 0);
+      const effectiveNode: MeshNodeSummary =
+        lanReachable && lanPeer
+          ? {
+              ...n,
+              online: true,
+              krp_port: n.krp_port > 0 ? n.krp_port : lanPeer.beacon.krp_port,
+              lan_addrs: lanPeerAddr
+                ? [lanPeerAddr, ...n.lan_addrs.filter((a) => a !== lanPeerAddr)]
+                : n.lan_addrs,
+            }
+          : n;
+      const vmHost = isVmEntry(effectiveNode.targets, effectiveNode.node_kind);
+      if (vmHost && effectiveNode.targets.length > 0) {
+        for (const tg of effectiveNode.targets) {
+          const devId = `${effectiveNode.device_id}:${tg.id}`;
+          const meta = deviceMetaMap[devId] ?? deviceMetaMap[effectiveNode.device_id];
+          const rawTitle = tg.name || effectiveNode.display_name;
           out.push({
-            key: `dev:${n.device_id}:${tg.id}`,
+            key: `dev:${effectiveNode.device_id}:${tg.id}`,
             deviceId: devId,
             group: "vm",
             kind: "cloud",
-            node: n,
+            node: effectiveNode,
             target: tg,
             platformKind: "vm",
             rawTitle,
             displayTitle: meta?.remark || rawTitle,
             remark: meta?.remark,
             favorite: Boolean(meta?.favorite),
-            online: n.online && (tg.status === "running" || tg.status === "online"),
+            online: effectiveNode.online && (tg.status === "running" || tg.status === "online"),
             hostDisabled: false,
-            lastSeenMs: n.last_seen_ms,
+            lastSeenMs: effectiveNode.last_seen_ms,
           });
         }
       } else {
-        const pKind = detectPlatformKind(n.os_platform, n.node_kind, vmHost, n.display_name);
-        const meta = deviceMetaMap[n.device_id];
+        const pKind = detectPlatformKind(
+          effectiveNode.os_platform,
+          effectiveNode.node_kind,
+          vmHost,
+          effectiveNode.display_name
+        );
+        const meta = deviceMetaMap[effectiveNode.device_id];
         out.push({
-          key: `dev:${n.device_id}:primary`,
-          deviceId: n.device_id,
+          key: `dev:${effectiveNode.device_id}:primary`,
+          deviceId: effectiveNode.device_id,
           group: vmHost ? "vm" : "my",
           kind: "cloud",
-          node: n,
-          target: n.targets[0] ?? null,
+          node: effectiveNode,
+          target: effectiveNode.targets[0] ?? null,
           platformKind: pKind,
-          rawTitle: n.display_name,
-          displayTitle: meta?.remark || n.display_name,
+          rawTitle: effectiveNode.display_name,
+          displayTitle: meta?.remark || effectiveNode.display_name,
           remark: meta?.remark,
           favorite: Boolean(meta?.favorite),
-          online: n.online,
-          hostDisabled: n.online && n.krp_port <= 0 && pKind !== "vm",
-          lastSeenMs: n.last_seen_ms,
+          online: effectiveNode.online,
+          hostDisabled: effectiveNode.online && effectiveNode.krp_port <= 0 && pKind !== "vm",
+          lastSeenMs: effectiveNode.last_seen_ms,
         });
       }
     }
 
-    return out;
-  }, [hosts, cloudNodes, selfDeviceId, account?.device_id, deviceMetaMap]);
+    return sortDevicesByPriority(out, (item) => ({
+      online: item.online,
+      hostDisabled: item.kind === "cloud" ? item.hostDisabled : false,
+      connected: item.kind === "connected",
+      favorite: item.favorite,
+      lastSeenMs: item.kind === "cloud" ? item.lastSeenMs : undefined,
+      title: item.displayTitle,
+    }));
+  }, [hosts, cloudNodes, discoveredById, selfDeviceId, account?.device_id, deviceMetaMap]);
 
   const filteredItems = useMemo(
     () =>
@@ -554,6 +715,103 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const myDevices = filteredItems.filter((i) => i.group === "my");
   const vmDevices = filteredItems.filter((i) => i.group === "vm");
 
+  const unconnectedBookmarks = useMemo(() => {
+    const connIds = new Set(hosts.filter((h) => h.connected).map((h) => h.host_id));
+    const cloudIds = new Set(cloudNodes.map((n) => n.device_id));
+    return dedupeBookmarks(bookmarks)
+      .filter(
+        (bm) =>
+          (!selfDeviceId || bm.host_id !== selfDeviceId) &&
+          !connIds.has(bm.host_id) &&
+          !cloudIds.has(bm.host_id)
+      )
+      .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
+  }, [bookmarks, hosts, cloudNodes, selfDeviceId]);
+
+  const bookmarkItems = useMemo<BookmarkWorkbenchItem[]>(() => {
+    return unconnectedBookmarks.map((bm) => {
+      const lanPeerRaw = discoveredById.get(bm.host_id);
+      const lanPeer = lanPeerRaw && lanPeerRaw.beacon.krp_port > 0 ? lanPeerRaw : undefined;
+      const lanPeerAddr = lanPeer ? lanPeer.addr.trim() : "";
+      const peerCode = extractBookmarkPeerCode(bm);
+      const selfHostedRelay = Boolean(
+        peerCode && privateCloud?.enabled && privateCloud.connection_state !== "degraded"
+      );
+      const canCloudPeer = Boolean(
+        peerCode && account?.signed_in && account?.cloud_online !== false
+      );
+      const overlayMesh = lanPeer
+        ? isOverlayMeshAddr(lanPeerAddr)
+        : isOverlayMeshAddr(bm.addr) ||
+          Boolean(
+            bm.endpoints?.some(
+              (ep) => ep.scope === "overlay_mesh" || isOverlayMeshAddr(ep.addr)
+            )
+          );
+      const hasRemoteDirect = Boolean(
+        (bm.addr.trim() && !bm.addr.trim().startsWith("peer:") && !isLanEndpointAddr(bm.addr)) ||
+          bm.endpoints?.some(
+            (ep) =>
+              ep.scope === "custom" ||
+              (!isLanEndpointAddr(ep.addr) && !isOverlayMeshAddr(ep.addr))
+          )
+      );
+      const online =
+        Boolean(lanPeer) || selfHostedRelay || canCloudPeer || overlayMesh || hasRemoteDirect;
+      const addressLabel = lanPeerAddr || formatBookmarkAddressLabel(bm);
+      const meta = deviceMetaMap[bm.host_id];
+      const displayTitle = meta?.remark?.trim() || bm.host_name;
+      return {
+        key: `bm:${bm.host_id}:${bm.addr}`,
+        deviceId: bm.host_id,
+        group: "my",
+        kind: "bookmark",
+        bookmark: bm,
+        lanPeer,
+        addressLabel,
+        selfHostedRelay,
+        overlayMesh,
+        platformKind: lanPeer
+          ? detectPlatformKind(lanPeer.beacon.platform, undefined, false, lanPeer.beacon.host_name)
+          : "android",
+        rawTitle: bm.host_name,
+        displayTitle,
+        remark: meta?.remark,
+        favorite: Boolean(meta?.favorite),
+        online,
+        lastSeenMs: bm.updated_at_ms,
+      };
+    });
+  }, [
+    unconnectedBookmarks,
+    discoveredById,
+    privateCloud?.enabled,
+    privateCloud?.connection_state,
+    account?.signed_in,
+    account?.cloud_online,
+    deviceMetaMap,
+  ]);
+
+  const filteredBookmarkItems = useMemo(
+    () =>
+      bookmarkItems.filter((item) => {
+        if (!q) return true;
+        return (
+          item.displayTitle.toLowerCase().includes(q) ||
+          item.rawTitle.toLowerCase().includes(q) ||
+          item.bookmark.addr.toLowerCase().includes(q) ||
+          (item.bookmark.peer_code ?? "").toLowerCase().includes(q) ||
+          item.addressLabel.toLowerCase().includes(q)
+        );
+      }),
+    [bookmarkItems, q]
+  );
+
+  const filteredManagerItems = useMemo<WorkbenchDeviceItem[]>(
+    () => [...filteredItems, ...filteredBookmarkItems],
+    [filteredItems, filteredBookmarkItems]
+  );
+
   const assignableDevices = useMemo<AssignableDeviceSummary[]>(() => {
     const seen = new Set<string>();
     const list: AssignableDeviceSummary[] = [];
@@ -564,8 +822,18 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         list.push({ id, name: item.displayTitle });
       }
     }
+    for (const item of bookmarkItems) {
+      if (!seen.has(item.deviceId)) {
+        seen.add(item.deviceId);
+        list.push({
+          id: item.deviceId,
+          name: item.displayTitle,
+          subtitle: item.addressLabel,
+        });
+      }
+    }
     return list;
-  }, [sidebarItems]);
+  }, [sidebarItems, bookmarkItems]);
 
   // Auto-select first available device so NowDevice is immediately populated,
   // while keeping the same device selected when its key transitions across connect/disconnect.
@@ -587,7 +855,11 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         return;
       }
     }
-    const preferred = sidebarItems.find((i) => i.group === "my") ?? sidebarItems[0];
+    const preferred =
+      sidebarItems.find((i) => i.group === "my" && i.online) ??
+      sidebarItems.find((i) => i.online) ??
+      sidebarItems.find((i) => i.group === "my") ??
+      sidebarItems[0];
     setSelectedItemKey(preferred.key);
   }, [sidebarItems, selectedItemKey]);
 
@@ -651,47 +923,34 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     );
   }, [discovered, hosts, selfDeviceId]);
 
-  const unconnectedBookmarks = useMemo(() => {
-    const connIds = new Set(hosts.filter((h) => h.connected).map((h) => h.host_id));
-    const cloudIds = new Set(cloudNodes.map((n) => n.device_id));
-    return dedupeBookmarks(bookmarks)
-      .filter(
-        (bm) =>
-          (!selfDeviceId || bm.host_id !== selfDeviceId) &&
-          !connIds.has(bm.host_id) &&
-          !cloudIds.has(bm.host_id)
-      )
-      .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
-  }, [bookmarks, hosts, cloudNodes, selfDeviceId]);
+  // (bookmarkItems & filteredBookmarkItems computed above alongside assignableDevices)
 
-  const filteredBookmarks = useMemo(
-    () =>
-      unconnectedBookmarks.filter((bm) => {
-        if (!q) return true;
-        const remark = deviceMetaMap[bm.host_id]?.remark ?? "";
-        const formatted = formatBookmarkAddressLabel(bm);
-        return (
-          remark.toLowerCase().includes(q) ||
-          bm.host_name.toLowerCase().includes(q) ||
-          bm.addr.toLowerCase().includes(q) ||
-          (bm.peer_code ?? "").toLowerCase().includes(q) ||
-          formatted.toLowerCase().includes(q)
-        );
-      }),
-    [unconnectedBookmarks, q, deviceMetaMap]
-  );
+  const smartConnectAvailable = hasSmartConnectRelayOrCloud({
+    privateCloudEnabled: privateCloud?.enabled,
+    privateCloudWsUrl: privateCloud?.ws_url,
+    accountSignedIn: account?.signed_in,
+    lanOnlyMode: agentHostStatus?.lan_only_mode,
+  });
 
   const connectSavedBookmark = useCallback(
     (bm: SavedHostBookmark) => {
       const displayName = deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
-      const peerCode = extractBookmarkPeerCode(bm);
-      if (peerCode && (bm.addr.startsWith("peer:") || !bm.addr.trim())) {
-        onConnectAssistInput(peerCode, bm.security_pin ?? "");
+      const lanPeer = discoveredById.get(bm.host_id);
+      const lanPeerAddr = lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
+      const action = resolveBookmarkConnectAction({
+        bookmark: bm,
+        lanPeerAddr,
+        lanRequiresPin: lanPeer?.beacon.requires_pin ?? false,
+        peerCode: extractBookmarkPeerCode(bm),
+        smartConnectAvailable,
+      });
+      if (action.mode === "peer") {
+        onConnectAssistInput(action.peerId, action.pin ?? "");
         return;
       }
-      props.onConnectAddr(displayName, bm.addr, false, bm.security_pin);
+      props.onConnectAddr(displayName, action.addr, action.requiresPin, action.pin);
     },
-    [deviceMetaMap, onConnectAssistInput, props]
+    [deviceMetaMap, discoveredById, onConnectAssistInput, props, smartConnectAvailable]
   );
 
   const handlePrimaryEnter = (
@@ -709,17 +968,26 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         onControlTarget(item.host.host_id, chosenTarget.id, "start");
         return;
       }
-      if (
-        chosenTarget.capabilities.node_kind === "linux_server" ||
-        chosenTarget.resolution[0] === 0
-      ) {
+      if (chosenTarget.capabilities.node_kind === "linux_server") {
         onOpenTerminalForTarget(item.host.host_id, chosenTarget.id);
         return;
       }
       onEnterVmControl(item.host.host_id, chosenTarget, viewOnly);
       return;
     }
-    if (!item.online || item.hostDisabled || connecting) return;
+    if (!item.online) {
+      const customEp = !item.hostDisabled && !connecting ? resolveCustomDirectEndpoint(item.deviceId) : null;
+      if (customEp) {
+        onConnectAddr(
+          item.displayTitle || item.rawTitle,
+          customEp.addr,
+          customEp.requiresPin,
+          customEp.pin
+        );
+      }
+      return;
+    }
+    if (item.hostDisabled || connecting) return;
     if (item.node.node_kind === "linux_server") {
       onEnterCloudTarget(
         item.node,
@@ -775,11 +1043,243 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const userTitle = account?.signed_in
     ? account.display_name || account.email || "KuKu"
     : privateCloud?.enabled
-    ? t("hosts.privateCloudHeaderLabel")
+    ? (privateCloud.node_name || t("hosts.privateCloudHeaderLabel"))
     : t("app.signInBtn");
 
   const connectForm = <HostForm t={t} peerId={partnerIdInput} changeId={setPartnerIdInput}
     code={partnerCodeInput} changeCode={setPartnerCodeInput} busy={connecting} connect={onConnectAssistInput} />;
+
+  const renderDeviceStatusSub = (item: (typeof myDevices)[number], isControlledSelf: boolean) => {
+    const offlineAgo = !item.online
+      ? formatRelativeOfflineAgo(item.lastSeenMs, nowTickMs, t)
+      : "";
+    return (
+      <div className="kr-pro-dev-cell-sub">
+        <span
+          className={`kr-pro-state-dot ${
+            isControlledSelf
+              ? "controlled"
+              : item.online
+              ? "online"
+              : "offline"
+          }`}
+        />
+        <span>
+          {isControlledSelf
+            ? `${t("proHome.statusOnline")} · ${
+                item.kind === "connected" &&
+                isTerminalOnlyConnected(item.host.host_id, hostSessionScopes)
+                  ? t("bento.terminalConnectedTag")
+                  : item.kind === "connected" &&
+                    isTransferOnlyConnected(item.host.host_id, hostSessionScopes)
+                  ? t("bento.transferConnectedTag")
+                  : t("bento.deviceConnectedTag")
+              }`
+            : item.kind === "cloud" && item.hostDisabled
+            ? t("proHome.statusNoHost")
+            : item.online
+            ? t("proHome.statusOnline")
+            : offlineAgo
+            ? `${t("proHome.statusOffline")} · ${offlineAgo}`
+            : t("proHome.statusOffline")}
+        </span>
+        {item.kind === "connected" ? (() => {
+          const chip = resolveHostTransportSummary(t, item.host, {
+            compact: true,
+          });
+          return (
+            <span
+              className={`kr-pro-transport-chip ${chip.tone}`}
+              style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
+            >
+              {chip.shortLabel}
+            </span>
+          );
+        })() : item.kind === "cloud" && item.online && (() => {
+          const peer = discoveredById.get(item.node.device_id);
+          const hasOverlay = peer
+            ? isOverlayMeshAddr(peer.addr)
+            : item.node.lan_addrs.length > 0 && item.node.lan_addrs.every((a) => isOverlayMeshAddr(a));
+          if (!hasOverlay) return null;
+          return (
+            <span
+              className="kr-pro-transport-chip p2p"
+              style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
+            >
+              {t("hosts.badgeOverlayShort")}
+            </span>
+          );
+        })()}
+      </div>
+    );
+  };
+
+  const sidebarItemSortMeta = (item: WorkbenchDeviceItem): DeviceSortMeta => ({
+    online: item.online,
+    hostDisabled: item.kind === "cloud" ? item.hostDisabled : false,
+    connected: item.kind === "connected",
+    favorite: item.favorite,
+    lastSeenMs: item.kind === "connected" ? undefined : item.lastSeenMs,
+    title: item.displayTitle,
+  });
+
+  const renderBookmarkSidebarRow = (
+    item: BookmarkWorkbenchItem,
+    keyPrefix: string,
+    badgeSize: number,
+    isOffline: boolean
+  ) => (
+    <Button
+      variant="ghost"
+      key={`${keyPrefix}${item.key}`}
+      type="button"
+      style={isOffline ? { opacity: 0.72 } : undefined}
+      className="kr-pro-dev-cell"
+      disabled={connecting}
+      onClick={() => {
+        onChangeSection("devices");
+        connectSavedBookmark(item.bookmark);
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setMgrRemarkModal({
+          deviceId: item.deviceId,
+          rawTitle: item.rawTitle,
+          draft: item.remark ?? "",
+        });
+      }}
+    >
+      <DeviceBadge
+        marker={item.lanPeer ? markerForDevice({ kind: "discovered", peer: item.lanPeer }) : "unknown"}
+        size={badgeSize}
+      />
+      <div className="kr-pro-dev-cell-meta">
+        <div
+          className="kr-pro-dev-cell-name"
+          style={{ display: "flex", alignItems: "center", gap: 4 }}
+        >
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {item.displayTitle}
+          </span>
+          {item.favorite && (
+            <span style={{ color: "#f59e0b", fontSize: 11, flexShrink: 0 }}>★</span>
+          )}
+        </div>
+        <div className="kr-pro-dev-cell-sub">
+          <span className={`kr-pro-state-dot ${item.online ? "online" : "offline"}`} />
+          <span className="truncate">
+            {item.lanPeer
+              ? item.addressLabel
+              : item.online
+              ? `${t("desk.deviceReady")} · ${item.addressLabel}`
+              : `${t("desk.offline")} · ${item.addressLabel}`}
+          </span>
+          {!item.lanPeer && item.selfHostedRelay && (
+            <span
+              className="kr-pro-transport-chip p2p"
+              style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
+            >
+              {t("hosts.badgeSelfRelayShort")}
+            </span>
+          )}
+          {item.overlayMesh && (
+            <span
+              className="kr-pro-transport-chip p2p"
+              style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
+            >
+              {t("hosts.badgeOverlayShort")}
+            </span>
+          )}
+        </div>
+      </div>
+    </Button>
+  );
+
+  const renderSidebarSubgroups = <T,>(
+    groupItems: readonly T[],
+    getMeta: (item: T) => DeviceSortMeta,
+    renderRow: (item: T, isOffline: boolean) => ReactNode
+  ) => {
+    const { online, offline } = partitionOnlineOffline(groupItems, getMeta);
+    return (
+      <>
+        {online.length > 0 && (
+          <>
+            <div className="flex items-center gap-1.5 px-2.5 pt-1 pb-0.5 text-[11px] font-semibold text-muted-foreground">
+              <span className="kr-pro-state-dot online" />
+              <span>{t("proHome.subgroupOnline", { count: online.length })}</span>
+            </div>
+            {online.map((item) => renderRow(item, false))}
+          </>
+        )}
+        {offline.length > 0 && (
+          <>
+            <div className="flex items-center gap-1.5 px-2.5 pt-1.5 pb-0.5 text-[11px] font-semibold text-muted-foreground">
+              <span className="kr-pro-state-dot offline" />
+              <span>{t("proHome.subgroupOffline", { count: offline.length })}</span>
+            </div>
+            {offline.map((item) => renderRow(item, true))}
+          </>
+        )}
+      </>
+    );
+  };
+
+  const renderMySidebarRow = (
+    item: SidebarItem,
+    keyPrefix: string,
+    badgeSize: number,
+    isOffline: boolean
+  ) => {
+    const selected =
+      (activeSection === "devices" &&
+        paneMode === "device" &&
+        selectedItem?.key === item.key) ||
+      isTerminalFocus(item);
+    const isControlledSelf = item.kind === "connected" && item.controlledBySelf;
+    return (
+      <Button
+        variant="ghost"
+        key={`${keyPrefix}${item.key}`}
+        type="button"
+        aria-current={selected ? "true" : undefined}
+        style={isOffline ? { opacity: 0.72 } : undefined}
+        className={`kr-pro-dev-cell${selected ? " selected" : ""}${
+          isControlledSelf ? " controlled" : ""
+        }`}
+        onClick={() => {
+          onChangeSection("devices");
+          setPaneMode("device");
+          setSelectedItemKey(item.key);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setMgrRemarkModal({
+            deviceId: item.deviceId,
+            rawTitle: item.rawTitle,
+            draft: item.remark ?? "",
+          });
+        }}
+        onDoubleClick={() => handlePrimaryEnter(item, false)}
+      >
+        <DeviceBadge marker={markerForDevice(item)} size={badgeSize} />
+        <div className="kr-pro-dev-cell-meta">
+          <div
+            className="kr-pro-dev-cell-name"
+            style={{ display: "flex", alignItems: "center", gap: 4 }}
+          >
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {item.displayTitle}
+            </span>
+            {item.favorite && (
+              <span style={{ color: "#f59e0b", fontSize: 11, flexShrink: 0 }}>★</span>
+            )}
+          </div>
+          {renderDeviceStatusSub(item, isControlledSelf)}
+        </div>
+      </Button>
+    );
+  };
 
   return (
     <div className="ku-workspace">
@@ -795,15 +1295,15 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         }}
       />
       <WorkspaceRail model={props} pane={paneMode} setPane={setPaneMode} userTitle={userTitle}>
-        {!(activeSection === "devices" && paneMode === "manager") && (sidebarItems.length > 0 || customGroups.length > 0 || unconnectedBookmarks.length > 0) && <>
+        {!agentOnlyModeEnabled && !(activeSection === "devices" && paneMode === "manager") && (sidebarItems.length > 0 || customGroups.length > 0 || unconnectedBookmarks.length > 0) && <>
           <div className="mx-4 my-1"><Separator /></div>
           <div className="relative mx-4 mt-4 mb-2">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input type="search" className="h-8 bg-background pl-8 text-[13px]" value={searchQuery}
+            <Input type="text" role="searchbox" className="h-8 bg-background pl-8 text-[13px] md:text-[13px]" value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)} aria-label={t("proHome.sidebarSearch")}
               placeholder={t("proHome.sidebarSearch")} />
           </div>
-          {q && !filteredItems.length && !filteredBookmarks.length && <p role="status" className="px-5 py-3 text-sm text-muted-foreground">{t("desk.noMatches")}</p>}
+          {q && !filteredItems.length && !filteredBookmarkItems.length && <p role="status" className="px-5 py-3 text-sm text-muted-foreground">{t("desk.noMatches")}</p>}
           <div className="kr-pro-sidebar-list">
             {/* Group 1: My Devices */}
             <div className="kr-pro-sec">
@@ -841,8 +1341,13 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               </div>
 
               {customGroups.map((grp) => {
-                const grpItems = filteredItems.filter((item) => {
-                  const devId = item.kind === "connected" ? item.host.host_id : item.node.device_id;
+                const grpItems = filteredManagerItems.filter((item) => {
+                  const devId =
+                    item.kind === "connected"
+                      ? item.host.host_id
+                      : item.kind === "cloud"
+                      ? item.node.device_id
+                      : item.deviceId;
                   return isDeviceInGroup(devId, grp.id);
                 });
                 const secKey = `custom_${grp.id}`;
@@ -860,39 +1365,11 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       </span>
                     </Button>
                     {!collapsedSec[secKey] &&
-                      grpItems.map((item) => {
-                        const selected =
-                          (activeSection === "devices" &&
-                            paneMode === "device" &&
-                            selectedItem?.key === item.key) ||
-                          isTerminalFocus(item);
-                        return (
-                          <Button variant="ghost"
-                            key={`${grp.id}:${item.key}`}
-                            type="button"
-                            aria-current={selected ? "true" : undefined} className={`kr-pro-dev-cell${selected ? " selected" : ""}`}
-                            onClick={() => {
-                              onChangeSection("devices");
-                              setPaneMode("device");
-                              setSelectedItemKey(item.key);
-                            }}
-                            onContextMenu={(e) => {
-                              e.preventDefault();
-                              setMgrRemarkModal({
-                                deviceId: item.deviceId,
-                                rawTitle: item.rawTitle,
-                                draft: item.remark ?? "",
-                              });
-                            }}
-                            onDoubleClick={() => handlePrimaryEnter(item, false)}
-                          >
-                            <DeviceBadge marker={markerForDevice(item)} size={30} />
-                            <div className="kr-pro-dev-cell-meta">
-                              <div className="kr-pro-dev-cell-name">{item.displayTitle}</div>
-                            </div>
-                          </Button>
-                        );
-                      })}
+                      renderSidebarSubgroups(grpItems, sidebarItemSortMeta, (item, isOffline) =>
+                        item.kind === "bookmark"
+                          ? renderBookmarkSidebarRow(item, `${grp.id}:`, 30, isOffline)
+                          : renderMySidebarRow(item, `${grp.id}:`, 30, isOffline)
+                      )}
                   </div>
                 );
               })}
@@ -912,98 +1389,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 )}
 
               {!collapsedSec.my &&
-                myDevices.map((item) => {
-                  const selected =
-                    (activeSection === "devices" &&
-                      paneMode === "device" &&
-                      selectedItem?.key === item.key) ||
-                    isTerminalFocus(item);
-                  const isControlledSelf = item.kind === "connected" && item.controlledBySelf;
-                  const offlineAgo = !item.online
-                    ? formatRelativeOfflineAgo(item.lastSeenMs, nowTickMs, t)
-                    : "";
-                  return (
-                    <Button variant="ghost"
-                      key={item.key}
-                      type="button"
-                      aria-current={selected ? "true" : undefined} className={`kr-pro-dev-cell${selected ? " selected" : ""}${
-                        isControlledSelf ? " controlled" : ""
-                      }`}
-                      onClick={() => {
-                        onChangeSection("devices");
-                        setPaneMode("device");
-                        setSelectedItemKey(item.key);
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setMgrRemarkModal({
-                          deviceId: item.deviceId,
-                          rawTitle: item.rawTitle,
-                          draft: item.remark ?? "",
-                        });
-                      }}
-                      onDoubleClick={() => handlePrimaryEnter(item, false)}
-                    >
-                      <DeviceBadge marker={markerForDevice(item)} size={32} />
-                      <div className="kr-pro-dev-cell-meta">
-                        <div
-                          className="kr-pro-dev-cell-name"
-                          style={{ display: "flex", alignItems: "center", gap: 4 }}
-                        >
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {item.displayTitle}
-                          </span>
-                          {item.favorite && (
-                            <span style={{ color: "#f59e0b", fontSize: 11, flexShrink: 0 }}>★</span>
-                          )}
-                        </div>
-                        <div className="kr-pro-dev-cell-sub">
-                          <span
-                            className={`kr-pro-state-dot ${
-                              isControlledSelf
-                                ? "controlled"
-                                : item.online
-                                ? "online"
-                                : "offline"
-                            }`}
-                          />
-                          <span>
-                            {isControlledSelf
-                              ? `${t("proHome.statusOnline")} · ${
-                                  item.kind === "connected" &&
-                                  isTerminalOnlyConnected(item.host.host_id, hostSessionScopes)
-                                    ? t("bento.terminalConnectedTag")
-                                    : item.kind === "connected" &&
-                                      isTransferOnlyConnected(item.host.host_id, hostSessionScopes)
-                                    ? t("bento.transferConnectedTag")
-                                    : t("bento.deviceConnectedTag")
-                                }`
-                              : item.kind === "cloud" && item.hostDisabled
-                              ? t("proHome.statusNoHost")
-                              : item.online
-                              ? t("proHome.statusOnline")
-                              : offlineAgo
-                              ? `${t("proHome.statusOffline")} · ${offlineAgo}`
-                              : t("proHome.statusOffline")}
-                          </span>
-                          {item.kind === "connected" && (() => {
-                            const chip = resolveHostTransportSummary(t, item.host, {
-                              compact: true,
-                            });
-                            return (
-                              <span
-                                className={`kr-pro-transport-chip ${chip.tone}`}
-                                style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
-                              >
-                                {chip.shortLabel}
-                              </span>
-                            );
-                          })()}
-                        </div>
-                      </div>
-                    </Button>
-                  );
-                })}
+                renderSidebarSubgroups(myDevices, sidebarItemSortMeta, (item, isOffline) =>
+                  renderMySidebarRow(item, "", 32, isOffline)
+                )}
             </div>
 
             {/* Group 2: Virtual Devices (KuKuVM) */}
@@ -1025,7 +1413,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 </div>
 
                 {!collapsedSec.vm &&
-                  vmDevices.map((item) => {
+                  renderSidebarSubgroups(vmDevices, sidebarItemSortMeta, (item, isOffline) => {
                     const selected =
                       (activeSection === "devices" &&
                         paneMode === "device" &&
@@ -1035,7 +1423,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       <Button variant="ghost"
                         key={item.key}
                         type="button"
-                        aria-current={selected ? "true" : undefined} className={`kr-pro-dev-cell${selected ? " selected" : ""}`}
+                        aria-current={selected ? "true" : undefined}
+                        style={isOffline ? { opacity: 0.72 } : undefined}
+                        className={`kr-pro-dev-cell${selected ? " selected" : ""}`}
                         onClick={() => {
                           onChangeSection("devices");
                           setPaneMode("device");
@@ -1085,7 +1475,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             )}
 
             {/* Group 3: Recent / Saved Bookmarks (Peer ID & direct saved hosts not in cloudNodes) */}
-            {filteredBookmarks.length > 0 && (
+            {filteredBookmarkItems.length > 0 && (
               <div className="kr-pro-sec">
                 <div className="kr-pro-sec-header">
                   <Button variant="ghost"
@@ -1097,34 +1487,17 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   >
                     <span>{collapsedSec.saved ? "▸" : "▾"}</span>
                     <span>
-                      {t("hosts.recentSavedTitle")} ({filteredBookmarks.length})
+                      {t("hosts.recentSavedTitle")} ({filteredBookmarkItems.length})
                     </span>
                   </Button>
                 </div>
 
                 {!collapsedSec.saved &&
-                  filteredBookmarks.map((bm) => {
-                    const displayBmName =
-                      deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
-                    const addrLabel = formatBookmarkAddressLabel(bm);
-                    return (
-                      <Button variant="ghost"
-                        key={`bm:${bm.host_id}:${bm.addr}`}
-                        type="button"
-                        className="kr-pro-dev-cell"
-                        disabled={connecting}
-                        onClick={() => connectSavedBookmark(bm)}
-                      >
-                        <DeviceBadge marker="unknown" size={32} />
-                        <div className="kr-pro-dev-cell-meta">
-                          <div className="kr-pro-dev-cell-name">{displayBmName}</div>
-                          <div className="kr-pro-dev-cell-sub">
-                            <span className="truncate">{addrLabel}</span>
-                          </div>
-                        </div>
-                      </Button>
-                    );
-                  })}
+                  renderSidebarSubgroups(
+                    filteredBookmarkItems,
+                    sidebarItemSortMeta,
+                    (item, isOffline) => renderBookmarkSidebarRow(item, "", 32, isOffline)
+                  )}
               </div>
             )}
 
@@ -1133,10 +1506,10 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       </WorkspaceRail>
       <div className="ku-canvas">
         <WorkspaceHeader model={props} pane={paneMode}
-          showAdd={activeSection === "devices" && paneMode === "device"}
-          showRefresh={activeSection === "devices" && (paneMode === "device" || paneMode === "manager")} />
+          showAdd={!agentOnlyModeEnabled && activeSection === "devices" && paneMode === "device"}
+          showRefresh={!agentOnlyModeEnabled && activeSection === "devices" && (paneMode === "device" || paneMode === "manager")} />
         <div className="kr-pro-split-body">
-          {(activeSection === "wall" || activeSection === "settings") && transferSubView ? transferSubView :
+          {(activeSection === "settings" || (!agentOnlyModeEnabled && activeSection === "wall")) && transferSubView ? transferSubView :
         <main className="kr-pro-content kr-scroll">
           {(() => {
             const macScreenGranted = Boolean(
@@ -1213,7 +1586,174 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               </div>
             );
           })()}
-          {(activeSection === "transfer" ||
+          {desktopPermissions?.platform === "windows" &&
+            desktopPermissions.supported &&
+            !desktopPermissions.is_elevated &&
+            Boolean(agentHostStatus?.listening) &&
+            !winAdminBannerDismissed &&
+            activeSection !== "transfer" &&
+            activeSection !== "apps" &&
+            activeSection !== "terminal" &&
+            !(paneMode === "assist" && connectionSide === "receive") && (
+              <div
+                role="alert"
+                className="mx-6 mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                    <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-500" />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="text-[13px] font-semibold">{t("kuku.winAdminBannerTitle")}</div>
+                      <p className="text-xs leading-relaxed text-muted-foreground">{t("kuku.winAdminBannerDesc")}</p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => {
+                        if (onRequestWindowsAdmin) onRequestWindowsAdmin();
+                        else onOpenSettings("security");
+                      }}
+                    >
+                      {t("kuku.winAdminBtn")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setWinAdminBannerDismissed(true)}
+                    >
+                      {t("macosPerm.laterBtn")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+          {agentOnlyModeEnabled ? (
+            <div className="mx-auto flex w-full max-w-xl flex-col gap-5 px-6 py-12">
+              {(agentHostStatus?.active_controllers?.length ?? 0) > 0 && (
+                <div className="kr-pro-controlling-card" style={{ width: "100%" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <span className="kr-pro-state-dot controlled" />
+                      <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                        {t("proHome.controllingBadge")} ·{" "}
+                        {t("proHome.controllingCountDesc", {
+                          count: agentHostStatus!.active_controllers!.length,
+                        })}
+                      </span>
+                    </div>
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      type="button"
+                      className="kr-btn danger"
+                      style={{ height: 30, fontSize: 12 }}
+                      onClick={onDisconnectAllControllers}
+                    >
+                      {t("proHome.controllingDisconnectAll")}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              <div
+                style={{
+                  borderRadius: 16,
+                  padding: "28px 24px",
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 18,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "flex-start", gap: 14 }}>
+                  <div
+                    style={{
+                      width: 44,
+                      height: 44,
+                      borderRadius: 12,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                      background: "rgba(245, 158, 11, 0.14)",
+                      border: "1px solid rgba(245, 158, 11, 0.35)",
+                      color: "#f59e0b",
+                    }}
+                  >
+                    <Lock className="size-5" aria-hidden="true" />
+                  </div>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 17, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("kuku.agentOnlyHomeTitle")}
+                    </div>
+                    <p style={{ marginTop: 6, fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+                      {t("kuku.agentOnlyHomeDesc")}
+                    </p>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    borderRadius: 12,
+                    padding: "14px 16px",
+                    background: "var(--bg-surface, var(--bg-base))",
+                    border: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    fontSize: 12.5,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("kuku.agentOnlyHomeLocalInfoTitle")}
+                    </span>
+                    <span className={`kr-badge ${agentHostStatus?.listening ? "online" : ""}`} style={{ fontSize: 11 }}>
+                      {agentHostStatus?.listening
+                        ? t("kuku.agentOnlyHomeHostingReady", { port: agentHostStatus.krp_port })
+                        : t("kuku.agentOnlyHomeHostingPaused")}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 14px", color: "var(--text-secondary)" }}>
+                    <span>{agentHostStatus?.host_name || account?.display_name || "—"}</span>
+                    {privateCloud?.peer_code && (
+                      <span style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace", color: "var(--text-strong)" }}>
+                        {t("desk.peerId")}: {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
+                      </span>
+                    )}
+                    {agentHostStatus?.dynamic_token_enabled && agentHostStatus?.dynamic_token && (
+                      <span style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace", color: "var(--accent-text)" }}>
+                        {t("proHome.assistDynCodeLabel")}: {agentHostStatus.dynamic_token}
+                      </span>
+                    )}
+                    {agentHostStatus?.has_custom_password && (
+                      <span>· {t("kuku.agentOnlyHomePwdProtected")}</span>
+                    )}
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10 }}>
+                  <Button
+                    type="button"
+                    size="default"
+                    onClick={() => {
+                      if (onOpenSecuritySettings) {
+                        onOpenSecuritySettings();
+                      } else {
+                        onOpenSettings("security");
+                      }
+                    }}
+                  >
+                    {t("kuku.agentOnlyHomeUnlockBtn")}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          ) : (activeSection === "transfer" ||
             activeSection === "apps" ||
             activeSection === "terminal") &&
           transferSubView ? (
@@ -1222,18 +1762,28 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             <WorkbenchDeviceManagerView
               layout={deviceLayout} setLayout={setDeviceLayout}
               t={t}
-              items={filteredItems}
+              items={filteredManagerItems}
+              discoveredPeers={discovered}
               searchQuery={searchQuery} setSearchQuery={setSearchQuery} loading={cloudNodesLoading}
               nowMs={nowTickMs}
+              customGroups={customGroups}
+              isDeviceInGroup={isDeviceInGroup}
+              onToggleDeviceInGroup={toggleDeviceInGroup}
               onSelectAndGoHome={(key) => {
                 setSelectedItemKey(key);
                 setPaneMode("device");
               }}
-              onPrimaryEnter={(item) => handlePrimaryEnter(item, false)}
+              onPrimaryEnter={(item) => {
+                if (item.kind === "bookmark") {
+                  connectSavedBookmark(item.bookmark);
+                  return;
+                }
+                handlePrimaryEnter(item, false);
+              }}
               onOpenTransfer={(item) => {
                 if (item.kind === "connected") {
                   onOpenTransferForTarget(item.host.host_id, item.target.id);
-                } else if (item.online && !item.hostDisabled) {
+                } else if (item.kind === "cloud" && item.online && !item.hostDisabled) {
                   onEnterCloudTarget(item.node, item.target?.id ?? "display-0", "transfer");
                 }
               }}
@@ -1243,6 +1793,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               onSetRemark={(deviceId, currentRemark, rawTitle) =>
                 setMgrRemarkModal({ deviceId, rawTitle, draft: currentRemark })
               }
+              onOpenPortMapping={onOpenPortMapping}
+              portMappingActiveCountByDevice={portMappingActiveCountByDevice}
               canDeleteDevice={(item) => Boolean(resolveRemovableDevice(item))}
               onRequestDeleteDevice={(item) => {
                 const target = resolveRemovableDevice(item);
@@ -1428,13 +1980,24 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       onPrimaryEnter={(item, viewOnly, preferredTarget) =>
                         handlePrimaryEnter(item, viewOnly, preferredTarget)
                       }
+                      customDirectAddr={
+                        selectedItem.kind === "cloud" && !selectedItem.online
+                          ? resolveCustomDirectEndpoint(selectedItem.deviceId)?.addr ?? null
+                          : null
+                      }
+                      onForceDirectConnect={(addr) => {
+                        const bm = bookmarksById.get(selectedItem.deviceId);
+                        onConnectAddr(
+                          selectedItem.displayTitle || selectedItem.rawTitle,
+                          addr,
+                          Boolean(bm?.security_pin?.trim()),
+                          bm?.security_pin ?? null
+                        );
+                      }}
                       onEnterDisplayTarget={(item, disp, viewOnly) => {
                         const vo = viewOnly ?? false;
                         if (item.kind === "connected") {
-                          if (
-                            disp.capabilities.node_kind === "linux_server" ||
-                            disp.resolution[0] === 0
-                          ) {
+                          if (disp.capabilities.node_kind === "linux_server") {
                             onOpenTerminalForTarget(item.host.host_id, disp.id);
                             return;
                           }
@@ -1478,6 +2041,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         }
                       }}
                       onDisconnectHost={onDisconnectHost}
+                      onHostPowerActionSent={onHostPowerActionSent}
                       onControlTarget={onControlTarget}
                       onInstallApkQuick={() => void handleInstallApkQuick()}
                       onLaunchAndroidApp={(hostId, target, pkg) => {
@@ -1524,8 +2088,12 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           ? cloudNodeMap.get(selectedItem.host.host_id) ?? null
                           : selectedItem.node
                       }
+                      bookmarks={bookmarks}
+                      discoveredPeers={discovered}
                       onWakeSuccess={onWakeSuccess}
                       onReconnectWithRouteMode={onReconnectWithRouteMode}
+                      onReconnectWithEndpoint={onReconnectWithEndpoint}
+                      onUpdateHostEndpoints={onUpdateHostEndpoints}
                     />
 
                   </div>
@@ -1642,46 +2210,103 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     <div className="kr-pro-device-toolbar">
                       {(isDesktop ||
                         (selectedItem.kind === "connected" &&
-                          Boolean(selectedItem.target.capabilities.terminal))) && (
-                        <Button variant="ghost" size="xs"
-                          type="button"
-                          className="kr-pro-tool-btn"
-                          disabled={
-                            connecting ||
-                            !selectedItem.online ||
-                            (selectedItem.kind === "cloud" && selectedItem.hostDisabled)
-                          }
-                          onClick={() => {
-                            if (selectedItem.kind === "connected") {
-                              onOpenTerminalForTarget(
-                                selectedItem.host.host_id,
-                                selectedItem.target.id
-                              );
-                            } else if (selectedItem.online && !selectedItem.hostDisabled) {
-                              onEnterCloudTarget(
-                                selectedItem.node,
-                                selectedItem.target?.id ?? "primary",
-                                "terminal"
-                              );
-                            }
-                          }}
-                        >
-                          <svg
-                            width="16"
-                            height="16"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="1.85"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                          >
-                            <polyline points="4 17 10 11 4 5" />
-                            <line x1="12" y1="19" x2="20" y2="19" />
-                          </svg>
-                          <span>{t("terminal.toolRemoteTerminal")}</span>
-                        </Button>
-                      )}
+                          Boolean(selectedItem.target.capabilities.terminal))) && (() => {
+                        const sshCfg = sshFallbackByDevice?.[selectedItem.deviceId];
+                        const canOpenOfflineSsh =
+                          (!selectedItem.online ||
+                            (selectedItem.kind === "cloud" && selectedItem.hostDisabled)) &&
+                          Boolean(sshCfg?.enabled && onOpenSshFallbackTerminal);
+                        const krpDisabled =
+                          connecting ||
+                          !selectedItem.online ||
+                          (selectedItem.kind === "cloud" && selectedItem.hostDisabled);
+                        return (
+                          <>
+                            <Button variant="ghost" size="xs"
+                              type="button"
+                              className="kr-pro-tool-btn"
+                              disabled={canOpenOfflineSsh ? false : krpDisabled}
+                              onClick={() => {
+                                if (canOpenOfflineSsh) {
+                                  onOpenSshFallbackTerminal?.({
+                                    deviceId: selectedItem.deviceId,
+                                    displayName: selectedItem.displayTitle,
+                                    osPlatform: osLabel,
+                                  });
+                                } else if (selectedItem.kind === "connected") {
+                                  onOpenTerminalForTarget(
+                                    selectedItem.host.host_id,
+                                    selectedItem.target.id
+                                  );
+                                } else if (selectedItem.online && !selectedItem.hostDisabled) {
+                                  onEnterCloudTarget(
+                                    selectedItem.node,
+                                    selectedItem.target?.id ?? "primary",
+                                    "terminal"
+                                  );
+                                }
+                              }}
+                            >
+                              <svg
+                                width="16"
+                                height="16"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="1.85"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              >
+                                <polyline points="4 17 10 11 4 5" />
+                                <line x1="12" y1="19" x2="20" y2="19" />
+                              </svg>
+                              <span>
+                                {canOpenOfflineSsh
+                                  ? t("sshFallback.openTerminalBtn")
+                                  : t("terminal.toolRemoteTerminal")}
+                              </span>
+                            </Button>
+                            {onOpenSshFallbackConfig && (
+                              <Button variant="ghost" size="xs"
+                                type="button"
+                                className={`kr-pro-tool-btn${sshCfg?.enabled ? " selected" : ""}`}
+                                onClick={() =>
+                                  onOpenSshFallbackConfig({
+                                    deviceId: selectedItem.deviceId,
+                                    displayName: selectedItem.displayTitle,
+                                    defaultHostHint:
+                                      selectedItem.kind === "connected"
+                                        ? selectedItem.host.addr
+                                        : selectedItem.node.lan_addrs?.[0] ||
+                                          selectedItem.node.wan_addrs?.[0] ||
+                                          "",
+                                  })
+                                }
+                              >
+                                <svg
+                                  width="16"
+                                  height="16"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="1.85"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                >
+                                  <rect x="3" y="4" width="18" height="16" rx="2" />
+                                  <polyline points="7 9 10 12 7 15" />
+                                  <line x1="12" y1="15" x2="17" y2="15" />
+                                </svg>
+                                <span>
+                                  {sshCfg?.enabled
+                                    ? `${t("sshFallback.configShortBtn")} · ✓`
+                                    : t("sshFallback.configShortBtn")}
+                                </span>
+                              </Button>
+                            )}
+                          </>
+                        );
+                      })()}
 
                       {isDesktop &&
                         onOpenWirelessSecondDisplay &&
@@ -1719,7 +2344,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           <Button variant="outline" size="xs"
                             type="button"
                             className={`kr-pro-tool-btn${deviceActiveCount > 0 ? " selected" : ""}`}
-                            onClick={() => onOpenPortMapping(devId)}
+                            onClick={() => onOpenPortMapping(devId, { autoConnectIfOnline: true })}
                           >
                             <svg
                               width="16"
@@ -1881,7 +2506,13 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
                       {(() => {
                         const removableSelected = resolveRemovableDevice(selectedItem);
-                        if (selectedItem.kind !== "connected" && !removableSelected) return null;
+                        if (
+                          selectedItem.kind !== "connected" &&
+                          !removableSelected &&
+                          !onUpdateHostEndpoints
+                        ) {
+                          return null;
+                        }
                         return (
                           <div ref={moreMenuRef} style={{ position: "relative", zIndex: 32 }}>
                             <Button variant="ghost" size="xs"
@@ -1898,6 +2529,22 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                 className="kr-pro-dropdown"
                                 style={{ right: 0, top: 40, minWidth: 176, zIndex: 50 }}
                               >
+                                {onUpdateHostEndpoints && (
+                                  <Button variant="ghost" size="xs"
+                                    type="button"
+                                    className="kr-pro-dropdown-item"
+                                    onClick={() => {
+                                      setMoreMenuOpen(false);
+                                      setMgrRemarkModal({
+                                        deviceId: selectedItem.deviceId,
+                                        rawTitle: selectedItem.rawTitle,
+                                        draft: selectedItem.remark ?? "",
+                                      });
+                                    }}
+                                  >
+                                    {t("hosts.endpointsManageBtn")}
+                                  </Button>
+                                )}
                                 {selectedItem.kind === "connected" && (
                                   <>
                                     <Button variant="ghost" size="xs"
@@ -2199,42 +2846,108 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               ) : (
                 <>
                   <FirstConnection t={t} form={connectForm}
-                    login={account?.signed_in ? undefined : () => onOpenAuthModal("qr")}
+                    login={CLOUD_COMPILED_IN && (props.cloudEnabled ?? true) && !account?.signed_in ? () => onOpenAuthModal("qr") : undefined}
                     receive={() => { setConnectionSide("receive"); setPaneMode("assist"); }} />
-                  {unconnectedBookmarks.length > 0 && (
+                  {bookmarkItems.length > 0 && (
                     <section className="mx-auto mt-6 w-full max-w-lg rounded-xl border bg-card/60 p-4">
                       <div className="mb-2 flex items-center justify-between">
                         <h3 className="text-xs font-semibold text-muted-foreground">
-                          {t("hosts.recentSavedTitle")} ({unconnectedBookmarks.length})
+                          {t("hosts.recentSavedTitle")} ({bookmarkItems.length})
                         </h3>
                       </div>
                       <div className="divide-y">
-                        {unconnectedBookmarks.map((bm) => {
-                          const displayBmName =
-                            deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
-                          const addrLabel = formatBookmarkAddressLabel(bm);
+                        {bookmarkItems.map((item) => {
+                          const bm = item.bookmark;
                           return (
                             <div
-                              key={`empty-bm:${bm.host_id}:${bm.addr}`}
+                              key={`empty-${item.key}`}
                               className="flex items-center gap-3 py-2.5 first:pt-1 last:pb-1"
                             >
-                              <DeviceBadge marker="unknown" size={28} />
+                              <DeviceBadge
+                                marker={item.lanPeer ? markerForDevice({ kind: "discovered", peer: item.lanPeer }) : "unknown"}
+                                size={28}
+                              />
                               <div className="min-w-0 flex-1">
-                                <div className="truncate text-sm font-medium">{displayBmName}</div>
+                                <div className="flex items-center gap-1.5">
+                                  <span className={`kr-pro-state-dot ${item.online ? "online" : "offline"}`} />
+                                  <span className="truncate text-sm font-medium">{item.displayTitle}</span>
+                                  {!item.lanPeer && item.selfHostedRelay && (
+                                    <span className="kr-pro-transport-chip p2p">
+                                      {t("hosts.badgeSelfRelayShort")}
+                                    </span>
+                                  )}
+                                  {item.overlayMesh && (
+                                    <span className="kr-pro-transport-chip p2p">
+                                      {t("hosts.badgeOverlayShort")}
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="truncate text-xs text-muted-foreground">
-                                  {addrLabel}
+                                  {!item.lanPeer && item.online ? `${t("desk.deviceReady")} · ` : ""}
+                                  {item.addressLabel}
                                   {bm.security_pin ? ` · ${t("proHome.assistFavHasPin")}` : ""}
                                 </div>
                               </div>
                               <Button
                                 type="button"
                                 size="sm"
-                                variant="outline"
+                                variant={item.online ? "default" : "outline"}
                                 disabled={connecting}
                                 onClick={() => connectSavedBookmark(bm)}
                               >
                                 {t("desk.connectNow")}
                               </Button>
+                              {sshFallbackByDevice?.[bm.host_id]?.enabled &&
+                                onOpenSshFallbackTerminal && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() =>
+                                      onOpenSshFallbackTerminal({
+                                        deviceId: bm.host_id,
+                                        displayName: item.displayTitle,
+                                        osPlatform: item.lanPeer?.beacon.platform || "linux",
+                                      })
+                                    }
+                                  >
+                                    {t("sshFallback.openTerminalBtn")}
+                                  </Button>
+                                )}
+                              {onOpenSshFallbackConfig && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() =>
+                                    onOpenSshFallbackConfig({
+                                      deviceId: bm.host_id,
+                                      displayName: item.displayTitle,
+                                      defaultHostHint: bm.addr || item.lanPeer?.addr || "",
+                                    })
+                                  }
+                                >
+                                  {sshFallbackByDevice?.[bm.host_id]?.enabled
+                                    ? `${t("sshFallback.configShortBtn")} · ✓`
+                                    : t("sshFallback.configShortBtn")}
+                                </Button>
+                              )}
+                              {onUpdateHostEndpoints && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() =>
+                                    setMgrRemarkModal({
+                                      deviceId: bm.host_id,
+                                      rawTitle: bm.host_name,
+                                      draft: item.remark ?? "",
+                                    })
+                                  }
+                                >
+                                  {t("hosts.manageAction")}
+                                </Button>
+                              )}
                               {props.onRemoveBookmark && (
                                 <Button
                                   type="button"
@@ -2242,7 +2955,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                   variant="ghost"
                                   aria-label={t("hosts.deleteAction")}
                                   onClick={() =>
-                                    props.onRemoveBookmark?.(bm.host_id, bm.addr, displayBmName)
+                                    props.onRemoveBookmark?.(bm.host_id, bm.addr, item.displayTitle)
                                   }
                                 >
                                   <Trash2 className="size-3.5 text-muted-foreground" />
@@ -2314,27 +3027,178 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         </div>
       )}
 
-      {mgrRemarkModal && <Dialog open onOpenChange={open=>{if(!open)setMgrRemarkModal(null)}}>
-        <DialogContent showCloseButton={false}>
-          <DialogHeader><DialogTitle>{t("bento.remarkModalTitle")}</DialogTitle>
-            <DialogDescription>{mgrRemarkModal.rawTitle}</DialogDescription></DialogHeader>
-          <form className="grid gap-5" onSubmit={e=>{
-            e.preventDefault();onSetDeviceRemark(mgrRemarkModal.deviceId,mgrRemarkModal.draft);setMgrRemarkModal(null);
-          }}>
-            <Input maxLength={48} autoFocus value={mgrRemarkModal.draft} aria-label={t("bento.remarkModalTitle")}
-              placeholder={t("bento.remarkPlaceholder")}
-              onChange={e=>setMgrRemarkModal({...mgrRemarkModal,draft:e.target.value})} />
-            <DialogFooter>
-              {(mgrRemarkModal.draft.trim() || deviceMetaMap[mgrRemarkModal.deviceId]?.remark) && <Button
-                type="button" variant="ghost" className="mr-auto"
-                onClick={()=>{ onSetDeviceRemark(mgrRemarkModal.deviceId,""); setMgrRemarkModal(null) }}>
-                {t("bento.remarkClearBtn")}</Button>}
-              <Button type="button" variant="outline" onClick={()=>setMgrRemarkModal(null)}>{t("bento.cancelBtn")}</Button>
-              <Button type="submit">{t("bento.saveBtn")}</Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>}
+      {mgrRemarkModal && (() => {
+        const matchedItem = sidebarItems.find((i) => i.deviceId === mgrRemarkModal.deviceId);
+        const endpointHostId = matchedItem
+          ? matchedItem.kind === "connected"
+            ? matchedItem.host.host_id
+            : matchedItem.node.device_id
+          : mgrRemarkModal.deviceId;
+        const matchedBookmark = bookmarksById.get(endpointHostId);
+        const resolvedEndpoints: SavedHostEndpoint[] =
+          matchedBookmark?.endpoints && matchedBookmark.endpoints.length > 0
+            ? matchedBookmark.endpoints
+            : matchedBookmark?.addr?.trim() && !matchedBookmark.addr.trim().startsWith("peer:")
+            ? [{ addr: matchedBookmark.addr.trim(), scope: inferEndpointScope(matchedBookmark.addr) }]
+            : [];
+        const endpointHostName = matchedItem?.rawTitle || mgrRemarkModal.rawTitle;
+        const submitAddEndpoint = () => {
+          if (!onUpdateHostEndpoints || endpointBusy) return;
+          const parsed = normalizeManualEndpointInput(endpointDraft);
+          if (!parsed.ok) {
+            if (parsed.reason === "invalid") {
+              onShowToast(t("hosts.endpointInvalid"));
+            }
+            return;
+          }
+          if (resolvedEndpoints.some((ep) => ep.addr.toLowerCase() === parsed.value.toLowerCase())) {
+            onShowToast(t("hosts.endpointDuplicate"));
+            return;
+          }
+          setEndpointBusy(true);
+          Promise.resolve(
+            onUpdateHostEndpoints(endpointHostId, parsed.value, null, endpointHostName)
+          )
+            .then(() => setEndpointDraft(""))
+            .catch(() => {})
+            .finally(() => setEndpointBusy(false));
+        };
+        return (
+          <Dialog open onOpenChange={open=>{if(!open)setMgrRemarkModal(null)}}>
+            <DialogContent showCloseButton={false}>
+              <DialogHeader><DialogTitle>{t("bento.remarkModalTitle")}</DialogTitle>
+                <DialogDescription>{mgrRemarkModal.rawTitle}</DialogDescription></DialogHeader>
+              <form className="grid gap-4" onSubmit={e=>{
+                e.preventDefault();onSetDeviceRemark(mgrRemarkModal.deviceId,mgrRemarkModal.draft);setMgrRemarkModal(null);
+              }}>
+                <Input maxLength={48} autoFocus value={mgrRemarkModal.draft} aria-label={t("bento.remarkModalTitle")}
+                  placeholder={t("bento.remarkPlaceholder")}
+                  onChange={e=>setMgrRemarkModal({...mgrRemarkModal,draft:e.target.value})} />
+                {onUpdateHostEndpoints && Boolean(endpointHostId) && (
+                  <div className="grid gap-2 border-t pt-3">
+                    <div className="text-xs font-semibold text-muted-foreground">
+                      {t("hosts.endpointsTitle")} ({resolvedEndpoints.length})
+                    </div>
+                    {resolvedEndpoints.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">{t("hosts.endpointsEmpty")}</p>
+                    ) : (
+                      <div className="grid max-h-36 gap-1.5 overflow-y-auto">
+                        {resolvedEndpoints.map((ep) => (
+                          <div
+                            key={ep.addr}
+                            className="flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5"
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <span className="truncate font-mono text-xs">{ep.addr}</span>
+                              <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+                                {endpointScopeLabel(t, ep.scope)}
+                              </Badge>
+                            </div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-6 shrink-0 px-2 text-[11px]"
+                              title={t("proHome.forceDirectConnectBtn")}
+                              onClick={() => {
+                                const bm = bookmarksById.get(endpointHostId);
+                                onConnectAddr(
+                                  mgrRemarkModal.rawTitle,
+                                  ep.addr,
+                                  Boolean(bm?.security_pin?.trim()),
+                                  bm?.security_pin ?? null
+                                );
+                                setMgrRemarkModal(null);
+                              }}
+                            >
+                              {t("desk.connectNow")}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              disabled={endpointBusy}
+                              aria-label={`${t("hosts.endpointRemoveBtn")} ${ep.addr}`}
+                              onClick={() => {
+                                if (endpointBusy) return;
+                                setEndpointBusy(true);
+                                Promise.resolve(onUpdateHostEndpoints(endpointHostId, null, ep.addr))
+                                  .catch(() => {})
+                                  .finally(() => setEndpointBusy(false));
+                              }}
+                            >
+                              <X className="size-3.5" aria-hidden="true" />
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex gap-2">
+                      <Input
+                        className="h-9 min-w-0 flex-1 font-mono text-xs"
+                        value={endpointDraft}
+                        disabled={endpointBusy}
+                        placeholder={t("hosts.endpointInputPlaceholder")}
+                        aria-label={t("hosts.endpointsTitle")}
+                        onChange={(e) => setEndpointDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            submitAddEndpoint();
+                          }
+                        }}
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-9 shrink-0"
+                        disabled={endpointBusy || !endpointDraft.trim()}
+                        onClick={submitAddEndpoint}
+                      >
+                        {t("hosts.endpointAddBtn")}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                <DialogFooter>
+                  {(mgrRemarkModal.draft.trim() || deviceMetaMap[mgrRemarkModal.deviceId]?.remark) && <Button
+                    type="button" variant="ghost" className="mr-auto"
+                    onClick={()=>{ onSetDeviceRemark(mgrRemarkModal.deviceId,""); setMgrRemarkModal(null) }}>
+                    {t("bento.remarkClearBtn")}</Button>}
+                  {onOpenSshFallbackConfig && Boolean(endpointHostId) && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => {
+                        const hint =
+                          matchedBookmark?.addr ||
+                          (matchedItem?.kind === "connected"
+                            ? matchedItem.host.addr
+                            : matchedItem?.node.lan_addrs?.[0] ||
+                              matchedItem?.node.wan_addrs?.[0] ||
+                              "");
+                        setMgrRemarkModal(null);
+                        onOpenSshFallbackConfig({
+                          deviceId: endpointHostId,
+                          displayName: endpointHostName,
+                          defaultHostHint: hint,
+                        });
+                      }}
+                    >
+                      {sshFallbackByDevice?.[endpointHostId]?.enabled
+                        ? `${t("sshFallback.configShortBtn")} · ✓`
+                        : t("sshFallback.configShortBtn")}
+                    </Button>
+                  )}
+                  <Button type="button" variant="outline" onClick={()=>setMgrRemarkModal(null)}>{t("bento.cancelBtn")}</Button>
+                  <Button type="submit">{t("bento.saveBtn")}</Button>
+                </DialogFooter>
+              </form>
+            </DialogContent>
+          </Dialog>
+        );
+      })()}
       {deleteConfirmTarget && <AlertDialog open onOpenChange={open=>{if(!open)setDeleteConfirmTarget(null)}}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -2346,7 +3210,11 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             <Button variant="destructive" onClick={()=>{
               const target=deleteConfirmTarget;
               setDeleteConfirmTarget(null);
-              onRemoveCloudDevice?.(target.deviceId,target.lanAddrs,target.displayName);
+              if (target.isBookmark) {
+                props.onRemoveBookmark?.(target.deviceId, target.bookmarkAddr ?? "", target.displayName);
+              } else {
+                onRemoveCloudDevice?.(target.deviceId,target.lanAddrs,target.displayName);
+              }
             }}>{t("hosts.confirmDeleteBtn")}</Button>
           </AlertDialogFooter>
         </AlertDialogContent>

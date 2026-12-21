@@ -2,15 +2,42 @@
 
 use std::sync::Arc;
 
-use cpui::{Color, IconName, Place, Rect, Side, Sizing, Ui};
-use kuku_proto::{MeshNodeSummary, NavActionCode, StreamQualityPreset, TransportPathKind};
-use kuku_remote::{DirectNetwork, DiscoveredPeer, SavedHostBookmark};
+#[cfg(feature = "cloud")]
+use cpui::Color;
+use cpui::{IconName, Place, Rect, Side, Sizing, Ui};
+#[cfg(feature = "cloud")]
+use kuku_proto::MeshNodeSummary;
+use kuku_proto::{NavActionCode, StreamQualityPreset, TransportPathKind};
+#[cfg(feature = "cloud")]
+use kuku_remote::DiscoveredPeer;
+use kuku_remote::{DirectNetwork, SavedHostBookmark};
 use kuku_remote_backend::ops;
 
 use crate::remote_session::{
     self, ALL_REMOTE_KEYS, CodecPref, REMOTE_SCREEN_TAG, ScaleMode,
 };
-use crate::state::{short_id, ConnectMode, DeviceFilter, Lang, LiteAppState, LiteMsg, Tab};
+#[cfg(feature = "cloud")]
+use crate::state::{DeviceFilter, Lang};
+use crate::state::{short_id, ConnectMode, LiteAppState, LiteMsg, Tab};
+
+pub(crate) const HUD_FPS_OPTIONS: [(u32, &str); 3] =
+    [(15u32, "15 FPS"), (30u32, "30 FPS"), (60u32, "60 FPS")];
+
+pub(crate) fn stream_quality_max_height_px(
+    preset: StreamQualityPreset,
+    data_saver: bool,
+) -> Option<u32> {
+    match preset {
+        StreamQualityPreset::Smooth => Some(720),
+        StreamQualityPreset::Balanced => Some(1080),
+        // `kuku-remote-lite` decodes H.264 strictly in software via single-threaded OpenH264:
+        // cap `Auto` at `1440p` (`1080p` under Data Saver) to prevent 4K/5K 100 Mbps CPU starvation
+        // on Win7 / Kylin ARM64 / UOS 20 while keeping 1080p/2K displays 1:1 native; `Ultra` and
+        // `Original` remain unscaled (`None`) when explicitly selected by the user.
+        StreamQualityPreset::Auto => Some(if data_saver { 1080 } else { 1440 }),
+        _ => data_saver.then_some(1080),
+    }
+}
 
 pub fn render_remote_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     if state.active_remote.is_some() {
@@ -44,6 +71,7 @@ fn matches_query(query: &str, fields: &[&str]) -> bool {
         .any(|f| f.to_ascii_lowercase().contains(&q_lower))
 }
 
+#[cfg(feature = "cloud")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceStatus {
     LocalSelf,
@@ -52,6 +80,7 @@ pub enum DeviceStatus {
     Offline,
 }
 
+#[cfg(feature = "cloud")]
 pub fn classify_mesh_device(
     node: &MeshNodeSummary,
     is_self: bool,
@@ -76,6 +105,7 @@ pub fn classify_mesh_device(
     (status, live_lan_addr)
 }
 
+#[cfg(feature = "cloud")]
 fn format_last_seen_ago(last_seen_ms: u64, lang: Lang) -> String {
     if last_seen_ms == 0 {
         return lang
@@ -110,6 +140,7 @@ fn format_last_seen_ago(last_seen_ms: u64, lang: Lang) -> String {
     }
 }
 
+#[cfg(feature = "cloud")]
 /// Reusable non-clipping Mesh / Private-Cloud device row with unmistakable Online vs Offline status.
 pub fn render_mesh_device_row(
     state: &mut LiteAppState,
@@ -214,6 +245,57 @@ pub fn render_mesh_device_row(
                         .disabled(true);
                 }
                 DeviceStatus::OnlineReady => {
+                    let route_override = state.device_route_overrides.get(&node.device_id).copied();
+                    let is_force_relay =
+                        route_override == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay);
+                    let pinned_addr = state.preferred_endpoints.get(&node.device_id).cloned();
+                    let candidates = state.collect_device_endpoints(&node, None);
+                    let default_port = if node.krp_port > 0 {
+                        node.krp_port
+                    } else {
+                        kuku_proto::DEFAULT_KRP_PORT
+                    };
+                    let route_btn_label = if is_force_relay {
+                        lang.pick("中继", "Relay").to_owned()
+                    } else if let Some(ref p) = pinned_addr {
+                        p.strip_suffix(&format!(":{default_port}"))
+                            .unwrap_or(p.as_str())
+                            .to_owned()
+                    } else {
+                        lang.pick("线路", "Route").to_owned()
+                    };
+                    let route_btn = ui
+                        .button(&route_btn_label)
+                        .icon(IconName::Globe)
+                        .outline()
+                        .small()
+                        .tooltip(lang.pick(
+                            "探测并切换连接 IP / 线路（默认自动探测最优）",
+                            "Probe & switch connection IP / route (Auto optimal by default)",
+                        ))
+                        .response();
+                    if route_btn.clicked() && !candidates.is_empty() {
+                        let addrs = candidates.iter().map(|c| c.addr.clone()).collect();
+                        state.probe_device_endpoints(node.device_id.clone(), addrs, default_port);
+                    }
+                    let probing = state.endpoint_probing.contains(&node.device_id);
+                    let probe_results = state.endpoint_probes.get(&node.device_id).cloned().unwrap_or_default();
+                    let _ = ui.popover(&route_btn).w(330).children(|ui| {
+                        render_endpoint_popover_body(
+                            state,
+                            &node,
+                            &candidates,
+                            &probe_results,
+                            probing,
+                            default_port,
+                            pinned_addr.as_deref(),
+                            is_force_relay,
+                            false,
+                            None,
+                            ui,
+                        );
+                    });
+
                     if ui
                         .button(lang.pick("连接控制", "Connect"))
                         .icon(IconName::Play)
@@ -292,6 +374,7 @@ pub fn render_mesh_device_row(
 }
 
 /// Renders a list of mesh devices partitioned cleanly into Online and Offline groups.
+#[cfg(feature = "cloud")]
 pub fn render_grouped_mesh_devices(
     state: &mut LiteAppState,
     ui: &mut Ui<'_>,
@@ -351,19 +434,27 @@ pub fn render_grouped_mesh_devices(
     }
 }
 
+#[cfg(feature = "cloud")]
 fn render_quick_relay_bar(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
     let theme = ui.theme();
     let probing = state.is_busy("relay_probe");
     let effective_sh_id = state.effective_self_hosted_relay_id();
-    let has_sh_or_private =
-        !state.self_hosted_relays.is_empty() || state.private_cloud.enabled;
+    let has_sh_or_private = !state.self_hosted_relays.is_empty();
 
+    #[cfg(feature = "cloud")]
     let mut opts: Vec<(String, String)> = vec![(
         "official:".to_owned(),
         lang.pick("官方中继 · 自动选优", "Official · Auto Best")
             .to_owned(),
     )];
+    #[cfg(not(feature = "cloud"))]
+    let mut opts: Vec<(String, String)> = vec![(
+        "official:".to_owned(),
+        lang.pick("自动选择自建/直连", "Auto (Self-Hosted / Direct)")
+            .to_owned(),
+    )];
+    #[cfg(feature = "cloud")]
     for node in &state.official_relays {
         let rtt_txt = match state.relay_rtts.get(&node.node_id) {
             Some(Some(ms)) => format!(" · {ms} ms"),
@@ -389,17 +480,6 @@ fn render_quick_relay_bar(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         opts.push((
             format!("sh:{}", sh.id),
             format!("{}: {}{rtt_txt}", lang.pick("自建", "Self-Hosted"), sh.name),
-        ));
-    }
-    if state.private_cloud.enabled {
-        let rtt_txt = match state.relay_rtts.get("private-cloud") {
-            Some(Some(ms)) => format!(" · {ms} ms"),
-            Some(None) => format!(" · {}", lang.pick("超时", "Timeout")),
-            None => String::new(),
-        };
-        opts.push((
-            "sh:private-cloud".to_owned(),
-            format!("{}{rtt_txt}", lang.pick("私有云节点", "Private Cloud")),
         ));
     }
 
@@ -487,6 +567,165 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let theme = ui.theme();
 
     ui.column().w_fill().gap(14).children(|ui| {
+        // Inline Failure / Timeout Switch-IP Retry Card (Option 1a)
+        if let Some(ctx) = state.failed_connect_ctx.clone() {
+            let candidates = state.collect_device_endpoints(&ctx.node, None);
+            let default_port = if ctx.node.krp_port > 0 {
+                ctx.node.krp_port
+            } else {
+                kuku_proto::DEFAULT_KRP_PORT
+            };
+            let probing = state.endpoint_probing.contains(&ctx.node.device_id);
+            let probes = state
+                .endpoint_probes
+                .get(&ctx.node.device_id)
+                .cloned()
+                .unwrap_or_default();
+            let mut dismiss = false;
+            ui.card().w_fill().children(|ui| {
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Warning)
+                            .size(18)
+                            .text_color(Color::hex(0xf59e0b));
+                        ui.heading(if ctx.failed_pinned_addr.is_some() {
+                            if lang == Lang::Zh {
+                                format!("指定地址连接「{}」失败", ctx.node.display_name)
+                            } else {
+                                format!("Pinned address failed for {}", ctx.node.display_name)
+                            }
+                        } else if lang == Lang::Zh {
+                            format!("连接「{}」失败 — 换条线路试试", ctx.node.display_name)
+                        } else {
+                            format!("Failed to connect to {} — Try another route", ctx.node.display_name)
+                        });
+                        ui.spacer();
+                        if ui
+                            .button(lang.pick("测速", "Probe"))
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .small()
+                            .loading(probing)
+                            .clicked()
+                        {
+                            let addrs = candidates.iter().map(|c| c.addr.clone()).collect();
+                            state.probe_device_endpoints(
+                                ctx.node.device_id.clone(),
+                                addrs,
+                                default_port,
+                            );
+                        }
+                        if ui
+                            .button(lang.pick("关闭", "Dismiss"))
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                    ui.text(&ctx.error).text_sm().muted();
+                    ui.row().w_fill().gap(6).flex_wrap().items_center().children(|ui| {
+                        if ctx.failed_pinned_addr.is_some() {
+                            if ui
+                                .button(lang.pick(
+                                    "一键切回自动探测最优并重试",
+                                    "Switch back to Auto Optimal & Retry",
+                                ))
+                                .icon(IconName::Refresh)
+                                .primary()
+                                .small()
+                                .disabled(connecting)
+                                .clicked()
+                            {
+                                state.set_preferred_endpoint(&ctx.node.device_id, None);
+                                state.set_device_route_override(&ctx.node.device_id, None);
+                                state.failed_connect_ctx = None;
+                                state.connect_mesh_node_with_options(
+                                    ctx.node.clone(),
+                                    Some(None),
+                                    Some(None),
+                                );
+                            }
+                        } else if ui
+                            .button(lang.pick("自动探测重试", "Retry Auto Optimal"))
+                            .primary()
+                            .small()
+                            .disabled(connecting)
+                            .clicked()
+                        {
+                            state.failed_connect_ctx = None;
+                            state.connect_mesh_node_with_options(
+                                ctx.node.clone(),
+                                Some(None),
+                                Some(None),
+                            );
+                        }
+
+                        if ui
+                            .button(lang.pick("强制中继重试", "Retry via Relay"))
+                            .outline()
+                            .small()
+                            .disabled(connecting)
+                            .clicked()
+                        {
+                            state.failed_connect_ctx = None;
+                            state.connect_mesh_node_with_options(
+                                ctx.node.clone(),
+                                Some(Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay)),
+                                Some(None),
+                            );
+                        }
+                    });
+                    if !candidates.is_empty() {
+                        ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                            for cand in &candidates {
+                                let probe = probes
+                                    .iter()
+                                    .find(|p| p.addr.eq_ignore_ascii_case(&cand.addr));
+                                let rtt_suffix = if probing && probe.is_none() {
+                                    " …".to_owned()
+                                } else if let Some(p) = probe {
+                                    if p.reachable {
+                                        format!(" · {}ms", p.rtt_ms.unwrap_or(1))
+                                    } else {
+                                        lang.pick(" · 超时", " · timeout").to_owned()
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                let label = format!(
+                                    "[{}] {}{}",
+                                    cand.kind_label, cand.display_addr, rtt_suffix
+                                );
+                                if ui
+                                    .button(&label)
+                                    .outline()
+                                    .small()
+                                    .disabled(connecting)
+                                    .clicked()
+                                {
+                                    state.failed_connect_ctx = None;
+                                    state.connect_mesh_node_with_options(
+                                        ctx.node.clone(),
+                                        Some(Some(
+                                            kuku_remote::p2p_config::ConnectionRouteMode::P2pFirst,
+                                        )),
+                                        Some(Some(cand.addr.clone())),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+            if dismiss {
+                state.failed_connect_ctx = None;
+            }
+        }
+
         // Card 1: Quick Remote Connect (Direct IP:Port or Self-Hosted Relay Peer Code)
         ui.card().w_fill().children(|ui| {
             ui.column().w_fill().gap(10).children(|ui| {
@@ -499,7 +738,7 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .children(|g| {
                             g.item(ConnectMode::Direct, lang.pick("IP 直连", "Direct IP"))
                                 .icon(IconName::Link);
-                            g.item(ConnectMode::Relay, lang.pick("中继识别码", "Relay Code"))
+                            g.item(ConnectMode::Relay, lang.pick("对方识别码", "Peer ID"))
                                 .icon(IconName::Globe);
                         });
                 });
@@ -509,7 +748,10 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.text_input(&mut state.direct_addr_input)
                                 .icon(IconName::Link)
-                                .placeholder("192.168.1.100:19850")
+                                .placeholder(lang.pick(
+                                    "192.168.1.100:19850 或 9位识别码 / kcremote-*",
+                                    "192.168.1.100:19850 or Peer ID",
+                                ))
                                 .w_fill();
                             ui.text_input(&mut state.direct_pin_input)
                                 .placeholder(lang.pick("安全码 (可选)", "PIN (opt)"))
@@ -524,8 +766,44 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 .clicked()
                                 && !connecting
                             {
-                                let addr = state.direct_addr_input.clone();
-                                state.connect_direct_addr(addr, None);
+                                let addr = state.direct_addr_input.trim().to_owned();
+                                if !is_demo && remote_session::is_quick_connect_peer_input(&addr) {
+                                    let pin = (!state.direct_pin_input.trim().is_empty())
+                                        .then(|| state.direct_pin_input.trim().to_owned());
+                                    let preferred_official = (!state
+                                        .preferred_official_relay_id
+                                        .trim()
+                                        .is_empty())
+                                    .then(|| {
+                                        state.preferred_official_relay_id.trim().to_owned()
+                                    });
+                                    let b = Arc::clone(&backend);
+                                    let ui_port = Arc::clone(&state.ui_port);
+                                    let tx = state.tx.clone();
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Info,
+                                        "lite.remote",
+                                        &format!(
+                                            "quick_connect routed to peer_id target={addr}"
+                                        ),
+                                    );
+                                    state.busy_flags.insert("remote_connect", true);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::RemoteConnected(
+                                            remote_session::connect_quick_peer_id(
+                                                addr,
+                                                pin,
+                                                preferred_official,
+                                                b,
+                                                ui_port,
+                                                tx,
+                                            )
+                                            .await,
+                                        )
+                                    });
+                                } else {
+                                    state.connect_direct_addr(addr, None);
+                                }
                             }
                             if ui
                                 .button(lang.pick("收藏", "Save"))
@@ -539,13 +817,32 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 if !addr.is_empty() {
                                     let pin = (!state.direct_pin_input.trim().is_empty())
                                         .then(|| state.direct_pin_input.trim().to_owned());
-                                    if !state.bookmarks.iter().any(|b| b.addr == addr) {
+                                    let (bm_host_id, bm_addr, bm_peer_code) =
+                                        if remote_session::is_quick_connect_peer_input(&addr) {
+                                            let is_hid =
+                                                remote_session::is_kcremote_host_id(&addr);
+                                            let code = if is_hid {
+                                                kuku_proto::derive_peer_code(&addr)
+                                            } else {
+                                                kuku_proto::normalize_peer_code(&addr)
+                                            };
+                                            let hid = if is_hid {
+                                                addr.clone()
+                                            } else {
+                                                format!("peer-{code}")
+                                            };
+                                            (hid, format!("peer:{addr}"), Some(code))
+                                        } else {
+                                            (format!("direct-{addr}"), addr.clone(), None)
+                                        };
+                                    if !state.bookmarks.iter().any(|b| b.addr == bm_addr) {
                                         let bm = SavedHostBookmark {
-                                            host_id: format!("direct-{addr}"),
+                                            host_id: bm_host_id,
                                             host_name: addr.clone(),
-                                            addr,
+                                            addr: bm_addr,
                                             security_pin: pin,
                                             host_identity_pubkey_hex: None,
+                                            peer_code: bm_peer_code,
                                             ..Default::default()
                                         };
                                         match ops::upsert_bookmark(bm, &backend) {
@@ -564,84 +861,82 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         });
                     }
                     ConnectMode::Relay => {
-                        let mut relays = state.self_hosted_relays.clone();
-                        if state.private_cloud.enabled
-                            && !state.private_cloud.ws_url.trim().is_empty()
-                            && !relays.iter().any(|r| r.id == "private-cloud")
-                            && let Some(cfg) = backend
-                                .standby_sh_config
-                                .read()
-                                .ok()
-                                .and_then(|g| g.clone())
-                        {
-                            relays.push(kuku_remote_backend::ops::standby_cfg_to_relay_node(cfg));
+                        let relays = state.self_hosted_relays.clone();
+                        let mut relay_opts: Vec<(usize, String)> = vec![(
+                            0,
+                            lang.pick("官方云端 / 自动寻址", "Official Cloud / Auto")
+                                .to_owned(),
+                        )];
+                        for (i, r) in relays.iter().enumerate() {
+                            relay_opts.push((i + 1, format!("{} ({})", r.name, r.ws_url)));
                         }
-                        if relays.is_empty() {
-                            ui.row()
-                                .w_fill()
-                                .p(10)
-                                .gap(10)
-                                .items_center()
-                                .bg_muted()
-                                .rounded_md()
-                                .children(|ui| {
-                                    ui.text(lang.pick(
-                                        "尚未配置自建中继或私有云节点，请先在「中继与网络」添加节点或导入分享码。",
-                                        "No self-hosted relays or private cloud configured yet. Add one in Relays & Network.",
-                                    ))
-                                    .text_sm()
-                                    .muted();
-                                    ui.spacer();
-                                    if ui
-                                        .button(lang.pick("去配置中继", "Configure Relays"))
-                                        .outline()
-                                        .small()
-                                        .clicked()
-                                    {
-                                        state.tab = Tab::Relay;
-                                    }
-                                });
-                        } else {
-                            if state.selected_relay_idx >= relays.len() {
-                                state.selected_relay_idx = 0;
-                            }
-                            let relay_opts: Vec<(usize, String)> = relays
-                                .iter()
-                                .enumerate()
-                                .map(|(i, r)| (i, format!("{} ({})", r.name, r.ws_url)))
-                                .collect();
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                ui.select(&mut state.selected_relay_idx, &relay_opts);
-                                ui.text_input(&mut state.peer_code_input)
-                                    .placeholder(lang.pick("输入 9 位识别码 / 房间号", "Peer code"))
-                                    .w_fill();
-                                ui.text_input(&mut state.direct_pin_input)
-                                    .placeholder(lang.pick("安全码 (可选)", "PIN (opt)"))
-                                    .password()
-                                    .revealable()
-                                    .w(150);
-                                if ui
-                                    .button(lang.pick("中继连接", "Connect"))
-                                    .icon(IconName::Play)
-                                    .primary()
-                                    .loading(connecting)
-                                    .clicked()
-                                    && !connecting
-                                {
-                                    let relay = relays[state.selected_relay_idx].clone();
-                                    let code = state.peer_code_input.clone();
-                                    let pin = (!state.direct_pin_input.trim().is_empty())
-                                        .then(|| state.direct_pin_input.clone());
-                                    let b = Arc::clone(&backend);
-                                    let ui_port = Arc::clone(&state.ui_port);
-                                    let tx = state.tx.clone();
+                        if state.selected_relay_idx >= relay_opts.len() {
+                            state.selected_relay_idx = 0;
+                        }
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.select(&mut state.selected_relay_idx, &relay_opts);
+                            ui.text_input(&mut state.peer_code_input)
+                                .placeholder(lang.pick(
+                                    "输入 9 位识别码 / kcremote-*",
+                                    "9-digit Peer ID / kcremote-*",
+                                ))
+                                .w_fill();
+                            ui.text_input(&mut state.direct_pin_input)
+                                .placeholder(lang.pick("安全码 (可选)", "PIN (opt)"))
+                                .password()
+                                .revealable()
+                                .w(150);
+                            if ui
+                                .button(lang.pick("连接控制", "Connect"))
+                                .icon(IconName::Play)
+                                .primary()
+                                .loading(connecting)
+                                .clicked()
+                                && !connecting
+                            {
+                                let code = state.peer_code_input.trim().to_owned();
+                                let pin = (!state.direct_pin_input.trim().is_empty())
+                                    .then(|| state.direct_pin_input.trim().to_owned());
+                                let b = Arc::clone(&backend);
+                                let ui_port = Arc::clone(&state.ui_port);
+                                let tx = state.tx.clone();
+                                if state.selected_relay_idx == 0 {
+                                    let preferred_official = (!state
+                                        .preferred_official_relay_id
+                                        .trim()
+                                        .is_empty())
+                                    .then(|| {
+                                        state.preferred_official_relay_id.trim().to_owned()
+                                    });
                                     kuku_proto::record_diag(
                                         kuku_proto::DiagLevel::Info,
                                         "lite.remote",
                                         &format!(
-                                            "connect_self_hosted_peer start relay={} code={}",
+                                            "connect_quick_peer_id start target={code}"
+                                        ),
+                                    );
+                                    state.busy_flags.insert("remote_connect", true);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::RemoteConnected(
+                                            remote_session::connect_quick_peer_id(
+                                                code,
+                                                pin,
+                                                preferred_official,
+                                                b,
+                                                ui_port,
+                                                tx,
+                                            )
+                                            .await,
+                                        )
+                                    });
+                                } else {
+                                    let relay = relays[state.selected_relay_idx - 1].clone();
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Info,
+                                        "lite.remote",
+                                        &format!(
+                                            "connect_self_hosted_peer start relay={} code={code}",
                                             relay.name,
-                                            code.trim()
                                         ),
                                     );
                                     state.busy_flags.insert("remote_connect", true);
@@ -654,7 +949,49 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         )
                                     });
                                 }
-                            });
+                            }
+                        });
+                        if relays.is_empty() && !state.account.signed_in {
+                            ui.row()
+                                .w_fill()
+                                .px(10)
+                                .py(6)
+                                .gap(8)
+                                .items_center()
+                                .bg_muted()
+                                .rounded_md()
+                                .children(|ui| {
+                                    ui.column().w_fill().min_w(0).children(|ui| {
+                                        #[cfg(feature = "cloud")]
+                                        let hint = lang.pick(
+                                            "未登录官方账号时仅可搜索局域网识别码；登录账号或配置自建中继后可跨网连接。",
+                                            "Signed out: Peer ID lookup falls back to LAN only. Sign in or add a self-hosted relay for WAN access.",
+                                        );
+                                        #[cfg(not(feature = "cloud"))]
+                                        let hint = lang.pick(
+                                            "尚未配置自建中继：识别码连接当前仅搜索局域网主机，添加自建中继后可跨网连接。",
+                                            "No self-hosted relay configured: Peer ID lookup searches LAN only. Add a self-hosted relay for WAN access.",
+                                        );
+                                        ui.text(hint).text_sm().muted().truncate();
+                                    });
+                                    #[cfg(feature = "cloud")]
+                                    if ui
+                                        .button(lang.pick("去登录", "Sign In"))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        state.tab = Tab::Account;
+                                    }
+                                    if ui
+                                        .button(lang.pick("配置中继", "Relays"))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        state.tab = Tab::Relay;
+                                    }
+                                });
                         }
                     }
                 }
@@ -671,6 +1008,7 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     "Filter devices by name, OS, IP, or ID...",
                 ))
                 .w_fill();
+            #[cfg(feature = "cloud")]
             ui.segmented(&mut state.device_filter)
                 .small()
                 .children(|g| {
@@ -679,147 +1017,145 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 });
         });
 
-        // Card 2: Account & Private Cloud Devices
-        let mut cloud_devices = state.mesh_nodes.clone();
-        for p in &state.private_cloud_peers {
-            if !cloud_devices.iter().any(|n| n.device_id == p.device_id) {
-                cloud_devices.push(p.clone());
-            }
-        }
-        cloud_devices.sort_by(|a, b| {
-            let a_self = a.device_id == backend.device_id;
-            let b_self = b.device_id == backend.device_id;
-            let (a_st, _) = classify_mesh_device(a, a_self, &state.lan_peers);
-            let (b_st, _) = classify_mesh_device(b, b_self, &state.lan_peers);
-            let tier = |s: DeviceStatus| match s {
-                DeviceStatus::OnlineReady => 0u8,
-                DeviceStatus::LocalSelf => 1u8,
-                DeviceStatus::OnlineHostPaused => 2u8,
-                DeviceStatus::Offline => 3u8,
-            };
-            tier(a_st)
-                .cmp(&tier(b_st))
-                .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
-                .then_with(|| a.display_name.cmp(&b.display_name))
-        });
-
         let query = state.device_search_input.clone();
-        let online_only = state.device_filter == DeviceFilter::Online;
-        let filtered_cloud: Vec<MeshNodeSummary> = cloud_devices
-            .iter()
-            .filter(|n| {
-                if !online_only {
-                    return true;
-                }
-                let is_self = n.device_id == backend.device_id;
-                let (st, _) = classify_mesh_device(n, is_self, &state.lan_peers);
-                !matches!(st, DeviceStatus::Offline)
-            })
-            .filter(|n| {
-                matches_query(
-                    &query,
-                    &[
-                        &n.display_name,
-                        &n.os_platform,
-                        &n.device_id,
-                        &n.lan_addrs.join(" "),
-                    ],
-                )
-            })
-            .cloned()
-            .collect();
+        #[cfg(feature = "cloud")]
+        {
+            // Card 2: Account Cloud Devices
+            let mut cloud_devices = state.mesh_nodes.clone();
+            cloud_devices.sort_by(|a, b| {
+                let a_self = a.device_id == backend.device_id;
+                let b_self = b.device_id == backend.device_id;
+                let (a_st, _) = classify_mesh_device(a, a_self, &state.lan_peers);
+                let (b_st, _) = classify_mesh_device(b, b_self, &state.lan_peers);
+                let tier = |s: DeviceStatus| match s {
+                    DeviceStatus::OnlineReady => 0u8,
+                    DeviceStatus::LocalSelf => 1u8,
+                    DeviceStatus::OnlineHostPaused => 2u8,
+                    DeviceStatus::Offline => 3u8,
+                };
+                tier(a_st)
+                    .cmp(&tier(b_st))
+                    .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+                    .then_with(|| a.display_name.cmp(&b.display_name))
+            });
 
-        ui.card().w_fill().children(|ui| {
-            ui.column().w_fill().gap(10).children(|ui| {
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.icon(IconName::Cloud).size(18).text_color(theme.accent);
-                    ui.heading(format!(
-                        "{} ({})",
-                        lang.pick("账号与私有云设备", "Account & Cloud Devices"),
-                        filtered_cloud.len()
-                    ));
-                    ui.spacer();
-                    if !state.account.signed_in
-                        && ui
-                            .button(lang.pick("登录同步设备", "Sign In"))
-                            .icon(IconName::LogIn)
+            let online_only = state.device_filter == DeviceFilter::Online;
+            let filtered_cloud: Vec<MeshNodeSummary> = cloud_devices
+                .iter()
+                .filter(|n| {
+                    if !online_only {
+                        return true;
+                    }
+                    let is_self = n.device_id == backend.device_id;
+                    let (st, _) = classify_mesh_device(n, is_self, &state.lan_peers);
+                    !matches!(st, DeviceStatus::Offline)
+                })
+                .filter(|n| {
+                    matches_query(
+                        &query,
+                        &[
+                            &n.display_name,
+                            &n.os_platform,
+                            &n.device_id,
+                            &n.lan_addrs.join(" "),
+                        ],
+                    )
+                })
+                .cloned()
+                .collect();
+
+            ui.card().w_fill().children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Cloud).size(18).text_color(theme.accent);
+                        ui.heading(format!(
+                            "{} ({})",
+                            lang.pick("账号名下设备", "Account Devices"),
+                            filtered_cloud.len()
+                        ));
+                        ui.spacer();
+                        if !state.account.signed_in
+                            && ui
+                                .button(lang.pick("登录同步设备", "Sign In"))
+                                .icon(IconName::LogIn)
+                                .outline()
+                                .small()
+                                .clicked()
+                        {
+                            state.tab = Tab::Account;
+                        }
+                        if ui
+                            .button(lang.pick("刷新", "Refresh"))
+                            .icon(IconName::Refresh)
                             .outline()
                             .small()
                             .clicked()
-                    {
-                        state.tab = Tab::Account;
-                    }
-                    if ui
-                        .button(lang.pick("刷新", "Refresh"))
-                        .icon(IconName::Refresh)
-                        .outline()
-                        .small()
-                        .clicked()
-                    {
-                        state.refresh_devices();
-                    }
-                });
-                render_quick_relay_bar(state, ui);
+                        {
+                            state.refresh_devices();
+                        }
+                    });
+                    render_quick_relay_bar(state, ui);
 
-                if cloud_devices.is_empty() {
-                    ui.column()
-                        .w_fill()
-                        .py(18)
-                        .gap(8)
-                        .items_center()
-                        .children(|ui| {
-                            ui.icon(IconName::Monitor)
-                                .size(28)
-                                .text_color(theme.muted_foreground);
-                            ui.text(if state.account.signed_in {
-                                lang.pick("当前账号下暂无远控设备", "No devices in this account yet")
-                            } else {
-                                lang.pick(
-                                    "尚未登录账号，登录后可一键连接名下所有设备",
-                                    "Sign in to sync and connect your devices in one click",
-                                )
-                            })
-                            .font_medium();
-                            ui.text(lang.pick(
-                                "也可以使用上方「快速发起控制」或下方「局域网发现」进行直连。",
-                                "You can also connect directly via Quick Connect above or LAN discovery below.",
-                            ))
-                            .text_sm()
-                            .muted();
-                            ui.row().gap(8).children(|ui| {
-                                if !state.account.signed_in
-                                    && ui
-                                        .button(lang.pick("前往登录账号", "Go to Account"))
-                                        .icon(IconName::LogIn)
-                                        .primary()
+                    if cloud_devices.is_empty() {
+                        ui.column()
+                            .w_fill()
+                            .py(18)
+                            .gap(8)
+                            .items_center()
+                            .children(|ui| {
+                                ui.icon(IconName::Monitor)
+                                    .size(28)
+                                    .text_color(theme.muted_foreground);
+                                ui.text(if state.account.signed_in {
+                                    lang.pick("当前账号下暂无远控设备", "No devices in this account yet")
+                                } else {
+                                    lang.pick(
+                                        "尚未登录账号，登录后可一键连接名下所有设备",
+                                        "Sign in to sync and connect your devices in one click",
+                                    )
+                                })
+                                .font_medium();
+                                ui.text(lang.pick(
+                                    "也可以使用上方「快速发起控制」或下方「局域网发现」进行直连。",
+                                    "You can also connect directly via Quick Connect above or LAN discovery below.",
+                                ))
+                                .text_sm()
+                                .muted();
+                                ui.row().gap(8).children(|ui| {
+                                    if !state.account.signed_in
+                                        && ui
+                                            .button(lang.pick("前往登录账号", "Go to Account"))
+                                            .icon(IconName::LogIn)
+                                            .primary()
+                                            .small()
+                                            .clicked()
+                                    {
+                                        state.tab = Tab::Account;
+                                    }
+                                    if ui
+                                        .button(lang.pick("扫描局域网设备", "Scan LAN"))
+                                        .icon(IconName::Wifi)
+                                        .outline()
                                         .small()
                                         .clicked()
-                                {
-                                    state.tab = Tab::Account;
-                                }
-                                if ui
-                                    .button(lang.pick("扫描局域网设备", "Scan LAN"))
-                                    .icon(IconName::Wifi)
-                                    .outline()
-                                    .small()
-                                    .clicked()
-                                {
-                                    state.scan_lan();
-                                }
+                                    {
+                                        state.scan_lan();
+                                    }
+                                });
                             });
-                        });
-                } else if filtered_cloud.is_empty() {
-                    ui.text(lang.pick(
-                        "没有符合筛选条件的设备，请清空搜索词或切换为「全部设备」。",
-                        "No devices match your current search or filter.",
-                    ))
-                    .text_sm()
-                    .muted();
-                } else {
-                    render_grouped_mesh_devices(state, ui, filtered_cloud, connecting);
-                }
+                    } else if filtered_cloud.is_empty() {
+                        ui.text(lang.pick(
+                            "没有符合筛选条件的设备，请清空搜索词或切换为「全部设备」。",
+                            "No devices match your current search or filter.",
+                        ))
+                        .text_sm()
+                        .muted();
+                    } else {
+                        render_grouped_mesh_devices(state, ui, filtered_cloud, connecting);
+                    }
+                });
             });
-        });
+        }
 
         // Card 3: LAN Discovered Devices
         let filtered_lan: Vec<_> = state
@@ -935,6 +1271,12 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                                 &peer.beacon.host_id,
                                             )),
                                             updated_at_ms: kuku_remote::now_epoch_ms(),
+                                            endpoints: kuku_remote::merge_bookmark_endpoints(
+                                                &[],
+                                                &peer.addr,
+                                                &peer.beacon.candidate_addrs,
+                                                kuku_remote::now_epoch_ms(),
+                                            ),
                                         };
                                         match ops::upsert_bookmark(bm, &backend) {
                                             Ok(list) => {
@@ -1083,11 +1425,197 @@ struct HudBarActions {
     codec_or_fps_changed: bool,
     quality_changed: bool,
     yuv444_changed: bool,
+    data_saver_changed: bool,
+    hybrid_gfx_changed: bool,
     refresh_display_modes: bool,
     apply_display: Option<ApplyDisplayRequest>,
+    create_virtual_display: Option<(u32, u32, u32, bool)>,
+    remove_virtual_display: Option<String>,
     display_popover_open: bool,
+    switch_route: Option<(Option<kuku_remote::p2p_config::ConnectionRouteMode>, Option<String>)>,
     disconnect_now: bool,
     toggle_fullscreen: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_endpoint_popover_body(
+    state: &mut LiteAppState,
+    node: &MeshNodeSummary,
+    candidates: &[crate::state::LiteEndpointCandidate],
+    probes: &[kuku_remote::DirectEndpointProbeResult],
+    probing: bool,
+    default_port: u16,
+    pinned_addr: Option<&str>,
+    is_force_relay: bool,
+    in_session: bool,
+    mut hud_out: Option<&mut HudBarActions>,
+    ui: &mut Ui<'_>,
+) {
+    let lang = state.lang;
+    let is_auto = !is_force_relay && pinned_addr.is_none();
+    ui.column().w_fill().gap(6).children(|ui| {
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.text(lang.pick("选择连接线路 / IP", "Choose Route / IP"))
+                .font_semibold();
+            ui.spacer();
+            if !candidates.is_empty()
+                && ui
+                    .button(lang.pick("测速", "Probe"))
+                    .icon(IconName::Refresh)
+                    .outline()
+                    .small()
+                    .loading(probing)
+                    .clicked()
+            {
+                let addrs = candidates.iter().map(|c| c.addr.clone()).collect();
+                state.probe_device_endpoints(node.device_id.clone(), addrs, default_port);
+            }
+        });
+
+        let auto_btn = ui
+            .button(lang.pick("自动探测最优", "Auto Optimal"))
+            .small()
+            .w_fill();
+        let auto_resp = if is_auto {
+            auto_btn.primary()
+        } else {
+            auto_btn.outline()
+        };
+        if auto_resp.clicked() {
+            state.set_preferred_endpoint(&node.device_id, None);
+            state.set_device_route_override(&node.device_id, None);
+            if let Some(ref mut out) = hud_out {
+                out.switch_route = Some((None, None));
+            } else {
+                state.toast(
+                    lang.pick("已恢复自动探测最优线路", "Reset to Auto Optimal"),
+                    false,
+                );
+            }
+        }
+
+        if !candidates.is_empty() {
+            ui.scroll().w_fill().max_h(170).children(|ui| {
+                ui.column().w_fill().gap(4).children(|ui| {
+                    for cand in candidates {
+                        let is_selected = !is_force_relay
+                            && pinned_addr.is_some_and(|p| p.eq_ignore_ascii_case(&cand.addr));
+                        let probe = probes
+                            .iter()
+                            .find(|p| p.addr.eq_ignore_ascii_case(&cand.addr));
+                        let rtt_suffix = if probing && probe.is_none() {
+                            " · …".to_owned()
+                        } else if let Some(p) = probe {
+                            if p.reachable {
+                                format!(" · {} ms", p.rtt_ms.unwrap_or(1))
+                            } else {
+                                lang.pick(" · 超时", " · timeout").to_owned()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let active_tag = if cand.is_active {
+                            lang.pick(" · 当前", " · Active")
+                        } else {
+                            ""
+                        };
+                        let label = format!(
+                            "[{}] {}{}{}",
+                            cand.kind_label, cand.display_addr, active_tag, rtt_suffix
+                        );
+                        let btn = ui.button(&label).small().w_fill();
+                        let resp = if is_selected {
+                            btn.primary()
+                        } else {
+                            btn.outline()
+                        };
+                        if resp.clicked() {
+                            state.set_preferred_endpoint(&node.device_id, Some(cand.addr.clone()));
+                            if let Some(ref mut out) = hud_out {
+                                out.switch_route = Some((
+                                    Some(kuku_remote::p2p_config::ConnectionRouteMode::P2pFirst),
+                                    Some(cand.addr.clone()),
+                                ));
+                            } else {
+                                state.toast(
+                                    if lang == Lang::Zh {
+                                        format!("已设为优先直连：{}", cand.display_addr)
+                                    } else {
+                                        format!("Pinned endpoint: {}", cand.display_addr)
+                                    },
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+        }
+
+        let relay_btn = ui
+            .button(lang.pick("强制走中继", "Force Relay"))
+            .small()
+            .w_fill();
+        let relay_resp = if is_force_relay {
+            relay_btn.primary()
+        } else {
+            relay_btn.outline()
+        };
+        if relay_resp.clicked() {
+            state.set_device_route_override(
+                &node.device_id,
+                Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay),
+            );
+            if let Some(ref mut out) = hud_out {
+                out.switch_route = Some((
+                    Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay),
+                    None,
+                ));
+            } else {
+                state.toast(
+                    lang.pick("已设为强制走中继", "Set to Force Relay"),
+                    false,
+                );
+            }
+        }
+
+        if !in_session {
+            ui.separator();
+            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                ui.text_input(&mut state.custom_endpoint_draft)
+                    .placeholder(lang.pick("输入 IP 或 IP:端口", "IP or IP:port"))
+                    .w_fill();
+                if ui
+                    .button(lang.pick("使用", "Use"))
+                    .outline()
+                    .small()
+                    .disabled(state.custom_endpoint_draft.trim().is_empty())
+                    .clicked()
+                {
+                    if let Some(norm) = kuku_remote::normalize_pinned_direct_addr(
+                        &state.custom_endpoint_draft,
+                        default_port,
+                    ) {
+                        state.custom_endpoint_draft.clear();
+                        state.set_preferred_endpoint(&node.device_id, Some(norm.clone()));
+                        state.toast(
+                            if lang == Lang::Zh {
+                                format!("已设为优先直连：{norm}")
+                            } else {
+                                format!("Pinned endpoint: {norm}")
+                            },
+                            false,
+                        );
+                    } else {
+                        state.toast(
+                            lang.pick("地址格式无效", "Invalid endpoint address"),
+                            true,
+                        );
+                    }
+                }
+            });
+        }
+    });
 }
 
 pub(crate) fn hud_hover_hide_y(measured_bottom_px: Option<f32>) -> f32 {
@@ -1133,12 +1661,66 @@ fn render_hud_bar(
                     Some(DirectNetwork::Lan) => lang.pick("局域网 P2P · 同子网", "LAN P2P · Same subnet"),
                     Some(DirectNetwork::RoutedLan) => lang.pick("局域网 P2P · 跨子网", "LAN P2P · Routed"),
                     Some(DirectNetwork::Wan) => lang.pick("公网 P2P", "WAN P2P"),
+                    Some(DirectNetwork::Overlay) => lang.pick("虚拟组网 P2P", "Overlay P2P"),
                     Some(DirectNetwork::Other) => lang.pick("跨网 P2P", "Off-LAN P2P"),
                     None => lang.pick("P2P · 未确认", "P2P · Unknown"),
                 },
                 _ => session.transport_label(),
             };
             ui.badge(transport).success();
+            if let Some(src_node) = session.source_node.clone() {
+                let candidates = state.collect_device_endpoints(&src_node, Some(&session.addr));
+                let default_port = if src_node.krp_port > 0 {
+                    src_node.krp_port
+                } else {
+                    kuku_proto::DEFAULT_KRP_PORT
+                };
+                let pinned_addr = state.preferred_endpoints.get(&src_node.device_id).cloned();
+                let is_force_relay = state.device_route_overrides.get(&src_node.device_id).copied()
+                    == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay);
+                let probing = state.endpoint_probing.contains(&src_node.device_id);
+                let probes = state
+                    .endpoint_probes
+                    .get(&src_node.device_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let route_btn = ui
+                    .button(lang.pick("换线", "Switch IP"))
+                    .icon(IconName::Globe)
+                    .outline()
+                    .small()
+                    .tooltip(lang.pick(
+                        "探测并热切换连接 IP / 中继",
+                        "Probe & hot-switch connection IP / relay",
+                    ))
+                    .response();
+                if route_btn.clicked() && !candidates.is_empty() {
+                    let addrs = candidates.iter().map(|c| c.addr.clone()).collect();
+                    state.probe_device_endpoints(src_node.device_id.clone(), addrs, default_port);
+                }
+                if ui
+                    .popover(&route_btn)
+                    .w(330)
+                    .children(|ui| {
+                        render_endpoint_popover_body(
+                            state,
+                            &src_node,
+                            &candidates,
+                            &probes,
+                            probing,
+                            default_port,
+                            pinned_addr.as_deref(),
+                            is_force_relay,
+                            true,
+                            Some(out),
+                            ui,
+                        );
+                    })
+                    .is_some()
+                {
+                    out.display_popover_open = true;
+                }
+            }
             match session.client.effective_encryption_mode {
                 kuku_proto::DirectCipherMode::Full => {
                     ui.badge(lang.pick("完全加密", "Full E2EE")).primary();
@@ -1441,6 +2023,78 @@ fn render_hud_bar(
                             .text_sm()
                             .muted();
                         }
+
+                        let supports_virt = session.targets.iter().any(|tg| {
+                            tg.capabilities
+                                .desktop
+                                .as_ref()
+                                .is_some_and(|d| d.supports_virtual_display)
+                        });
+                        if supports_virt {
+                            let cur_is_virt = session
+                                .targets
+                                .iter()
+                                .find(|tg| tg.id == session.selected_target_id)
+                                .is_some_and(|tg| {
+                                    tg.capabilities
+                                        .desktop
+                                        .as_ref()
+                                        .is_some_and(|d| d.is_virtual)
+                                });
+                            ui.separator();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text(lang.pick("虚拟显示器", "Virtual Display"))
+                                    .text_sm()
+                                    .font_medium();
+                                ui.spacer();
+                                let hd_btn = ui
+                                    .button(if session.virtual_display_hidpi {
+                                        "HiDPI ON"
+                                    } else {
+                                        "HiDPI OFF"
+                                    })
+                                    .small()
+                                    .disabled(session.virtual_display_busy);
+                                let hd_resp = if session.virtual_display_hidpi {
+                                    hd_btn.primary()
+                                } else {
+                                    hd_btn.outline()
+                                };
+                                if hd_resp.clicked() {
+                                    session.virtual_display_hidpi = !session.virtual_display_hidpi;
+                                }
+                            });
+                            ui.row().w_fill().gap(6).children(|ui| {
+                                for (w, h, hz, label) in [
+                                    (1920u32, 1080u32, 60u32, "+ 1080p"),
+                                    (2560u32, 1440u32, 60u32, "+ 2K"),
+                                    (3840u32, 2160u32, 60u32, "+ 4K"),
+                                ] {
+                                    if ui
+                                        .button(label)
+                                        .outline()
+                                        .small()
+                                        .disabled(session.virtual_display_busy)
+                                        .clicked()
+                                    {
+                                        out.create_virtual_display =
+                                            Some((w, h, hz, session.virtual_display_hidpi));
+                                    }
+                                }
+                            });
+                            if cur_is_virt
+                                && ui
+                                    .button(lang.pick("移除当前虚拟屏", "Remove Virtual Display"))
+                                    .danger()
+                                    .small()
+                                    .w_fill()
+                                    .disabled(session.virtual_display_busy)
+                                    .clicked()
+                            {
+                                out.remove_virtual_display =
+                                    Some(session.selected_target_id.clone());
+                            }
+                        }
                     });
                 })
                 .is_some()
@@ -1468,12 +2122,18 @@ fn render_hud_bar(
             }
 
             if session.codec_pref == CodecPref::AutoH264 {
-                let yuv_label = if session.yuv444_enabled && session.live_yuv444 {
+                let eff_yuv444 = session.yuv444_enabled && !session.data_saver;
+                let yuv_label = if eff_yuv444 && session.live_yuv444 {
                     "4:4:4 ✓"
                 } else {
                     "4:4:4"
                 };
-                let yuv_tip = if session.yuv444_enabled {
+                let yuv_tip = if session.data_saver && session.yuv444_enabled {
+                    lang.pick(
+                        "省流模式下已自动暂停 4:4:4（点击退出省流并恢复 4:4:4）",
+                        "4:4:4 paused by Data Saver (click to disable Saver & resume 4:4:4)",
+                    )
+                } else if eff_yuv444 {
                     lang.pick(
                         "已开启 YUV 4:4:4 无损色度（点击切回 4:2:0）",
                         "YUV 4:4:4 full chroma enabled (click to switch to 4:2:0)",
@@ -1485,19 +2145,99 @@ fn render_hud_bar(
                     )
                 };
                 let btn = ui.button(yuv_label).small().tooltip(yuv_tip);
-                let resp = if session.yuv444_enabled {
+                let resp = if eff_yuv444 {
                     btn.primary()
                 } else {
                     btn.outline()
                 };
                 if resp.clicked() {
-                    session.yuv444_enabled = !session.yuv444_enabled;
+                    if session.data_saver {
+                        session.data_saver = false;
+                        session.yuv444_enabled = true;
+                        out.data_saver_changed = true;
+                    } else {
+                        session.yuv444_enabled = !session.yuv444_enabled;
+                    }
                     out.yuv444_changed = true;
                 }
             }
 
-            let fps_opts = [(30u32, "30 FPS"), (60u32, "60 FPS")];
-            if ui.select(&mut session.max_fps, &fps_opts).changed() {
+            let saver_label = if session.data_saver {
+                lang.pick("省流 ✓", "Saver ✓")
+            } else {
+                lang.pick("省流", "Saver")
+            };
+            let saver_tip = if session.data_saver {
+                lang.pick(
+                    "省流模式已开启：优先保清晰度、限制帧率并暂停 4:4:4（点击关闭）",
+                    "Data Saver active: preserves text clarity while capping FPS & pausing 4:4:4 (click to disable)",
+                )
+            } else {
+                lang.pick(
+                    "开启省流模式（优先保证文字清晰度，自动收敛帧率与流量）",
+                    "Enable Data Saver (preserves text clarity while reducing FPS & traffic)",
+                )
+            };
+            let saver_btn = ui.button(saver_label).small().tooltip(saver_tip);
+            let saver_resp = if session.data_saver {
+                saver_btn.primary()
+            } else {
+                saver_btn.outline()
+            };
+            if saver_resp.clicked() {
+                session.data_saver = !session.data_saver;
+                out.data_saver_changed = true;
+            }
+
+            let gfx_active =
+                session.live_hybrid_mode != kuku_proto::HybridGfxPipelineMode::ClassicVideo;
+            let gfx_label = match session.live_hybrid_mode {
+                kuku_proto::HybridGfxPipelineMode::PureTileLite => {
+                    format!("GFX Tile {}%", session.video_buf.sharp_coverage_pct().round() as u32)
+                }
+                kuku_proto::HybridGfxPipelineMode::HybridGfxV1 => {
+                    format!("GFX {}%", session.video_buf.sharp_coverage_pct().round() as u32)
+                }
+                kuku_proto::HybridGfxPipelineMode::ClassicVideo => {
+                    if session.hybrid_gfx_enabled {
+                        "GFX ...".to_owned()
+                    } else {
+                        "GFX".to_owned()
+                    }
+                }
+            };
+            let gfx_tip = if gfx_active {
+                let dec_ms = session.video_buf.tile_decode_us() as f32 / 1000.0;
+                format!(
+                    "{} ({dec_ms:.2} ms)",
+                    lang.pick(
+                        "KuKu-GFX 无损图块文字锐化生效中",
+                        "KuKu-GFX lossless tile sharpening active",
+                    )
+                )
+            } else {
+                lang.pick(
+                    "实验性 KuKu-GFX 无损图块文字锐化（支持无硬编设备 PureTileLite）",
+                    "Experimental KuKu-GFX lossless tile text sharpening (supports PureTileLite)",
+                )
+                .to_owned()
+            };
+            let gfx_btn = ui.button(&gfx_label).small().tooltip(&gfx_tip);
+            let gfx_resp = if gfx_active {
+                gfx_btn.primary()
+            } else {
+                gfx_btn.outline()
+            };
+            if gfx_resp.clicked() {
+                session.hybrid_gfx_enabled = !session.hybrid_gfx_enabled;
+                if !session.hybrid_gfx_enabled {
+                    session.live_hybrid_mode = kuku_proto::HybridGfxPipelineMode::ClassicVideo;
+                    session.video_buf.set_hybrid_active(false);
+                }
+                out.hybrid_gfx_changed = true;
+            }
+
+            if ui.select(&mut session.max_fps, &HUD_FPS_OPTIONS).changed() {
                 out.codec_or_fps_changed = true;
             }
 
@@ -1563,6 +2303,33 @@ fn render_hud_bar(
                 let _ = session.client.send_nav_action(NavActionCode::Back);
             }
 
+            if ui
+                .button(if session.use_local_ime {
+                    lang.pick("本机输入法", "Local IME")
+                } else {
+                    lang.pick("远端输入法", "Remote IME")
+                })
+                .outline()
+                .small()
+                .clicked()
+            {
+                session.use_local_ime = !session.use_local_ime;
+                state.toast(
+                    if session.use_local_ime {
+                        lang.pick(
+                            "已切换为本机输入法（文本提交至远端，候选框随点击位置对齐）",
+                            "Switched to Local IME (text commit; candidate box anchors to click)",
+                        )
+                    } else {
+                        lang.pick(
+                            "已切换为远端输入法（按键直传被控端输入法，候选框随远端光标）",
+                            "Switched to Remote IME (raw keys forwarded to remote host IME)",
+                        )
+                    },
+                    false,
+                );
+            }
+
             if state.remote_hud_hidden {
                 if ui
                     .button(lang.pick("固定顶栏", "Pin Bar"))
@@ -1614,6 +2381,20 @@ fn render_hud_bar(
                 out.toggle_fullscreen = true;
             }
 
+            let _mic_host_supported = crate::remote_session::session_supports_mic_uplink(session);
+            // Lite does not yet implement native microphone capture; keep toggle disabled so
+            // clicking it never activates the host virtual mic with dead air.
+            let mic_label = lang.pick("麦克风(Lite 暂不支持)", "Mic (Lite N/A)");
+            let _ = ui
+                .button(mic_label)
+                .small()
+                .disabled(true)
+                .outline()
+                .tooltip(lang.pick(
+                    "Lite 版本暂未接入本地麦克风采集，请使用完整版客户端",
+                    "Local microphone capture is not yet available in Lite; use the full client",
+                ));
+
             if ui
                 .button(lang.pick("断开", "Disconnect"))
                 .icon(IconName::Close)
@@ -1645,9 +2426,14 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         codec_or_fps_changed: false,
         quality_changed: false,
         yuv444_changed: false,
+        data_saver_changed: false,
+        hybrid_gfx_changed: false,
         refresh_display_modes: false,
         apply_display: None,
+        create_virtual_display: None,
+        remove_virtual_display: None,
         display_popover_open: false,
+        switch_route: None,
         disconnect_now: false,
         toggle_fullscreen: false,
     };
@@ -1683,14 +2469,15 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             }
 
             // Interactive framebuffer custom area painted directly by App::paint()
-            let area = ui
+            let mut area_builder = ui
                 .custom_area(REMOTE_SCREEN_TAG, Sizing::FILL, Sizing::FILL)
                 .revision(video_rev)
                 .opaque()
-                .focusable()
-                .ime()
-                .keys(ALL_REMOTE_KEYS)
-                .response();
+                .focusable();
+            if session.use_local_ime {
+                area_builder = area_builder.ime();
+            }
+            let area = area_builder.keys(ALL_REMOTE_KEYS).response();
             let viewport = area.rect();
             remote_session::handle_remote_input(
                 &mut session,
@@ -1701,6 +2488,20 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 &mut state.prev_mouse_norm,
                 &mut state.remote_needs_focus,
             );
+            if session.use_local_ime && area.focused() && viewport.w > 1.0 && viewport.h > 1.0 {
+                let (cx, cy) = session
+                    .last_click_local_pos
+                    .unwrap_or((viewport.w * 0.5, viewport.h * 0.5));
+                ui.set_ime_caret(
+                    &area,
+                    cpui::Rect::new(
+                        cx.clamp(0.0, (viewport.w - 1.0).max(0.0)),
+                        cy.clamp(0.0, (viewport.h - 20.0).max(0.0)),
+                        1.0,
+                        20.0,
+                    ),
+                );
+            }
 
             if state.remote_hud_hidden {
                 let pointer = ui.input().pointer;
@@ -1821,10 +2622,37 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             }
         });
     }
+    if let Some((w, h, hz, hi_dpi)) = hud_out.create_virtual_display {
+        session.virtual_display_busy = true;
+        let cli = Arc::clone(&session.client);
+        let host_id = session.host_id.clone();
+        state.spawn_backend(async move {
+            let result = cli.create_virtual_display(w, h, hz, hi_dpi, None).await;
+            LiteMsg::RemoteVirtualDisplayUpdated {
+                host_id,
+                created: true,
+                result,
+            }
+        });
+    }
+    if let Some(tid) = hud_out.remove_virtual_display {
+        session.virtual_display_busy = true;
+        let cli = Arc::clone(&session.client);
+        let host_id = session.host_id.clone();
+        state.spawn_backend(async move {
+            let result = cli.remove_virtual_display(&tid).await;
+            LiteMsg::RemoteVirtualDisplayUpdated {
+                host_id,
+                created: false,
+                result,
+            }
+        });
+    }
     if hud_out.target_changed
         || hud_out.codec_or_fps_changed
         || hud_out.quality_changed
         || hud_out.yuv444_changed
+        || hud_out.data_saver_changed
     {
         let cli = Arc::clone(&session.client);
         let tid = session.selected_target_id.clone();
@@ -1832,19 +2660,39 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         let codecs = session.codec_pref.codecs();
         let quality = session.quality_preset;
         let yuv444 = session.yuv444_enabled;
+        let data_saver = session.data_saver;
         let resubscribe = hud_out.target_changed || hud_out.codec_or_fps_changed;
         state.rt.spawn(async move {
             if resubscribe {
                 let _ = cli.subscribe_stream_with_codecs(&tid, fps, codecs).await;
             }
+            let max_height_px = stream_quality_max_height_px(quality, data_saver);
             let _ = cli
-                .set_stream_quality_full(&tid, quality, Some(fps), None, None, None, Some(yuv444))
+                .set_stream_quality_with_saver(
+                    &tid,
+                    quality,
+                    Some(fps),
+                    max_height_px,
+                    None,
+                    None,
+                    Some(yuv444 && !data_saver),
+                    Some(data_saver),
+                )
                 .await;
             let _ = cli.request_keyframe();
         });
-        if hud_out.yuv444_changed {
+        if hud_out.data_saver_changed && !hud_out.yuv444_changed {
             state.toast(
-                if session.yuv444_enabled {
+                if session.data_saver {
+                    lang.pick("已开启省流模式", "Data Saver mode enabled")
+                } else {
+                    lang.pick("已关闭省流模式", "Data Saver mode disabled")
+                },
+                false,
+            );
+        } else if hud_out.yuv444_changed {
+            state.toast(
+                if session.yuv444_enabled && !session.data_saver {
                     lang.pick("已开启 YUV 4:4:4 高清色度模式", "YUV 4:4:4 chroma mode enabled")
                 } else {
                     lang.pick("已切回 YUV 4:2:0 标准色度模式", "Switched to YUV 4:2:0 mode")
@@ -1852,6 +2700,74 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 false,
             );
         }
+    }
+
+    if hud_out.hybrid_gfx_changed {
+        let cli = Arc::clone(&session.client);
+        let hid = session.host_id.clone();
+        let tid = session.selected_target_id.clone();
+        let enable = session.hybrid_gfx_enabled;
+        let max_kbps = session.hybrid_max_patch_kbps;
+        let target_supports_hybrid_v1 = session
+            .targets
+            .iter()
+            .find(|t| t.id == tid)
+            .is_some_and(|t| t.capabilities.media.supports_hybrid_gfx_v1);
+        let allow_pure_tile_lite =
+            enable && (session.codec_pref == CodecPref::LosslessZlib || !target_supports_hybrid_v1);
+        let tx = state.tx.clone();
+        let ui_port = Arc::clone(&state.ui_port);
+        let _ = ops::sync_ui_preferences_patch(
+            kuku_remote_backend::UiPreferencesPatch {
+                experimental_hybrid_gfx: Some(enable),
+                ..Default::default()
+            },
+            &state.backend,
+        );
+        state.rt.spawn(async move {
+            if let Ok((active_pipeline, fallback_reason)) = cli
+                .set_hybrid_gfx_mode(&tid, None, enable, true, Some(max_kbps), allow_pure_tile_lite)
+                .await
+            {
+                kuku_proto::record_diag(
+                    if enable && active_pipeline == kuku_proto::HybridGfxPipelineMode::ClassicVideo {
+                        kuku_proto::DiagLevel::Warn
+                    } else {
+                        kuku_proto::DiagLevel::Info
+                    },
+                    "lite.gfx",
+                    &format!(
+                        "toggle host={} target={} enable={} allow_pure={} max_kbps={} active={:?} reason={:?}",
+                        hid,
+                        tid,
+                        enable,
+                        allow_pure_tile_lite,
+                        max_kbps,
+                        active_pipeline,
+                        fallback_reason
+                    ),
+                );
+                let _ = tx.send(LiteMsg::RemoteHybridGfxAck {
+                    host_id: hid,
+                    target_id: tid,
+                    active_pipeline,
+                    fallback_reason,
+                });
+                ui_port.wake();
+            }
+        });
+    }
+
+    if let Some((next_route, next_pinned)) = hud_out.switch_route.take()
+        && let Some(src_node) = session.source_node.clone()
+    {
+        session.shutdown();
+        state.toast(
+            lang.pick("正在切换连接线路…", "Switching connection route…"),
+            false,
+        );
+        state.connect_mesh_node_with_options(src_node, Some(next_route), Some(next_pinned));
+        return;
     }
 
     if hud_out.disconnect_now {
@@ -1896,6 +2812,41 @@ mod tests {
     use super::{hud_hover_hide_y, should_hide_revealed_hud};
 
     #[test]
+    fn smooth_quality_preset_caps_max_height_to_720p() {
+        use super::stream_quality_max_height_px;
+        use kuku_proto::StreamQualityPreset;
+
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Smooth, false),
+            Some(720)
+        );
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Balanced, false),
+            Some(1080)
+        );
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Auto, false),
+            Some(1440)
+        );
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Auto, true),
+            Some(1080)
+        );
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Ultra, false),
+            None
+        );
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Original, false),
+            None
+        );
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Original, true),
+            Some(1080)
+        );
+    }
+
+    #[test]
     fn hud_hover_hide_adapts_to_single_and_wrapped_hud_heights() {
         // Fallback before the first measured overlay frame
         assert_eq!(hud_hover_hide_y(None), 88.0);
@@ -1914,5 +2865,15 @@ mod tests {
 
         // Never hides while pointer is not hovering the underlying remote area (e.g. open Select menu)
         assert!(!should_hide_revealed_hud(false, Some((500.0, 150.0)), two_row_bottom));
+    }
+
+    #[test]
+    fn hud_fps_options_include_15_30_60_fps_presets() {
+        use super::HUD_FPS_OPTIONS;
+
+        assert_eq!(
+            HUD_FPS_OPTIONS,
+            [(15u32, "15 FPS"), (30u32, "30 FPS"), (60u32, "60 FPS")]
+        );
     }
 }

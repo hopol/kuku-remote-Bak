@@ -57,7 +57,9 @@ const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
 const K_CG_MOUSE_BUTTON_X1: u32 = 3;
 const K_CG_MOUSE_BUTTON_X2: u32 = 4;
 
+const K_CG_MOUSE_EVENT_NUMBER: u32 = 0;
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
@@ -65,6 +67,8 @@ const K_CG_SCROLL_UNIT_PIXEL: u32 = 0;
 const K_CG_SCROLL_UNIT_LINE: u32 = 1;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
+const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1: u32 = 93;
+const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2: u32 = 94;
 const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1: u32 = 96;
 const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
 const K_CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE: u32 = 99;
@@ -114,6 +118,48 @@ const RTLD_LAZY: i32 = 0x1;
 
 static LAST_CAPTURE_SPEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MacAudioDiagSnapshot {
+    stage: u32,
+    code: i32,
+    callbacks_rx: u64,
+    frames_pushed: u64,
+    early_drops: u64,
+    sample_rate: u32,
+    channels: u32,
+    bits: u32,
+    flags: u32,
+    route_rebinds: u32,
+    stall_rebinds: u32,
+    bound_display_id: u32,
+    last_drop_status: i32,
+    last_drop_reason: u32,
+    domain: [u8; 64],
+}
+
+impl Default for MacAudioDiagSnapshot {
+    fn default() -> Self {
+        Self {
+            stage: 0,
+            code: 0,
+            callbacks_rx: 0,
+            frames_pushed: 0,
+            early_drops: 0,
+            sample_rate: 0,
+            channels: 0,
+            bits: 0,
+            flags: 0,
+            route_rebinds: 0,
+            stall_rebinds: 0,
+            bound_display_id: 0,
+            last_drop_status: 0,
+            last_drop_reason: 0,
+            domain: [0; 64],
+        }
+    }
+}
+
 unsafe extern "C" {
     // From `src/macos_capture.m` (`ScreenCaptureKit` + TCC helpers)
     fn kuku_macos_preflight_screen_capture() -> i32;
@@ -130,17 +176,20 @@ unsafe extern "C" {
     ) -> i32;
     fn kuku_macos_capture_stop();
     fn kuku_macos_capture_is_active() -> i32;
+    fn kuku_macos_capture_take_user_stopped() -> i32;
+    fn kuku_macos_capture_has_any_stream() -> i32;
     fn kuku_macos_capture_is_active_for_display(display_id: u32) -> i32;
     fn kuku_macos_capture_set_h264_mode(enabled: i32);
     fn kuku_macos_capture_set_hevc_mode(enabled: i32);
     fn kuku_macos_capture_set_h264_bitrate(bitrate_bps: u32);
+    fn kuku_macos_capture_set_quality_bounds(ratio: f32, qp_min: u8, qp_max: u8);
     fn kuku_macos_capture_set_max_height(max_h: u32);
     fn kuku_macos_capture_set_fps(fps: u32);
     fn kuku_macos_set_shows_cursor(show: bool);
     fn kuku_macos_capture_request_h264_keyframe();
     fn kuku_macos_capture_request_h264_keyframe_for_display(display_id: u32);
     fn kuku_macos_capture_wake(wake_fps: u32);
-    fn kuku_macos_capture_take_video_for_display(
+    fn kuku_macos_capture_take_video_with_dirty_for_display(
         display_id: u32,
         after_seq: u32,
         out_w: *mut u32,
@@ -150,12 +199,17 @@ unsafe extern "C" {
         out_is_hevc: *mut u8,
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
+        out_dirty_cols: *mut u8,
+        out_dirty_mask: *mut u8,
+        dirty_mask_cap: usize,
+        out_dirty_mask_len: *mut usize,
     ) -> i32;
     fn kuku_macos_capture_take_audio_pcm24k(
         after_seq: u32,
         out_seq: *mut u32,
         out_pcm960: *mut i16,
     ) -> i32;
+    fn kuku_macos_capture_get_audio_diag(out_diag: *mut MacAudioDiagSnapshot);
     fn kuku_macos_capture_latest_seq_for_display(display_id: u32) -> u32;
     fn kuku_macos_capture_latest_h264_seq_for_display(display_id: u32) -> u32;
     fn kuku_macos_capture_take_rgba_for_display(
@@ -166,6 +220,25 @@ unsafe extern "C" {
         out_seq: *mut u32,
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
+    ) -> i32;
+    fn kuku_macos_capture_peek_lazy_rgba_for_display(
+        display_id: u32,
+        since_h264_seq: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_h264_seq: *mut u32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn kuku_macos_capture_copy_lazy_rgba_into_for_display(
+        display_id: u32,
+        since_h264_seq: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_h264_seq: *mut u32,
+        dst_ptr: *mut u8,
+        dst_cap: usize,
+        out_needed_len: *mut usize,
     ) -> i32;
     fn kuku_macos_free_buffer(ptr: *mut u8);
     fn kuku_macos_query_cursor_state(
@@ -181,9 +254,12 @@ unsafe extern "C" {
     fn kuku_macos_install_power_sleep_observer(
         on_suspend: extern "C" fn(),
         on_resume: extern "C" fn(),
+        on_poweroff: extern "C" fn(),
     );
     fn kuku_macos_wake_display() -> i32;
     fn kuku_macos_set_controller_app_nap_disabled(active: i32);
+    fn kuku_macos_dodge_host_guard_for_remote_point(gx: f64, gy: f64);
+    fn kuku_macos_clear_host_guard_dodge_state();
     fn kuku_macos_trigger_dock_action(kind: i32) -> i32;
     fn kuku_macos_post_media_key(nx_key_type: i32, is_down: i32);
     fn kuku_macos_post_trackpad_gesture(
@@ -199,6 +275,11 @@ unsafe extern "C" {
     fn kuku_macos_capture_notify_display_resized(display_id: u32);
     fn kuku_macos_copy_all_display_modes(display_id: u32) -> *const c_void;
     fn kuku_macos_is_virtual_display(display_id: u32) -> i32;
+    fn kuku_macos_get_virtual_display_max_bounds(
+        display_id: u32,
+        out_max_w: *mut u32,
+        out_max_h: *mut u32,
+    ) -> i32;
     fn kuku_macos_update_virtual_display_hidpi(
         display_id: u32,
         width: u32,
@@ -230,7 +311,8 @@ unsafe extern "C" {
     ) -> *mut u8;
     fn kuku_macos_set_host_cursor_hidden(hidden: i32) -> i32;
     fn kuku_macos_clipboard_change_count() -> u64;
-    fn kuku_macos_read_clipboard_bundle_json() -> *mut u8;
+    fn kuku_macos_read_clipboard_bundle_json(include_files: i32) -> *mut u8;
+    fn kuku_macos_open_files_and_folders_privacy_settings() -> i32;
     fn kuku_macos_write_clipboard_files(
         paths: *const *const std::ffi::c_char,
         count: usize,
@@ -248,6 +330,16 @@ unsafe extern "C" {
         ns_window_ptr: *mut c_void,
         paths: *const *const std::ffi::c_char,
         count: usize,
+    ) -> i32;
+    fn kuku_macos_activate_app();
+    fn kuku_macos_clear_local_event_suppression();
+    fn kuku_macos_start_relative_mouse_monitor(cb: extern "C" fn(f64, f64, u8, u8)) -> i32;
+    fn kuku_macos_stop_relative_mouse_monitor();
+    #[cfg(test)]
+    fn kuku_macos_selftest_audio_planar_f32_decode(
+        out_frames_pushed: *mut u32,
+        out_early_drops: *mut u32,
+        out_last_status: *mut i32,
     ) -> i32;
 
     // From CoreGraphics & CoreFoundation
@@ -301,8 +393,10 @@ unsafe extern "C" {
         wheel3: i32,
     ) -> *mut c_void;
     fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
     fn CGEventCreate(source: *const c_void) -> *mut c_void;
     fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+    fn CGEventSetLocation(event: *mut c_void, location: CGPoint);
     fn CGEventSetType(event: *mut c_void, event_type: u32);
     fn CGEventCreateKeyboardEvent(
         source: *const c_void,
@@ -395,6 +489,11 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
     let rc = unsafe { kuku_macos_create_virtual_display(1920, 1080, 60, 0, name_ptr, &mut out_did) };
     if rc == 0 && out_did != 0 {
         MAC_AUTO_HEADLESS_DISPLAY_ID.store(out_did, std::sync::atomic::Ordering::Release);
+        let vbase_lock = MAC_VIRTUAL_BASE_SIZES
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut g) = vbase_lock.lock() {
+            g.insert(out_did, (1920, 1080));
+        }
         invalidate_monitor_topology_cache();
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Info,
@@ -511,6 +610,41 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
     out
 }
 
+fn compute_virtual_display_initial_dims(
+    width: u32,
+    height: u32,
+    hi_dpi: bool,
+    scale_percent: Option<u32>,
+) -> (u32, u32, u32, u32, bool) {
+    let base_w = width.clamp(800, 3840) & !1;
+    let base_h = height.clamp(600, 2160) & !1;
+    if let Some(pct) = scale_percent {
+        let p = pct.clamp(100, 300);
+        let init_w = ((base_w * 100 / p) & !1).clamp(800, 3840);
+        let init_h = ((base_h * 100 / p) & !1).clamp(600, 2160);
+        (base_w, base_h, init_w, init_h, p > 100)
+    } else if hi_dpi && (base_w >= 2000 || base_h >= 1200) {
+        // Avoid requesting 2x backing above 4K (e.g. 3840x2160 @ 2x -> 6K VRAM blowup):
+        // start at 1920x1080 @ 2x (exact 3840x2160 Retina physical backing).
+        let init_w = (base_w / 2) & !1;
+        let init_h = (base_h / 2) & !1;
+        (base_w, base_h, init_w.max(800), init_h.max(600), true)
+    } else {
+        (base_w, base_h, base_w, base_h, hi_dpi)
+    }
+}
+
+fn query_virtual_display_max_bounds(did: u32) -> Option<(u32, u32)> {
+    let mut mw = 0u32;
+    let mut mh = 0u32;
+    let rc = unsafe { kuku_macos_get_virtual_display_max_bounds(did, &mut mw, &mut mh) };
+    if rc == 0 && mw >= 800 && mh >= 600 {
+        Some((mw, mh))
+    } else {
+        None
+    }
+}
+
 pub fn create_virtual_display(
     width: u32,
     height: u32,
@@ -524,14 +658,13 @@ pub fn create_virtual_display(
         .filter(|s| !s.is_empty())
         .and_then(|s| std::ffi::CString::new(s).ok());
     let name_ptr = cname.as_ref().map_or(ptr::null(), |c| c.as_ptr());
-    let eff_hi_dpi = scale_percent.map(|p| p > 100).unwrap_or(hi_dpi);
-    let base_w = width.clamp(800, 3840);
-    let base_h = height.clamp(600, 2160);
+    let (base_w, base_h, init_w, init_h, eff_hi_dpi) =
+        compute_virtual_display_initial_dims(width, height, hi_dpi, scale_percent);
     let mut out_did = 0u32;
     let rc = unsafe {
         kuku_macos_create_virtual_display(
-            base_w,
-            base_h,
+            init_w,
+            init_h,
             refresh_rate.clamp(30, 144),
             if eff_hi_dpi { 1 } else { 0 },
             name_ptr,
@@ -549,12 +682,10 @@ pub fn create_virtual_display(
             let mons = list_monitors();
             if let Some(created_mon) = mons.iter().find(|m| m.native_id == u64::from(out_did)) {
                 if let Some(pct) = scale_percent {
-                    let target_w = ((base_w * 100 / pct.clamp(100, 300)) & !1).clamp(800, 3840);
-                    let target_h = ((base_h * 100 / pct.clamp(100, 300)) & !1).clamp(600, 2160);
                     let _ = set_monitor_display_resolution(
                         created_mon,
-                        target_w,
-                        target_h,
+                        init_w,
+                        init_h,
                         Some(pct > 100),
                         false,
                         Some(pct),
@@ -563,16 +694,11 @@ pub fn create_virtual_display(
                 } else if hi_dpi {
                     // Explicitly engage the `2x` Retina HiDPI CGDisplayMode immediately on creation
                     // (for 2K `2560x1440` / 4K `3840x2160` requests with HiDPI ON, `1280x720 @ 2x` /
-                    // `1920x1080 @ 2x` delivers exact physical Retina pixels instead of 5K `5120x2880`).
-                    let (target_logical_w, target_logical_h) = if width >= 2000 || height >= 1200 {
-                        ((width / 2) & !1, (height / 2) & !1)
-                    } else {
-                        (base_w, base_h)
-                    };
+                    // `1920x1080 @ 2x` delivers exact physical Retina pixels instead of 5K/6K).
                     let _ = set_monitor_display_resolution(
                         created_mon,
-                        target_logical_w,
-                        target_logical_h,
+                        init_w,
+                        init_h,
                         Some(true),
                         false,
                         None,
@@ -774,6 +900,7 @@ fn compute_macos_scale_catalog(
     modes: &[MacDisplayModeSpec],
     is_virtual: bool,
     virtual_base: Option<(u32, u32)>,
+    virtual_max_bounds: Option<(u32, u32)>,
 ) -> MacScaleCatalog {
     if is_virtual {
         let base = virtual_base.unwrap_or_else(|| {
@@ -783,6 +910,7 @@ fn compute_macos_scale_catalog(
                 (cur.width, cur.height)
             }
         });
+        let (max_w, max_h) = virtual_max_bounds.unwrap_or((6144, 3456));
         let mut options: Vec<MacScaleOption> = Vec::new();
         let mut seen: Vec<(u32, u32, bool)> = Vec::new();
         for &pct in &MAC_SYSTEM_SCALE_STEPS {
@@ -791,7 +919,7 @@ fn compute_macos_scale_catalog(
             let hi_dpi = pct > 100;
             if lw >= 800
                 && lh >= 600
-                && (!hi_dpi || (lw * 2 <= 6144 && lh * 2 <= 3456))
+                && (!hi_dpi || (lw * 2 <= max_w && lh * 2 <= max_h))
                 && !seen.contains(&(lw, lh, hi_dpi))
             {
                 seen.push((lw, lh, hi_dpi));
@@ -1412,8 +1540,18 @@ pub fn list_monitor_display_modes(
         refresh_rate_milli: 60_000,
         io_flags: 0,
     });
-    let scale_catalog =
-        compute_macos_scale_catalog(cur_spec_for_scale, &raw_specs, monitor.is_virtual, virtual_base);
+    let virtual_max_bounds = if monitor.is_virtual {
+        query_virtual_display_max_bounds(did)
+    } else {
+        None
+    };
+    let scale_catalog = compute_macos_scale_catalog(
+        cur_spec_for_scale,
+        &raw_specs,
+        monitor.is_virtual,
+        virtual_base,
+        virtual_max_bounds,
+    );
     let scale_options: Vec<u32> = scale_catalog.options.iter().map(|o| o.percent).collect();
     mode_caps
         .entry(orig)
@@ -1567,7 +1705,18 @@ pub fn set_monitor_display_resolution(
             refresh_rate_milli: 60_000,
             io_flags: 0,
         });
-        let cat = compute_macos_scale_catalog(cur_sp, &pre_specs, monitor.is_virtual, virtual_base);
+        let virt_bounds = if monitor.is_virtual {
+            query_virtual_display_max_bounds(did)
+        } else {
+            None
+        };
+        let cat = compute_macos_scale_catalog(
+            cur_sp,
+            &pre_specs,
+            monitor.is_virtual,
+            virtual_base,
+            virt_bounds,
+        );
         if !monitor.is_virtual && cat.options.len() < 2 {
             return Err(
                 "DISPLAY_SCALE_UNSUPPORTED: 当前物理显示器不支持 macOS 系统缩放倍率调节".into(),
@@ -1670,19 +1819,58 @@ pub fn set_monitor_display_resolution(
         req_h = saved_h;
     }
 
-    // If this is a live `CGVirtualDisplay` and the user explicitly toggled HiDPI ON/OFF,
-    // dynamically update `CGVirtualDisplaySettings` (`setHiDPI:` + `2x` backing modes) in-place!
-    if monitor.is_virtual
-        && let Some(explicit_hi) = eff_hi_dpi
-    {
-        unsafe {
-            let _ = kuku_macos_update_virtual_display_hidpi(
-                did,
-                req_w,
-                req_h,
-                monitor.refresh_rate.clamp(30, 144),
-                i32::from(explicit_hi),
-            );
+    // If this is a live `CGVirtualDisplay`, dynamically update `CGVirtualDisplaySettings` when
+    // HiDPI is explicitly toggled OR when a requested resolution (e.g. Fit-to-Window / 4K) is missing
+    // from current modes or exceeds the current 2x backing limit.
+    let virtual_max_bounds = if monitor.is_virtual {
+        query_virtual_display_max_bounds(did)
+    } else {
+        None
+    };
+    if monitor.is_virtual {
+        let (max_w, max_h) = virtual_max_bounds.unwrap_or((3840, 2160));
+        let mut need_settings_update = eff_hi_dpi.is_some();
+        let mut fallback_hi = cur_mode_spec.is_some_and(|c| c.is_hidpi());
+        if !need_settings_update {
+            let mut has_requested_mode = false;
+            unsafe {
+                let arr = kuku_macos_copy_all_display_modes(did);
+                if !arr.is_null() {
+                    let n = CFArrayGetCount(arr);
+                    for i in 0..n {
+                        let m = CFArrayGetValueAtIndex(arr, i);
+                        if !m.is_null()
+                            && CGDisplayModeIsUsableForDesktopGUI(m)
+                            && let Some(sp) = read_cg_mode_spec(m)
+                            && sp.width == req_w
+                            && sp.height == req_h
+                        {
+                            has_requested_mode = true;
+                            break;
+                        }
+                    }
+                    CFRelease(arr);
+                }
+            }
+            if !has_requested_mode
+                || (fallback_hi && (req_w.saturating_mul(2) > max_w || req_h.saturating_mul(2) > max_h))
+            {
+                need_settings_update = true;
+                fallback_hi =
+                    fallback_hi && req_w.saturating_mul(2) <= max_w && req_h.saturating_mul(2) <= max_h;
+            }
+        }
+        if need_settings_update {
+            let use_hi = eff_hi_dpi.unwrap_or(fallback_hi);
+            unsafe {
+                let _ = kuku_macos_update_virtual_display_hidpi(
+                    did,
+                    req_w,
+                    req_h,
+                    monitor.refresh_rate.clamp(30, 144),
+                    i32::from(use_hi),
+                );
+            }
         }
     }
 
@@ -1740,9 +1928,15 @@ pub fn set_monitor_display_resolution(
         };
         chosen_spec = mode_specs[best_idx];
         applied_scale_percent = if scale_percent.is_some() {
-            compute_macos_scale_catalog(chosen_spec, &mode_specs, monitor.is_virtual, virtual_base)
-                .current_percent
-                .or(scale_percent)
+            compute_macos_scale_catalog(
+                chosen_spec,
+                &mode_specs,
+                monitor.is_virtual,
+                virtual_base,
+                virtual_max_bounds,
+            )
+            .current_percent
+            .or(scale_percent)
         } else {
             None
         };
@@ -1754,6 +1948,19 @@ pub fn set_monitor_display_resolution(
         if let Err(rc) = apply_res {
             rollback_newly_saved();
             return Err(format!("切换分辨率失败 (CGError {rc})"));
+        }
+        if monitor.is_virtual && scale_percent.is_none() && width > 0 && height > 0 {
+            let vbase_lock = MAC_VIRTUAL_BASE_SIZES
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(mut g) = vbase_lock.lock() {
+                g.insert(
+                    did,
+                    (
+                        chosen_spec.pixel_width.max(chosen_spec.width),
+                        chosen_spec.pixel_height.max(chosen_spec.height),
+                    ),
+                );
+            }
         }
         if permanent
             && !monitor.is_virtual
@@ -1816,6 +2023,11 @@ pub fn restore_all_display_resolutions() {
 pub fn init_process_dpi_awareness() {}
 
 extern "C" fn macos_power_will_sleep_cb() {
+    #[cfg(feature = "role-agent")]
+    crate::agent_host::notify_active_host_power_evict(
+        "host_power_suspend",
+        "被控端已进入休眠，远程连接已自动断开",
+    );
     kuku_remote::cloud::notify_host_power_suspending_and_wait(
         std::time::Duration::from_millis(400),
     );
@@ -1825,12 +2037,29 @@ extern "C" fn macos_power_did_wake_cb() {
     kuku_remote::cloud::set_host_power_suspended(false);
 }
 
+extern "C" fn macos_power_will_poweroff_cb() {
+    #[cfg(feature = "role-agent")]
+    if !crate::agent_host::is_host_reboot_in_progress() {
+        crate::agent_host::notify_active_host_power_evict(
+            "host_power_shutdown",
+            "被控端正在关机，远程连接已自动断开",
+        );
+    }
+    kuku_remote::cloud::notify_host_power_suspending_and_wait(
+        std::time::Duration::from_millis(400),
+    );
+}
+
 pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
     if cfg!(test) {
         return;
     }
     unsafe {
-        kuku_macos_install_power_sleep_observer(macos_power_will_sleep_cb, macos_power_did_wake_cb);
+        kuku_macos_install_power_sleep_observer(
+            macos_power_will_sleep_cb,
+            macos_power_did_wake_cb,
+            macos_power_will_poweroff_cb,
+        );
     }
     if kuku_remote::cloud::is_host_power_suspended() {
         unsafe {
@@ -1850,6 +2079,40 @@ pub fn sync_controller_app_nap_keepawake(active: bool) {
     }
     unsafe {
         kuku_macos_set_controller_app_nap_disabled(i32::from(active));
+    }
+}
+
+pub fn activate_app_foreground() {
+    if cfg!(test) {
+        return;
+    }
+    unsafe {
+        kuku_macos_activate_app();
+    }
+}
+
+pub fn clear_local_event_suppression() {
+    if cfg!(test) {
+        return;
+    }
+    unsafe {
+        kuku_macos_clear_local_event_suppression();
+    }
+}
+
+pub fn start_relative_mouse_monitor(cb: extern "C" fn(f64, f64, u8, u8)) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    unsafe { kuku_macos_start_relative_mouse_monitor(cb) != 0 }
+}
+
+pub fn stop_relative_mouse_monitor() {
+    if cfg!(test) {
+        return;
+    }
+    unsafe {
+        kuku_macos_stop_relative_mouse_monitor();
     }
 }
 
@@ -1957,9 +2220,13 @@ pub fn release_single_instance_mutex() {
             }
 }
 
+pub fn has_screen_capture_permission_fast() -> bool {
+    unsafe { kuku_macos_preflight_screen_capture() != 0 }
+}
+
 pub fn core_capture_input_permissions() -> (bool, bool) {
     (
-        unsafe { kuku_macos_preflight_screen_capture() != 0 },
+        has_screen_capture_permission_fast(),
         unsafe { kuku_macos_is_accessibility_trusted() != 0 },
     )
 }
@@ -2022,6 +2289,9 @@ unsafe fn start_macos_capture_checked(
 ) -> i32 {
     let rc = unsafe { kuku_macos_capture_start_ex(display_id, max_w, max_h, fps, mark_primary) };
     if rc < 0 {
+        if rc == -7 {
+            return rc;
+        }
         if rc == -4 {
             request_screen_capture_tcc_once();
         }
@@ -2068,7 +2338,7 @@ pub fn request_permission(kind: &str) -> bool {
 }
 
 const MAC_TARGET_ALL_DISPLAYS: u64 = u64::MAX;
-const MAC_ALL_COMP_RING_CAP: usize = 96;
+const MAC_ALL_COMP_RING_CAP: usize = 32;
 const MAC_ALL_COMP_IDLE_TIMEOUT_MS: u64 = 3_500;
 const MAC_MAX_CONCURRENT_DISPLAYS: usize = 4;
 
@@ -2151,7 +2421,7 @@ fn mac_all_comp() -> &'static std::sync::Arc<MacAllCompShared> {
         std::sync::Arc::new(MacAllCompShared {
             prefer_h264: std::sync::atomic::AtomicBool::new(true),
             prefer_hevc: std::sync::atomic::AtomicBool::new(false),
-            bitrate_bps: std::sync::atomic::AtomicU32::new(8_000_000),
+            bitrate_bps: std::sync::atomic::AtomicU32::new(24_000_000),
             max_short_edge: std::sync::atomic::AtomicU32::new(0),
             target_fps: std::sync::atomic::AtomicU32::new(60),
             force_keyframe: std::sync::atomic::AtomicBool::new(true),
@@ -2201,7 +2471,7 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
         }
 
         let tick_started = std::time::Instant::now();
-        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 60);
+        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 144);
         let mons = list_monitors();
         let active_mons: Vec<DesktopMonitorInfo> = mons
             .into_iter()
@@ -2324,7 +2594,7 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
                     let bps = shared
                         .bitrate_bps
                         .load(Ordering::Acquire)
-                        .clamp(100_000, 60_000_000);
+                        .clamp(100_000, 100_000_000);
                     let need_new_enc = match &encoder {
                         None => true,
                         Some((_, enc)) => enc.dimensions() != (canvas_w, canvas_h),
@@ -2385,7 +2655,7 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
             }
         }
 
-        let frame_budget = std::time::Duration::from_micros((1_000_000 / u64::from(fps)).max(8_000));
+        let frame_budget = std::time::Duration::from_micros((1_000_000 / u64::from(fps)).max(6_500));
         let elapsed = tick_started.elapsed();
         if elapsed < frame_budget
             && let Ok(g) = shared.mu.lock()
@@ -2407,7 +2677,7 @@ fn ensure_mac_all_displays_compositor_started(fps: u32) -> bool {
         return false;
     }
 
-    let comp_fps = fps.clamp(15, 60);
+    let comp_fps = fps.clamp(15, 144);
     let mut started_any = false;
     for m in &active_mons {
         let did = m.native_id as u32;
@@ -2467,7 +2737,7 @@ fn take_mac_all_comp_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
     let shared = mac_all_comp();
     shared.last_poll_ms.store(now_monotonic_ms(), Ordering::Release);
     if !shared.worker_alive.load(Ordering::Acquire) {
-        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 60);
+        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 144);
         let _ = ensure_mac_all_displays_compositor_started(fps);
     }
 
@@ -2538,7 +2808,7 @@ fn take_mac_all_comp_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
     let shared = mac_all_comp();
     shared.last_poll_ms.store(now_monotonic_ms(), Ordering::Release);
     if !shared.worker_alive.load(Ordering::Acquire) {
-        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 60);
+        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 144);
         let _ = ensure_mac_all_displays_compositor_started(fps);
     }
     let guard = shared.mu.lock().ok()?;
@@ -2565,16 +2835,16 @@ fn ensure_capture_alive_if_permitted() {
     }
     let active_target = current_active_mac_target();
     if active_target == MAC_TARGET_ALL_DISPLAYS {
+        if !has_screen_capture_permission_fast() {
+            return;
+        }
         unsafe {
-            if kuku_macos_preflight_screen_capture() == 0 {
-                return;
-            }
             kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled());
         }
         let fps = mac_all_comp()
             .target_fps
             .load(std::sync::atomic::Ordering::Acquire)
-            .clamp(15, 60);
+            .clamp(15, 144);
         let _ = ensure_mac_all_displays_compositor_started(fps);
         return;
     }
@@ -2582,7 +2852,7 @@ fn ensure_capture_alive_if_permitted() {
         let target_did = active_target as u32;
         if target_did != 0 {
             if kuku_macos_capture_is_active_for_display(target_did) != 0
-                || kuku_macos_preflight_screen_capture() == 0
+                || !has_screen_capture_permission_fast()
             {
                 return;
             }
@@ -2596,7 +2866,7 @@ fn ensure_capture_alive_if_permitted() {
             let _ = start_macos_capture_checked(target_did, 1920, 1200, fps, 1);
             return;
         }
-        if kuku_macos_capture_is_active() != 0 || kuku_macos_preflight_screen_capture() == 0 {
+        if kuku_macos_capture_is_active() != 0 || !has_screen_capture_permission_fast() {
             return;
         }
         kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled());
@@ -2700,7 +2970,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
     if cfg!(test) {
         return false;
     }
-    if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
+    if !has_screen_capture_permission_fast() {
         request_screen_capture_tcc_once();
     }
     unsafe { kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled()) };
@@ -2761,7 +3031,25 @@ pub fn stop_capture() {
         }
         shared.cv.notify_all();
     }
+    if let Some(audio_lock) = MAC_AUDIO_STATE.get()
+        && let Ok(mut st) = audio_lock.lock()
+    {
+        st.ring.clear();
+        st.last_raw_seq = 0;
+        st.last_push_ms = 0;
+        st.diag.logged_first_sample = false;
+        st.diag.last_stage = 0;
+        st.diag.last_poll_ms = 0;
+    }
     unsafe { kuku_macos_capture_stop() };
+}
+
+pub fn take_user_stopped_capture() -> bool {
+    unsafe { kuku_macos_capture_take_user_stopped() != 0 }
+}
+
+pub fn has_any_active_capture_stream() -> bool {
+    unsafe { kuku_macos_capture_has_any_stream() != 0 }
 }
 
 pub fn set_h264_mode(enabled: bool) {
@@ -2798,10 +3086,14 @@ pub fn set_hevc_mode(enabled: bool) {
 
 pub fn set_h264_bitrate(bitrate_bps: u32) {
     mac_all_comp().bitrate_bps.store(
-        bitrate_bps.clamp(100_000, 60_000_000),
+        bitrate_bps.clamp(100_000, 100_000_000),
         std::sync::atomic::Ordering::Release,
     );
     unsafe { kuku_macos_capture_set_h264_bitrate(bitrate_bps) };
+}
+
+pub fn set_h264_quality_bounds(ratio: f32, qp_min: u8, qp_max: u8) {
+    unsafe { kuku_macos_capture_set_quality_bounds(ratio, qp_min, qp_max) };
 }
 
 pub fn set_max_height(max_h: u32) {
@@ -2819,7 +3111,7 @@ pub fn set_capture_fps(fps: u32) {
     let shared = mac_all_comp();
     shared
         .target_fps
-        .store(fps.clamp(15, 60), std::sync::atomic::Ordering::Release);
+        .store(fps.clamp(15, 144), std::sync::atomic::Ordering::Release);
     shared.cv.notify_all();
     unsafe { kuku_macos_capture_set_fps(fps) };
 }
@@ -2846,7 +3138,7 @@ pub fn request_h264_keyframe() {
 pub fn wake_capture(wake_fps: u32) {
     if let Some(shared) = MAC_ALL_COMP.get() {
         let cur = shared.target_fps.load(std::sync::atomic::Ordering::Acquire);
-        let next = wake_fps.clamp(15, 60);
+        let next = wake_fps.clamp(15, 144);
         if next > cur {
             shared
                 .target_fps
@@ -2857,11 +3149,15 @@ pub fn wake_capture(wake_fps: u32) {
     unsafe { kuku_macos_capture_wake(wake_fps) };
 }
 
-pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
+#[allow(clippy::type_complexity)]
+pub fn take_captured_video_with_dirty(
+    after_seq: u32,
+) -> Option<(bool, u32, u32, u32, bool, Vec<u8>, Option<(u8, Vec<u8>)>)> {
     ensure_capture_alive_if_permitted();
     let active_target = current_active_mac_target();
     if active_target == MAC_TARGET_ALL_DISPLAYS {
-        return take_mac_all_comp_video(after_seq);
+        return take_mac_all_comp_video(after_seq)
+            .map(|(hevc, w, h, seq, key, data)| (hevc, w, h, seq, key, data, None));
     }
     let did = active_target as u32;
     let mut w = 0u32;
@@ -2871,8 +3167,11 @@ pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
     let mut is_hevc = 0u8;
     let mut ptr_out: *mut u8 = ptr::null_mut();
     let mut len_out: usize = 0;
+    let mut dirty_cols = 0u8;
+    let mut dirty_buf = [0u8; 1024];
+    let mut dirty_len = 0usize;
     let ok = unsafe {
-        kuku_macos_capture_take_video_for_display(
+        kuku_macos_capture_take_video_with_dirty_for_display(
             did,
             after_seq,
             &mut w,
@@ -2882,6 +3181,10 @@ pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
             &mut is_hevc,
             &mut ptr_out,
             &mut len_out,
+            &mut dirty_cols,
+            dirty_buf.as_mut_ptr(),
+            dirty_buf.len(),
+            &mut dirty_len,
         )
     };
     if ok != 1 || ptr_out.is_null() || len_out == 0 {
@@ -2889,7 +3192,196 @@ pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
     }
     let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
     unsafe { kuku_macos_free_buffer(ptr_out) };
-    Some((is_hevc != 0, w, h, seq, is_key != 0, data))
+    let dirty_opt = if dirty_cols > 0 && dirty_len > 0 && dirty_len <= dirty_buf.len() {
+        Some((dirty_cols, dirty_buf[..dirty_len].to_vec()))
+    } else {
+        None
+    };
+    Some((is_hevc != 0, w, h, seq, is_key != 0, data, dirty_opt))
+}
+
+pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
+    take_captured_video_with_dirty(after_seq)
+        .map(|(hevc, w, h, seq, key, data, _)| (hevc, w, h, seq, key, data))
+}
+
+#[derive(Default)]
+struct MacAudioDiagTracker {
+    last_poll_ms: u64,
+    last_drop_log_ms: u64,
+    last_stage: u32,
+    last_code: i32,
+    last_domain: String,
+    last_route_rebinds: u32,
+    last_stall_rebinds: u32,
+    last_early_drops: u64,
+    logged_first_sample: bool,
+    initialized: bool,
+}
+
+fn mac_audio_stage_label(stage: u32) -> &'static str {
+    match stage {
+        0 => "idle",
+        1 => "starting",
+        2 => "started",
+        3 => "streaming",
+        4 => "error",
+        5 => "tcc_denied",
+        6 => "user_stopped",
+        7 => "route_rebind",
+        8 => "stall_rebind",
+        9 => "preflight_blocked",
+        10 => "reaped_idle",
+        _ => "unknown",
+    }
+}
+
+fn mac_audio_drop_reason_label(reason: u32) -> &'static str {
+    match reason {
+        0 => "none",
+        1 => "no_format",
+        2 => "bad_asbd",
+        3 => "zero_frames",
+        4 => "bad_bits",
+        5 => "size_query",
+        6 => "alloc",
+        7 => "get_abl",
+        8 => "zero_stride",
+        9 => "zero_total_frames",
+        10 => "invalid_sample_buffer",
+        11 => "inactive_stream",
+        _ => "unknown",
+    }
+}
+
+fn mac_audio_diag_domain_str(domain: &[u8; 64]) -> String {
+    let len = domain.iter().position(|&b| b == 0).unwrap_or(domain.len());
+    String::from_utf8_lossy(&domain[..len]).into_owned()
+}
+
+fn poll_and_record_mac_audio_diag(tracker: &mut MacAudioDiagTracker, now_ms: u64) {
+    if cfg!(test) {
+        return;
+    }
+    if tracker.initialized && now_ms.saturating_sub(tracker.last_poll_ms) < 250 {
+        return;
+    }
+    tracker.last_poll_ms = now_ms;
+    let mut diag = MacAudioDiagSnapshot::default();
+    unsafe { kuku_macos_capture_get_audio_diag(&mut diag) };
+    let domain = mac_audio_diag_domain_str(&diag.domain);
+    let stage_name = mac_audio_stage_label(diag.stage);
+
+    if diag.route_rebinds > tracker.last_route_rebinds {
+        tracker.last_route_rebinds = diag.route_rebinds;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "audio.macos",
+            &format!(
+                "default output device route changed; rebinding dedicated SCStream audio (route_rebinds={} display={} callbacks_rx={} frames_pushed={})",
+                diag.route_rebinds, diag.bound_display_id, diag.callbacks_rx, diag.frames_pushed
+            ),
+        );
+    }
+
+    if diag.stall_rebinds > tracker.last_stall_rebinds {
+        tracker.last_stall_rebinds = diag.stall_rebinds;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "audio.macos",
+            &format!(
+                "0 audio callbacks >3s while polled; triggered stall rebind (stall_rebinds={} display={} callbacks_rx={} early_drops={})",
+                diag.stall_rebinds, diag.bound_display_id, diag.callbacks_rx, diag.early_drops
+            ),
+        );
+    }
+
+    if !tracker.logged_first_sample && diag.frames_pushed > 0 {
+        tracker.logged_first_sample = true;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "audio.macos",
+            &format!(
+                "system audio streaming active (rate={}Hz ch={} bits={} flags=0x{:x} callbacks_rx={} frames_pushed={} early_drops={} display={})",
+                diag.sample_rate,
+                diag.channels,
+                diag.bits,
+                diag.flags,
+                diag.callbacks_rx,
+                diag.frames_pushed,
+                diag.early_drops,
+                diag.bound_display_id
+            ),
+        );
+    }
+
+    let state_changed = !tracker.initialized
+        || diag.stage != tracker.last_stage
+        || diag.code != tracker.last_code
+        || domain != tracker.last_domain;
+    if state_changed {
+        let is_warn = matches!(diag.stage, 4 | 5 | 6 | 9);
+        let should_log = is_warn
+            || matches!(diag.stage, 2 | 3 | 10)
+            || (tracker.initialized && diag.stage == 0 && tracker.last_stage != 0);
+        if should_log {
+            let level = if is_warn {
+                kuku_proto::DiagLevel::Warn
+            } else {
+                kuku_proto::DiagLevel::Info
+            };
+            let dom_display = if domain.is_empty() {
+                "-"
+            } else {
+                domain.as_str()
+            };
+            kuku_proto::record_diag(
+                level,
+                "audio.macos",
+                &format!(
+                    "stage={stage_name} domain={dom_display} code={} display={} callbacks_rx={} frames_pushed={} early_drops={} rate={} ch={} bits={} flags=0x{:x}",
+                    diag.code,
+                    diag.bound_display_id,
+                    diag.callbacks_rx,
+                    diag.frames_pushed,
+                    diag.early_drops,
+                    diag.sample_rate,
+                    diag.channels,
+                    diag.bits,
+                    diag.flags
+                ),
+            );
+        }
+        tracker.last_stage = diag.stage;
+        tracker.last_code = diag.code;
+        tracker.last_domain = domain;
+    }
+
+    if diag.early_drops > tracker.last_early_drops
+        && now_ms.saturating_sub(tracker.last_drop_log_ms) >= 5_000
+    {
+        let delta = diag.early_drops.saturating_sub(tracker.last_early_drops);
+        tracker.last_early_drops = diag.early_drops;
+        tracker.last_drop_log_ms = now_ms;
+        let drop_reason = mac_audio_drop_reason_label(diag.last_drop_reason);
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "audio.macos",
+            &format!(
+                "early audio drops detected (+{delta}, total={}, callbacks_rx={}, frames_pushed={}, rate={}Hz, ch={}, bits={}, flags=0x{:x}, last_drop_reason={drop_reason}, last_drop_status={})",
+                diag.early_drops,
+                diag.callbacks_rx,
+                diag.frames_pushed,
+                diag.sample_rate,
+                diag.channels,
+                diag.bits,
+                diag.flags,
+                diag.last_drop_status
+            ),
+        );
+    }
+
+    tracker.initialized = true;
 }
 
 struct MacEncodedAudioState {
@@ -2897,6 +3389,7 @@ struct MacEncodedAudioState {
     last_push_ms: u64,
     encoder: kuku_proto::ImaAdpcmStereoEncoder,
     ring: std::collections::VecDeque<(u32, std::sync::Arc<Vec<u8>>)>,
+    diag: MacAudioDiagTracker,
 }
 
 static MAC_AUDIO_STATE: std::sync::OnceLock<std::sync::Mutex<MacEncodedAudioState>> =
@@ -2909,6 +3402,7 @@ pub fn take_captured_audio(after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8
             last_push_ms: 0,
             encoder: kuku_proto::ImaAdpcmStereoEncoder::new(24_000),
             ring: std::collections::VecDeque::with_capacity(32),
+            diag: MacAudioDiagTracker::default(),
         })
     });
     let mut st = lock.lock().ok()?;
@@ -2936,6 +3430,7 @@ pub fn take_captured_audio(after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8
             st.ring.push_back((enc_seq, std::sync::Arc::new(pkt)));
         }
     }
+    poll_and_record_mac_audio_diag(&mut st.diag, now_ms);
     if st.ring.is_empty() {
         return None;
     }
@@ -3015,6 +3510,90 @@ pub fn take_captured_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
     Some((w, h, seq, data))
 }
 
+/// One-shot lazy RGBA peek for KuKu-GFX idle sharpening on macOS without extending
+/// `_rgbaSubscriberUntilNs` (so 60–144Hz motion frames remain zero-copy VideoToolbox).
+pub fn peek_lazy_idle_rgba(since_h264_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
+    ensure_capture_alive_if_permitted();
+    let active_target = current_active_mac_target();
+    if active_target == MAC_TARGET_ALL_DISPLAYS {
+        return take_mac_all_comp_rgba(since_h264_seq);
+    }
+    let did = active_target as u32;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut seq = 0u32;
+    let mut ptr_out: *mut u8 = ptr::null_mut();
+    let mut len_out: usize = 0;
+    let ok = unsafe {
+        kuku_macos_capture_peek_lazy_rgba_for_display(
+            did,
+            since_h264_seq,
+            &mut w,
+            &mut h,
+            &mut seq,
+            &mut ptr_out,
+            &mut len_out,
+        )
+    };
+    if ok != 1 || ptr_out.is_null() || len_out == 0 {
+        return None;
+    }
+    let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
+    unsafe { kuku_macos_free_buffer(ptr_out) };
+    Some((w, h, seq, data))
+}
+
+/// Zero-`malloc` one-shot lazy RGBA peek writing directly into `dst` (resized once if needed).
+/// NEVER extends `_rgbaSubscriberUntilNs`, so 60–144Hz motion stays 100% zero-copy VideoToolbox.
+pub fn peek_lazy_idle_rgba_into(
+    since_h264_seq: u32,
+    dst: &mut Vec<u8>,
+) -> Option<(u32, u32, u32)> {
+    ensure_capture_alive_if_permitted();
+    let active_target = current_active_mac_target();
+    if active_target == MAC_TARGET_ALL_DISPLAYS {
+        let (w, h, seq, data) = take_mac_all_comp_rgba(since_h264_seq)?;
+        *dst = data;
+        return Some((w, h, seq));
+    }
+    let did = active_target as u32;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut seq = 0u32;
+    let mut needed: usize = 0;
+    for _ in 0..2 {
+        let rc = unsafe {
+            kuku_macos_capture_copy_lazy_rgba_into_for_display(
+                did,
+                since_h264_seq,
+                &mut w,
+                &mut h,
+                &mut seq,
+                if dst.capacity() > 0 {
+                    dst.as_mut_ptr()
+                } else {
+                    ptr::null_mut()
+                },
+                dst.capacity(),
+                &mut needed,
+            )
+        };
+        if rc == 1 {
+            if needed == 0 || needed > dst.capacity() {
+                return None;
+            }
+            unsafe { dst.set_len(needed) };
+            return Some((w, h, seq));
+        } else if rc == 2 && needed > 0 {
+            dst.clear();
+            dst.reserve(needed);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
 fn now_monotonic_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3044,13 +3623,29 @@ fn decode_macos_cg_wheel_phases(phase_flags: u8) -> (i64, i64) {
     (cg_scroll_phase, cg_momentum_phase)
 }
 
-/// Converts KRP wheel scroll deltas into Quartz `CGEventCreateScrollWheelEvent2` parameters
-/// `(units, wheel1_y, wheel2_x, is_continuous, precise_dy, precise_dx)`:
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MacosWheelParams {
+    unit: u32,
+    wy: i32,
+    wx: i32,
+    is_continuous: bool,
+    point_dy: i32,
+    point_dx: i32,
+    fixed_dy: f64,
+    fixed_dx: f64,
+}
+
+/// Converts KRP wheel scroll deltas into Quartz `CGEventCreateScrollWheelEvent2` parameters:
 /// - `line_units = true`: discrete notched mouse wheel (`kCGScrollEventUnitLine`, `is_continuous = false`),
 ///   preserving small fractional notches (`|d| >= 0.05` -> `±1` line) without rounding to `0`.
-/// - `line_units = false`: smooth pixel-accurate trackpad / 2-finger gesture (`kCGScrollEventUnitPixel`,
-///   `is_continuous = true`), preserving exact sub-pixel `f64` `PointDeltaAxis1/2` values so gentle
-///   `< 0.5px` trackpad glides never stall in a rounding deadzone and never invert direction.
+/// - `line_units = false && has_phase = true`: phased macOS trackpad / 2-finger gesture
+///   (`kCGScrollEventUnitPixel`, `is_continuous = true`), preserving integer `PointDeltaAxis1/2`
+///   (`>= ±1` when `|d| >= 0.05`) and fractional `FixedPtDeltaAxis1/2 = d / 10.0` so gentle `< 0.5px`
+///   trackpad glides never stall at `0` (CoreGraphics `PointDeltaAxis1/2` are integer fields).
+/// - `line_units = false && has_phase = false`: unphased PC/WebView2 mouse wheel or Windows Precision
+///   Touchpad (`phase_flags == 0`), mapped onto discrete `kCGScrollEventUnitPixel` with
+///   `is_continuous = false` (`hasPreciseScrollingDeltas = NO`) and scaled (`0.32x` tenth-lines) so
+///   AppKit/WebKit/Chromium/games never drop continuous events that lack `Began`/`Ended` phases.
 /// - When `has_phase_boundary` is `true` (`Began` / `Ended` / `Cancelled` / `MayBegin` / `MomentumEnd`),
 ///   zero-delta `(0.0, 0.0)` phase packets are preserved so Safari/Finder/NSScrollView finish swipe-back,
 ///   rubber-band, and page-snap animations cleanly.
@@ -3058,78 +3653,142 @@ fn quantize_macos_scroll_wheel_with_phase(
     line_units: bool,
     dx: f32,
     dy: f32,
-    has_phase_boundary: bool,
-) -> Option<(u32, i32, i32, bool, f64, f64)> {
+    has_phase: bool,
+) -> Option<MacosWheelParams> {
     if !dx.is_finite() || !dy.is_finite() {
         return None;
     }
     if dx.abs() < 0.005 && dy.abs() < 0.005 {
-        if has_phase_boundary && !line_units {
-            return Some((K_CG_SCROLL_UNIT_PIXEL, 0, 0, true, 0.0, 0.0));
+        if has_phase && !line_units {
+            return Some(MacosWheelParams {
+                unit: K_CG_SCROLL_UNIT_PIXEL,
+                wy: 0,
+                wx: 0,
+                is_continuous: true,
+                point_dy: 0,
+                point_dx: 0,
+                fixed_dy: 0.0,
+                fixed_dx: 0.0,
+            });
         }
         return None;
     }
-    if line_units {
-        let quantize_line = |v: f32| -> i32 {
-            if v.abs() < 0.05 {
-                0
+    let quantize_nonzero = |v: f64, min_abs: f64, clamp_abs: f64| -> i32 {
+        if v.abs() < min_abs {
+            0
+        } else {
+            let r = v.round().clamp(-clamp_abs, clamp_abs) as i32;
+            if r != 0 {
+                r
+            } else if v > 0.0 {
+                1
             } else {
-                let r = v.round().clamp(-120.0, 120.0) as i32;
-                if r != 0 {
-                    r
-                } else if v > 0.0 {
-                    1
-                } else {
-                    -1
-                }
+                -1
             }
-        };
-        let wy = quantize_line(dy);
-        let wx = quantize_line(dx);
+        }
+    };
+    if line_units {
+        let wy = quantize_nonzero(f64::from(dy), 0.05, 120.0);
+        let wx = quantize_nonzero(f64::from(dx), 0.05, 120.0);
         if wy == 0 && wx == 0 {
             return None;
         }
-        Some((
-            K_CG_SCROLL_UNIT_LINE,
+        Some(MacosWheelParams {
+            unit: K_CG_SCROLL_UNIT_LINE,
             wy,
             wx,
-            false,
-            f64::from(wy),
-            f64::from(wx),
-        ))
-    } else {
+            is_continuous: false,
+            point_dy: wy,
+            point_dx: wx,
+            fixed_dy: f64::from(wy),
+            fixed_dx: f64::from(wx),
+        })
+    } else if has_phase {
         let py = f64::from(dy).clamp(-2400.0, 2400.0);
         let px = f64::from(dx).clamp(-2400.0, 2400.0);
-        let quantize_px = |v: f64| -> i32 {
-            if v.abs() < 0.05 {
-                0
-            } else {
-                let r = v.round() as i32;
-                if r != 0 {
-                    r
-                } else if v > 0.0 {
-                    1
-                } else {
-                    -1
-                }
-            }
+        let wy = quantize_nonzero(py, 0.05, 2400.0);
+        let wx = quantize_nonzero(px, 0.05, 2400.0);
+        Some(MacosWheelParams {
+            unit: K_CG_SCROLL_UNIT_PIXEL,
+            wy,
+            wx,
+            is_continuous: true,
+            point_dy: wy,
+            point_dx: wx,
+            fixed_dy: py / 10.0,
+            fixed_dx: px / 10.0,
+        })
+    } else {
+        // Unphased desktop mouse wheel / Precision Touchpad (`phase_flags == 0`):
+        // scale pixel deltas into discrete `is_continuous = false` macOS tenth-line units (`~3.7`
+        // lines per standard `115px` Windows wheel tick) while keeping `FixedPtDeltaAxis1/2` smooth.
+        const UNPHASED_PIXEL_TO_TENTH_LINES: f64 = 0.32;
+        let py = f64::from(dy).clamp(-2400.0, 2400.0);
+        let px = f64::from(dx).clamp(-2400.0, 2400.0);
+        let scaled_py = py * UNPHASED_PIXEL_TO_TENTH_LINES;
+        let scaled_px = px * UNPHASED_PIXEL_TO_TENTH_LINES;
+        let wy = if py.abs() < 0.05 {
+            0
+        } else {
+            quantize_nonzero(scaled_py, 0.0, 768.0)
         };
-        let wy = quantize_px(py);
-        let wx = quantize_px(px);
-        if wy == 0 && wx == 0 && py.abs() < 0.05 && px.abs() < 0.05 && !has_phase_boundary {
+        let wx = if px.abs() < 0.05 {
+            0
+        } else {
+            quantize_nonzero(scaled_px, 0.0, 768.0)
+        };
+        if wy == 0 && wx == 0 {
             return None;
         }
-        Some((K_CG_SCROLL_UNIT_PIXEL, wy, wx, true, py, px))
+        Some(MacosWheelParams {
+            unit: K_CG_SCROLL_UNIT_PIXEL,
+            wy,
+            wx,
+            is_continuous: false,
+            point_dy: wy,
+            point_dx: wx,
+            fixed_dy: scaled_py / 10.0,
+            fixed_dx: scaled_px / 10.0,
+        })
     }
 }
 
-#[cfg(test)]
-fn quantize_macos_scroll_wheel(
-    line_units: bool,
-    dx: f32,
-    dy: f32,
-) -> Option<(u32, i32, i32, bool, f64, f64)> {
-    quantize_macos_scroll_wheel_with_phase(line_units, dx, dy, false)
+/// Runs `build_event` with a persistent `kCGEventSourceStatePrivate` source (and 0s local suppression
+/// interval) so WindowServer sees consistent mouse button and scroll state across `DOWN -> DRAGGED -> UP`.
+unsafe fn with_private_cg_event_source<R>(build_event: impl FnOnce(*mut c_void) -> R) -> R {
+    static SOURCE: std::sync::OnceLock<std::sync::Mutex<usize>> = std::sync::OnceLock::new();
+    let lock = SOURCE.get_or_init(|| {
+        let ptr = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE) };
+        if !ptr.is_null() {
+            unsafe {
+                CGEventSourceSetLocalEventsSuppressionInterval(ptr, 0.0);
+            }
+        }
+        std::sync::Mutex::new(ptr as usize)
+    });
+    match lock.lock() {
+        Ok(guard) => build_event(*guard as *mut c_void),
+        Err(_) => build_event(ptr::null_mut()),
+    }
+}
+
+fn next_other_mouse_event_number(ev_type: u32, button: u32) -> i64 {
+    static NEXT_NUM: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+    static ACTIVE_NUMS: std::sync::OnceLock<std::sync::Mutex<[i64; 32]>> =
+        std::sync::OnceLock::new();
+    let idx = (button as usize).min(31);
+    let table = ACTIVE_NUMS.get_or_init(|| std::sync::Mutex::new([0; 32]));
+    let Ok(mut guard) = table.lock() else {
+        return 1;
+    };
+    if ev_type == K_CG_EVENT_OTHER_MOUSE_DOWN {
+        let n = NEXT_NUM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        guard[idx] = n;
+        n
+    } else {
+        let existing = guard[idx];
+        if existing > 0 { existing } else { 1 }
+    }
 }
 
 #[inline]
@@ -3158,10 +3817,22 @@ fn post_mouse_event_with_flags(
         return;
     }
     unsafe {
-        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
-        let ev = CGEventCreateMouseEvent(src, ev_type, pt, button);
+        let ev = with_private_cg_event_source(|src| CGEventCreateMouseEvent(src, ev_type, pt, button));
         if !ev.is_null() {
             CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, KUKU_SYNTHETIC_EVENT_MAGIC);
+            if matches!(
+                ev_type,
+                K_CG_EVENT_OTHER_MOUSE_DOWN
+                    | K_CG_EVENT_OTHER_MOUSE_UP
+                    | K_CG_EVENT_OTHER_MOUSE_DRAGGED
+            ) {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, i64::from(button));
+                CGEventSetIntegerValueField(
+                    ev,
+                    K_CG_MOUSE_EVENT_NUMBER,
+                    next_other_mouse_event_number(ev_type, button),
+                );
+            }
             if let Some(cs) = click_state {
                 CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, cs);
             }
@@ -3172,9 +3843,6 @@ fn post_mouse_event_with_flags(
             CGEventSetFlags(ev, cg_flags);
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev.cast());
-        }
-        if !src.is_null() {
-            CFRelease(src);
         }
     }
 }
@@ -3387,6 +4055,22 @@ fn compute_macos_mouse_event_delta(
     }
 }
 
+fn resolve_macos_cursor_point(
+    monitor: &DesktopMonitorInfo,
+    state: &DesktopInputState,
+) -> (f64, f64) {
+    if state.seeded_abs {
+        (state.last_abs_x, state.last_abs_y)
+    } else if !cfg!(test)
+        && let Some(cur) = current_quartz_cursor_pos()
+    {
+        cur
+    } else {
+        let (ox, oy, mw, mh) = resolve_live_monitor_bounds_f64(monitor);
+        (ox + mw * 0.5, oy + mh * 0.5)
+    }
+}
+
 /// Posts a zero-displacement `kCGEventMouseMoved` with non-zero `K_CG_MOUSE_EVENT_DELTA_X = 1`
 /// at the exact current Quartz cursor position so macOS WindowServer immediately clears
 /// `[NSCursor setHiddenUntilMouseMoves:YES]` after synthetic keystrokes in Locked Mouse mode
@@ -3398,14 +4082,7 @@ fn unobscure_cursor_after_keystroke_if_captured(
     if cfg!(test) || !super::is_cursor_capture_enabled() || state.last_buttons != 0 {
         return;
     }
-    let (px, py) = if state.seeded_abs {
-        (state.last_abs_x, state.last_abs_y)
-    } else if let Some(cur) = current_quartz_cursor_pos() {
-        cur
-    } else {
-        let (ox, oy, mw, mh) = resolve_live_monitor_bounds_f64(monitor);
-        (ox + mw * 0.5, oy + mh * 0.5)
-    };
+    let (px, py) = resolve_macos_cursor_point(monitor, state);
     post_mouse_event_with_flags(
         K_CG_EVENT_MOUSE_MOVED,
         CGPoint { x: px, y: py },
@@ -3414,6 +4091,14 @@ fn unobscure_cursor_after_keystroke_if_captured(
         Some((1, 0)),
         modifiers_to_cg_flags(state.held_modifier_mask),
     );
+}
+
+pub fn clear_host_guard_dodge_state() {
+    if !cfg!(test) {
+        unsafe {
+            kuku_macos_clear_host_guard_dodge_state();
+        }
+    }
 }
 
 pub fn dispatch_input(
@@ -3482,6 +4167,11 @@ pub fn dispatch_input(
             );
             if *relative && (*x_or_dx != 0 || *y_or_dy != 0) {
                 state.last_rel_move_ms = now_ms;
+            }
+            if !cfg!(test) {
+                unsafe {
+                    kuku_macos_dodge_host_guard_for_remote_point(gx, gy);
+                }
             }
             let pt = CGPoint { x: gx, y: gy };
             let prev = state.last_buttons;
@@ -3622,15 +4312,26 @@ pub fn dispatch_input(
         } => {
             let (cg_scroll_phase, cg_momentum_phase) = decode_macos_cg_wheel_phases(*phase_flags);
             let has_phase = cg_scroll_phase != 0 || cg_momentum_phase != 0;
-            if let Some((unit, wy, wx, is_continuous, py, px)) =
+            if let Some(params) =
                 quantize_macos_scroll_wheel_with_phase(*line_units, *dx, *dy, has_phase)
                 && !cfg!(test)
             {
+                let (gx, gy) = resolve_macos_cursor_point(monitor, state);
                 let flags = modifiers_to_cg_flags(state.held_modifier_mask);
                 unsafe {
-                    let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
-                    let ev = CGEventCreateScrollWheelEvent2(src, unit, 2, wy, wx, 0);
+                    kuku_macos_dodge_host_guard_for_remote_point(gx, gy);
+                    let ev = with_private_cg_event_source(|src| {
+                        CGEventCreateScrollWheelEvent2(
+                            src,
+                            params.unit,
+                            2,
+                            params.wy,
+                            params.wx,
+                            0,
+                        )
+                    });
                     if !ev.is_null() {
+                        CGEventSetLocation(ev, CGPoint { x: gx, y: gy });
                         CGEventSetIntegerValueField(
                             ev,
                             K_CG_EVENT_SOURCE_USER_DATA,
@@ -3639,18 +4340,39 @@ pub fn dispatch_input(
                         CGEventSetIntegerValueField(
                             ev,
                             K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS,
-                            i64::from(is_continuous),
+                            i64::from(params.is_continuous),
                         );
-                        if is_continuous {
-                            CGEventSetDoubleValueField(
+                        if params.is_continuous {
+                            CGEventSetIntegerValueField(
                                 ev,
                                 K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
-                                py,
+                                i64::from(params.point_dy),
+                            );
+                            CGEventSetIntegerValueField(
+                                ev,
+                                K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
+                                i64::from(params.point_dx),
                             );
                             CGEventSetDoubleValueField(
                                 ev,
-                                K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
-                                px,
+                                K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
+                                params.fixed_dy,
+                            );
+                            CGEventSetDoubleValueField(
+                                ev,
+                                K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
+                                params.fixed_dx,
+                            );
+                        } else if params.unit == K_CG_SCROLL_UNIT_PIXEL {
+                            CGEventSetDoubleValueField(
+                                ev,
+                                K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
+                                params.fixed_dy,
+                            );
+                            CGEventSetDoubleValueField(
+                                ev,
+                                K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
+                                params.fixed_dx,
                             );
                         }
                         if cg_scroll_phase != 0 {
@@ -3671,9 +4393,6 @@ pub fn dispatch_input(
                         CGEventPost(K_CG_HID_EVENT_TAP, ev);
                         CFRelease(ev.cast());
                     }
-                    if !src.is_null() {
-                        CFRelease(src);
-                    }
                 }
             }
         }
@@ -3690,16 +4409,10 @@ pub fn dispatch_input(
                 | TrackpadGestureKind::SmartMagnify
                 | TrackpadGestureKind::SwipeNav => {
                     if !cfg!(test) {
-                        let (gx, gy) = if state.seeded_abs {
-                            (state.last_abs_x, state.last_abs_y)
-                        } else if let Some(cur) = current_quartz_cursor_pos() {
-                            cur
-                        } else {
-                            let (ox, oy, mw, mh) = resolve_live_monitor_bounds_f64(monitor);
-                            (ox + mw * 0.5, oy + mh * 0.5)
-                        };
+                        let (gx, gy) = resolve_macos_cursor_point(monitor, state);
                         let cg_flags = modifiers_to_cg_flags(state.held_modifier_mask);
                         unsafe {
+                            kuku_macos_dodge_host_guard_for_remote_point(gx, gy);
                             kuku_macos_post_trackpad_gesture(
                                 *kind as u8,
                                 *phase as u8,
@@ -3982,14 +4695,7 @@ pub fn dispatch_input(
             let held_btns = state.last_buttons;
             state.last_buttons = 0;
             if held_btns != 0 && !cfg!(test) {
-                let (rx, ry) = if state.seeded_abs {
-                    (state.last_abs_x, state.last_abs_y)
-                } else {
-                    current_quartz_cursor_pos().unwrap_or((
-                        (monitor.origin_x as f64) + (monitor.width as f64) * 0.5,
-                        (monitor.origin_y as f64) + (monitor.height as f64) * 0.5,
-                    ))
-                };
+                let (rx, ry) = resolve_macos_cursor_point(monitor, state);
                 let pt = CGPoint { x: rx, y: ry };
                 if (held_btns & 0x01) != 0 {
                     post_mouse_event_ex(
@@ -4175,15 +4881,20 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
 pub fn prepare_virtual_display_driver(
     activate_now: bool,
 ) -> Result<super::VirtualDisplayHostStatus, String> {
+    prepare_virtual_display_driver_with_preset(activate_now, None, None, None)
+}
+
+pub fn prepare_virtual_display_driver_with_preset(
+    activate_now: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    hi_dpi: Option<bool>,
+) -> Result<super::VirtualDisplayHostStatus, String> {
     if activate_now {
-        let _ = create_virtual_display(
-            1920,
-            1080,
-            60,
-            false,
-            Some("KuKu Virtual Display"),
-            None,
-        )?;
+        let w = width.unwrap_or(1920).clamp(800, 3840);
+        let h = height.unwrap_or(1080).clamp(600, 2160);
+        let hd = hi_dpi.unwrap_or(false);
+        let _ = create_virtual_display(w, h, 60, hd, Some("KuKu Virtual Display"), None)?;
     } else {
         let _ = ensure_headless_virtual_display_if_needed();
     }
@@ -4218,18 +4929,22 @@ struct MacClipboardBundleJson {
     #[serde(default)]
     paths: Vec<String>,
     #[serde(default)]
+    has_files: bool,
+    #[serde(default)]
     text: String,
     #[serde(default)]
     image_png_base64: String,
 }
 
 #[cfg_attr(test, allow(unreachable_code))]
-pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+pub fn read_local_clipboard_bundle_ex(
+    include_files: bool,
+) -> Result<super::LocalClipboardBundle, String> {
     #[cfg(test)]
     {
-        return super::test_clipboard_get_bundle();
+        return super::test_clipboard_get_bundle_ex(include_files);
     }
-    let ptr = unsafe { kuku_macos_read_clipboard_bundle_json() };
+    let ptr = unsafe { kuku_macos_read_clipboard_bundle_json(i32::from(include_files)) };
     if ptr.is_null() {
         return Err("MACOS_CLIPBOARD_READ_FAILED: NSPasteboard returned null".into());
     }
@@ -4243,8 +4958,12 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
         .map_err(|e| format!("MACOS_CLIPBOARD_PARSE_FAILED: {e}"))?;
     let updated_at_ms = super::observe_clipboard_seq(parsed.seq);
     let age_ms = super::clipboard_age_ms(updated_at_ms);
-    let files = super::build_clipboard_file_entries(&parsed.paths, 64);
-    if !files.is_empty() {
+    let files = if include_files {
+        super::build_clipboard_file_entries(&parsed.paths, 64)
+    } else {
+        Vec::new()
+    };
+    if !files.is_empty() || (!include_files && parsed.has_files) {
         return Ok(super::LocalClipboardBundle {
             kind: "files".into(),
             text: String::new(),
@@ -4294,6 +5013,14 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
         image_png_base64: None,
         image_sha256: None,
     })
+}
+
+pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+    read_local_clipboard_bundle_ex(crate::is_clipboard_file_sync_enabled())
+}
+
+pub fn open_files_and_folders_privacy_settings() -> Result<bool, String> {
+    Ok(unsafe { kuku_macos_open_files_and_folders_privacy_settings() != 0 })
 }
 
 #[cfg_attr(test, allow(unreachable_code))]
@@ -4868,6 +5595,11 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                         .name("kuku-mac-sleep".into())
                         .spawn(|| {
                             std::thread::sleep(std::time::Duration::from_millis(800));
+                            #[cfg(feature = "role-agent")]
+                            crate::agent_host::notify_active_host_power_evict(
+                                "host_power_suspend",
+                                "被控端已进入休眠，远程连接已自动断开",
+                            );
                             kuku_remote::cloud::notify_host_power_suspending_and_wait(
                                 std::time::Duration::from_millis(400),
                             );
@@ -4918,13 +5650,14 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
     }
 }
 
-pub fn set_privacy_blackout(enabled: bool) {
+pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
     if cfg!(test) {
-        return;
+        return Ok(());
     }
     unsafe {
         kuku_macos_set_privacy_blackout(if enabled { 1 } else { 0 });
     }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -4938,25 +5671,44 @@ mod macos_host_tests {
 
     #[test]
     fn macos_scroll_quantizer_distinguishes_line_wheel_and_subpixel_trackpad_deltas() {
-        assert!(quantize_macos_scroll_wheel(false, 0.0, 0.0).is_none());
-        assert!(quantize_macos_scroll_wheel(true, 0.01, -0.01).is_none());
+        assert!(quantize_macos_scroll_wheel_with_phase(false, 0.0, 0.0, false).is_none());
+        assert!(quantize_macos_scroll_wheel_with_phase(true, 0.01, -0.01, false).is_none());
 
-        // Gentle trackpad glide (`dy = -0.35` px) must NOT round to 0; must set `is_continuous = true`
-        // and preserve exact floating-point `precise_dy = -0.35`.
-        let (unit, wy, wx, cont, py, px) =
-            quantize_macos_scroll_wheel(false, 0.0, -0.35).expect("sub-pixel trackpad glide");
-        assert_eq!(unit, K_CG_SCROLL_UNIT_PIXEL);
-        assert_eq!((wy, wx), (-1, 0));
-        assert!(cont);
-        assert!((py + 0.35).abs() < 1e-5);
-        assert!(px.abs() < 1e-6);
+        // Phased gentle trackpad glide (`dy = -0.35` px) must keep `is_continuous = true`,
+        // preserve non-zero integer `point_dy = -1` (so CoreGraphics doesn't truncate to 0),
+        // and carry exact `fixed_dy = -0.035`.
+        let tp = quantize_macos_scroll_wheel_with_phase(false, 0.0, -0.35, true)
+            .expect("sub-pixel phased trackpad glide");
+        assert_eq!(tp.unit, K_CG_SCROLL_UNIT_PIXEL);
+        assert_eq!((tp.wy, tp.wx), (-1, 0));
+        assert_eq!((tp.point_dy, tp.point_dx), (-1, 0));
+        assert!(tp.is_continuous);
+        assert!((tp.fixed_dy + 0.035).abs() < 1e-6);
+        assert!(tp.fixed_dx.abs() < 1e-6);
+
+        // Unphased PC/Windows mouse wheel (`phase_flags = 0`, `dy = -115.0` px) must emit
+        // discrete `is_continuous = false` so macOS AppKit/WebKit/games do not drop it.
+        let pc_wheel = quantize_macos_scroll_wheel_with_phase(false, 0.0, -115.0, false)
+            .expect("unphased PC mouse wheel");
+        assert_eq!(pc_wheel.unit, K_CG_SCROLL_UNIT_PIXEL);
+        assert!(!pc_wheel.is_continuous);
+        assert_eq!((pc_wheel.wy, pc_wheel.wx), (-37, 0));
+        assert!((pc_wheel.fixed_dy + 3.68).abs() < 1e-5);
+
+        // Unphased small Windows Precision Touchpad delta (`dy = -4.6` px) must remain non-zero.
+        let pc_ptp = quantize_macos_scroll_wheel_with_phase(false, 0.0, -4.6, false)
+            .expect("unphased small precision touchpad delta");
+        assert_eq!(pc_ptp.unit, K_CG_SCROLL_UNIT_PIXEL);
+        assert!(!pc_ptp.is_continuous);
+        assert_eq!((pc_ptp.wy, pc_ptp.wx), (-1, 0));
+        assert!((pc_ptp.fixed_dy + 0.1472).abs() < 1e-5);
 
         // Discrete mouse wheel notch (`line_units = true`, `dy = -2.5` lines) must set `is_continuous = false`
-        let (l_unit, l_wy, l_wx, l_cont, _, _) =
-            quantize_macos_scroll_wheel(true, 0.4, -2.5).expect("discrete wheel notch");
-        assert_eq!(l_unit, K_CG_SCROLL_UNIT_LINE);
-        assert_eq!((l_wy, l_wx), (-3, 1));
-        assert!(!l_cont);
+        let line = quantize_macos_scroll_wheel_with_phase(true, 0.4, -2.5, false)
+            .expect("discrete wheel notch");
+        assert_eq!(line.unit, K_CG_SCROLL_UNIT_LINE);
+        assert_eq!((line.wy, line.wx), (-3, 1));
+        assert!(!line.is_continuous);
     }
 
     #[test]
@@ -4981,6 +5733,8 @@ mod macos_host_tests {
             native_id: 1,
         };
         let mut st = DesktopInputState::default();
+        // Unseeded cursor falls back to monitor center `(960.0, 600.0)`
+        assert_eq!(resolve_macos_cursor_point(&mon, &st), (960.0, 600.0));
         assert!(
             dispatch_input(
                 &mon,
@@ -4998,13 +5752,12 @@ mod macos_host_tests {
             .is_ok()
         );
         // Zero-delta phase-end packet MUST preserve continuous pixel scroll parameters (`(0, 0)`)
-        let (end_unit, end_wy, end_wx, end_cont, end_py, end_px) =
-            quantize_macos_scroll_wheel_with_phase(false, 0.0, 0.0, true)
-                .expect("zero-delta phase-end boundary");
-        assert_eq!(end_unit, K_CG_SCROLL_UNIT_PIXEL);
-        assert_eq!((end_wy, end_wx), (0, 0));
-        assert!(end_cont);
-        assert_eq!((end_py, end_px), (0.0, 0.0));
+        let end = quantize_macos_scroll_wheel_with_phase(false, 0.0, 0.0, true)
+            .expect("zero-delta phase-end boundary");
+        assert_eq!(end.unit, K_CG_SCROLL_UNIT_PIXEL);
+        assert_eq!((end.wy, end.wx), (0, 0));
+        assert!(end.is_continuous);
+        assert_eq!((end.fixed_dy, end.fixed_dx), (0.0, 0.0));
         assert_eq!(
             decode_macos_cg_wheel_phases(kuku_proto::pack_wheel_phase_flags(
                 kuku_proto::WHEEL_PHASE_ENDED,
@@ -5025,6 +5778,46 @@ mod macos_host_tests {
             )
             .is_ok()
         );
+        // Middle mouse button (`0x04`) down -> drag -> up + ReleaseAll state transitions
+        dispatch_input(
+            &mon,
+            &mut st,
+            &KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0x04,
+                x_or_dx: 32_768,
+                y_or_dy: 32_768,
+            },
+        )
+        .unwrap();
+        assert_eq!(st.last_buttons, 0x04);
+        assert!(st.seeded_abs);
+        let (cx, cy) = resolve_macos_cursor_point(&mon, &st);
+        assert!((cx - st.last_abs_x).abs() < 1e-6 && (cy - st.last_abs_y).abs() < 1e-6);
+        dispatch_input(
+            &mon,
+            &mut st,
+            &KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0x04,
+                x_or_dx: 33_000,
+                y_or_dy: 33_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(st.last_buttons, 0x04);
+        dispatch_input(
+            &mon,
+            &mut st,
+            &KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0x00,
+                x_or_dx: 33_000,
+                y_or_dy: 33_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(st.last_buttons, 0x00);
         assert!(
             dispatch_input(
                 &mon,
@@ -5506,7 +6299,7 @@ mod macos_host_tests {
             mk(1280, 828, 2560, 1656, 0),
             mk(1024, 663, 2048, 1326, 0),
         ];
-        let mba_cat = compute_macos_scale_catalog(mba_modes[2], &mba_modes, false, None);
+        let mba_cat = compute_macos_scale_catalog(mba_modes[2], &mba_modes, false, None, None);
         assert_eq!(mba_cat.recommended_percent, Some(175));
         assert_eq!(mba_cat.current_percent, Some(175));
         let mba_pcts: Vec<u32> = mba_cat.options.iter().map(|o| o.percent).collect();
@@ -5523,7 +6316,7 @@ mod macos_host_tests {
             mk(1920, 1080, 3840, 2160, K_DISPLAY_MODE_DEFAULT_FLAG),
             mk(1504, 846, 3008, 1692, 0),
         ];
-        let uhd_cat = compute_macos_scale_catalog(uhd_modes[3], &uhd_modes, false, None);
+        let uhd_cat = compute_macos_scale_catalog(uhd_modes[3], &uhd_modes, false, None, None);
         assert_eq!(uhd_cat.recommended_percent, Some(200));
         assert_eq!(uhd_cat.current_percent, Some(200));
         assert_eq!(
@@ -5537,17 +6330,119 @@ mod macos_host_tests {
             mk(1600, 900, 1600, 900, 0),
             mk(1280, 720, 1280, 720, 0),
         ];
-        let lodpi_cat = compute_macos_scale_catalog(lodpi_modes[0], &lodpi_modes, false, None);
+        let lodpi_cat = compute_macos_scale_catalog(lodpi_modes[0], &lodpi_modes, false, None, None);
         assert!(lodpi_cat.options.is_empty());
 
         // 4. Virtual display (`2560x1440` base) -> 100%, 125%, 150% (rec), 175%, 200%, 225%
         let virt_cur = mk(1706, 960, 3412, 1920, 0);
-        let virt_cat = compute_macos_scale_catalog(virt_cur, &[], true, Some((2560, 1440)));
+        let virt_cat = compute_macos_scale_catalog(virt_cur, &[], true, Some((2560, 1440)), None);
         assert_eq!(virt_cat.recommended_percent, Some(150));
         assert_eq!(virt_cat.current_percent, Some(150));
         assert_eq!(
             virt_cat.options.iter().map(|o| o.percent).collect::<Vec<_>>(),
             vec![100, 125, 150, 175, 200, 225]
         );
+
+        // 5. 4K-bounded virtual display (`3840x2160` maxBounds) excludes HiDPI steps needing >4K backing
+        let virt_4k_cur = mk(1920, 1080, 3840, 2160, 0);
+        let virt_4k_cat = compute_macos_scale_catalog(
+            virt_4k_cur,
+            &[],
+            true,
+            Some((3840, 2160)),
+            Some((3840, 2160)),
+        );
+        assert_eq!(virt_4k_cat.recommended_percent, Some(200));
+        assert_eq!(virt_4k_cat.current_percent, Some(200));
+        assert_eq!(
+            virt_4k_cat.options.iter().map(|o| o.percent).collect::<Vec<_>>(),
+            vec![100, 200, 225, 250, 300]
+        );
+
+        // 6. Initial dims avoid 6K VRAM blowup for 4K HiDPI requests
+        assert_eq!(
+            compute_virtual_display_initial_dims(3840, 2160, true, None),
+            (3840, 2160, 1920, 1080, true)
+        );
+        assert_eq!(
+            compute_virtual_display_initial_dims(3840, 2160, false, None),
+            (3840, 2160, 3840, 2160, false)
+        );
+    }
+
+    #[test]
+    fn macos_audio_planar_f32_sbuf_pushes_frame_without_early_drop() {
+        let mut pushed = 0u32;
+        let mut drops = 0u32;
+        let mut status = -1i32;
+        let rc = unsafe {
+            kuku_macos_selftest_audio_planar_f32_decode(&mut pushed, &mut drops, &mut status)
+        };
+        assert_eq!(rc, 0, "selftest audio CMSampleBuffer construction failed");
+        assert_eq!(pushed, 1, "expected 1 encoded 24kHz audio frame pushed");
+        assert_eq!(drops, 0, "expected 0 early audio drops (last_status={status})");
+        assert_eq!(status, 0);
+    }
+
+    #[test]
+    fn macos_clipboard_bundle_json_serializes_valid_boolean_and_deserializes() {
+        for include_files in [0i32, 1i32] {
+            let ptr = unsafe { kuku_macos_read_clipboard_bundle_json(include_files) };
+            assert!(
+                !ptr.is_null(),
+                "kuku_macos_read_clipboard_bundle_json({include_files}) returned null"
+            );
+            let s = unsafe {
+                let cstr = std::ffi::CStr::from_ptr(ptr.cast());
+                let owned = cstr.to_string_lossy().into_owned();
+                kuku_macos_free_buffer(ptr);
+                owned
+            };
+            let val: serde_json::Value = serde_json::from_str(&s)
+                .unwrap_or_else(|e| panic!("invalid JSON from ObjC clipboard helper: {e}: {s}"));
+            assert!(
+                val.get("has_files").and_then(|v| v.as_bool()).is_some(),
+                "has_files must serialize as a JSON boolean (true/false), not an integer: {s}"
+            );
+            let parsed: Result<MacClipboardBundleJson, _> = serde_json::from_str(&s);
+            assert!(
+                parsed.is_ok(),
+                "MacClipboardBundleJson failed to deserialize ({include_files}): {:?}; payload={s}",
+                parsed.err()
+            );
+        }
+    }
+
+    #[test]
+    fn macos_clipboard_concurrent_reads_are_thread_safe() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..40 {
+                        let _cc = unsafe { kuku_macos_clipboard_change_count() };
+                        let ptr = unsafe { kuku_macos_read_clipboard_bundle_json(0) };
+                        if !ptr.is_null() {
+                            let s = unsafe {
+                                let cstr = std::ffi::CStr::from_ptr(ptr.cast());
+                                let owned = cstr.to_str().map(str::to_owned);
+                                kuku_macos_free_buffer(ptr);
+                                owned
+                            }
+                            .expect("clipboard bundle JSON must be valid UTF-8");
+                            assert!(
+                                s.starts_with('{') && s.ends_with('}'),
+                                "unexpected clipboard JSON payload: {s}"
+                            );
+                            serde_json::from_str::<MacClipboardBundleJson>(&s).unwrap_or_else(
+                                |e| panic!("MacClipboardBundleJson parse failed: {e}; payload={s}"),
+                            );
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("clipboard worker thread panicked");
+        }
     }
 }

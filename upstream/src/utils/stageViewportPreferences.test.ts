@@ -18,13 +18,23 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  isMeteredRelayTransportKind,
+  isRelayTransportKind,
+  resolveStreamQualityWire,
+} from "../types/remote.ts";
+import { DEFAULT_CUSTOM_STAGE_SHORTCUTS } from "./customShortcuts.ts";
+import {
   clampDesktopPullTabLeftPx,
   clampFloatingBallPosition,
   computeNextPinToggleTopBarMode,
   computeToggleLockHideTopBarPatch,
   cycleNextMacWinKeymapMode,
+  cycleNextWinToMacModifierMap,
   DEFAULT_STAGE_DISPLAY_PREFS,
   DEFAULT_STAGE_SHORTCUT_PREFS,
+  DEFAULT_WIN_TO_MAC_MODIFIER_MAP,
+  detectWinToMacModifierPreset,
+  hasDuplicateWinToMacModifierTargets,
   isDesktopTopBarEffectivelyPinned,
   loadHostPrivacyPreferencesMap,
   loadMobileAutoHideToolbar,
@@ -36,11 +46,14 @@ import {
   loadStageShortcutPreferences,
   MAX_STAGE_DISPLAY_HOST_ENTRIES,
   normalizeDesktopStageWindowMode,
+  normalizeFitWindowDisplayTarget,
   normalizeMobileImeShortcutBarStyle,
   normalizeMobilePcKeyboardLayout,
   normalizeStageScaleMode,
+  normalizeStreamQualityPreset,
   resolveHostPrivacyPreferences,
   resolveInitialStageDisplayPrefs,
+  resolveIsStageMobile,
   saveHostPrivacyPreference,
   saveMobileAutoHideToolbar,
   saveMobileAutoVddOnAspectMismatch,
@@ -49,7 +62,9 @@ import {
   savePreferYuv444,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
+  STAGE_PREFS_STORAGE_KEY,
   STAGE_PRIVACY_PREFS_STORAGE_KEY,
+  WIN_TO_MAC_MODIFIER_PRESETS,
 } from "./stageViewportPreferences.ts";
 
 function installMockWindow(): Map<string, string> {
@@ -175,6 +190,76 @@ void describe("stageViewportPreferences top bar anti-misclick modes", () => {
       hasRightAndroidDockRail: true,
     });
     assert.equal(androidTargetRight, 1000 - 64 - 68);
+  });
+
+  void it("avoids active MacBook notch band without shifting non-overlapping positions", () => {
+    // Without notch band: exact center stays untouched
+    assert.equal(
+      clampDesktopPullTabLeftPx({
+        ratio: 0.5,
+        viewportWidth: 1512,
+        pillWidth: 64,
+        macTrafficLightInset: 10,
+      }),
+      724
+    );
+
+    const mbp14Notch = { leftPx: 656, rightPx: 856, marginPx: 12 };
+    // Default centered ratio (0.5) snaps cleanly right of the notch housing
+    assert.equal(
+      clampDesktopPullTabLeftPx({
+        ratio: 0.5,
+        viewportWidth: 1512,
+        pillWidth: 64,
+        macTrafficLightInset: 10,
+        notchAvoidBand: mbp14Notch,
+      }),
+      868
+    );
+
+    // Desired center slightly left of notch center (0.48) snaps cleanly left of the notch
+    assert.equal(
+      clampDesktopPullTabLeftPx({
+        ratio: 0.48,
+        viewportWidth: 1512,
+        pillWidth: 64,
+        macTrafficLightInset: 10,
+        notchAvoidBand: mbp14Notch,
+      }),
+      580
+    );
+
+    // Positions already well outside the notch remain untouched
+    assert.equal(
+      clampDesktopPullTabLeftPx({
+        ratio: 0.2,
+        viewportWidth: 1512,
+        pillWidth: 64,
+        macTrafficLightInset: 10,
+        notchAvoidBand: mbp14Notch,
+      }),
+      Math.round(1512 * 0.2 - 32)
+    );
+    assert.equal(
+      clampDesktopPullTabLeftPx({
+        ratio: 0.85,
+        viewportWidth: 1512,
+        pillWidth: 64,
+        macTrafficLightInset: 10,
+        notchAvoidBand: mbp14Notch,
+      }),
+      Math.round(1512 * 0.85 - 32)
+    );
+
+    // Narrow viewport fallback stays within min/max bounds
+    const narrow = clampDesktopPullTabLeftPx({
+      ratio: 0.5,
+      viewportWidth: 260,
+      pillWidth: 64,
+      macTrafficLightInset: 10,
+      notchAvoidBand: { leftPx: 40, rightPx: 220, marginPx: 12 },
+    });
+    assert.ok(narrow >= 14 && narrow <= 260 - 64 - 14);
   });
 
   void it("snaps floating ball away from Android right dock rail and detects left-edge inward expansion", () => {
@@ -584,5 +669,287 @@ void describe("stageViewportPreferences per-host & global stage display persiste
       JSON.stringify({ mobileAutoVddOnAspectMismatch: "not_bool" })
     );
     assert.equal(loadMobileAutoVddOnAspectMismatch(), false);
+  });
+
+  void it("defaults fitWindowDisplayTarget to physical, normalizes safely, and persists across reloads", () => {
+    const store = installMockWindow();
+    const defaults = loadStageShortcutPreferences();
+    assert.equal(defaults.fitWindowDisplayTarget, "physical");
+
+    assert.equal(normalizeFitWindowDisplayTarget("physical"), "physical");
+    assert.equal(normalizeFitWindowDisplayTarget("virtual_experimental"), "virtual_experimental");
+    assert.equal(normalizeFitWindowDisplayTarget("unknown"), "physical");
+    assert.equal(
+      normalizeFitWindowDisplayTarget(null, "virtual_experimental"),
+      "virtual_experimental"
+    );
+
+    const virtualPrefs = saveStageShortcutPreferences({
+      fitWindowDisplayTarget: "virtual_experimental",
+    });
+    assert.equal(virtualPrefs.fitWindowDisplayTarget, "virtual_experimental");
+    assert.equal(loadStageShortcutPreferences().fitWindowDisplayTarget, "virtual_experimental");
+
+    const backToPhysical = saveStageShortcutPreferences({ fitWindowDisplayTarget: "physical" });
+    assert.equal(backToPhysical.fitWindowDisplayTarget, "physical");
+    assert.equal(loadStageShortcutPreferences().fitWindowDisplayTarget, "physical");
+
+    store.set(
+      "kuku.remote.stagePrefs.v2",
+      JSON.stringify({ fitWindowDisplayTarget: "bogus_target" })
+    );
+    assert.equal(loadStageShortcutPreferences().fitWindowDisplayTarget, "physical");
+  });
+
+  void it("persists global and per-host dataSaver preferences and resolves QoS v3 wire presets", () => {
+    installMockWindow();
+    assert.equal(DEFAULT_STAGE_DISPLAY_PREFS.dataSaver, false);
+    assert.equal(resolveInitialStageDisplayPrefs("host-lan").dataSaver, false);
+
+    // Turning on global Data Saver applies to hosts without a per-host entry
+    saveStageDisplayPreferences(null, { dataSaver: true }, 1000);
+    assert.equal(loadStageDisplayPreferencesStore().globalDefault.dataSaver, true);
+    assert.equal(resolveInitialStageDisplayPrefs(null).dataSaver, true);
+    assert.equal(resolveInitialStageDisplayPrefs("host-new").dataSaver, true);
+
+    // Per-host override can turn Data Saver off on a LAN workstation without altering global default
+    saveStageDisplayPreferences("host-workstation", { dataSaver: false }, 2000);
+    assert.equal(resolveInitialStageDisplayPrefs("host-workstation").dataSaver, false);
+
+    // Metered vs Private Cloud relay transport classification
+    assert.equal(isRelayTransportKind("official_relay"), true);
+    assert.equal(isRelayTransportKind("self_hosted_relay"), true);
+    assert.equal(isRelayTransportKind("direct_p2p"), false);
+    assert.equal(isMeteredRelayTransportKind("official_relay"), true);
+    assert.equal(isMeteredRelayTransportKind("self_hosted_relay"), false);
+    assert.equal(isMeteredRelayTransportKind("direct_p2p"), false);
+    assert.equal(isMeteredRelayTransportKind(null), false);
+
+    // QoS v3 Auto resolution: Data Saver caps at 1080p; Viewport × Host 2D balancing matches 4K host + 2K viewer to 1440p
+    assert.deepEqual(resolveStreamQualityWire("auto", { dataSaver: true }), {
+      wirePreset: "auto",
+      maxHeightPx: 1080,
+    });
+    assert.deepEqual(
+      resolveStreamQualityWire("auto", {
+        dataSaver: false,
+        viewerPhysicalShortPx: 1440,
+        viewerPhysicalLongPx: 2560,
+        targetWidthPx: 3840,
+        targetHeightPx: 2160,
+        minAutoShortPx: 1440,
+      }),
+      {
+        wirePreset: "auto",
+        maxHeightPx: 1440,
+      }
+    );
+    // forceNative1To1 promotes to "original" across LAN/P2P, Private Cloud, and Official Relay (legacy relay cap removed)
+    assert.deepEqual(
+      resolveStreamQualityWire("auto", {
+        forceNative1To1: true,
+        isRelay: true,
+        isSelfHostedRelay: true,
+      }),
+      {
+        wirePreset: "original",
+        maxHeightPx: null,
+      }
+    );
+    assert.deepEqual(
+      resolveStreamQualityWire("auto", {
+        forceNative1To1: true,
+        isRelay: true,
+        isSelfHostedRelay: false,
+        yuv444: false,
+      }),
+      {
+        wirePreset: "original",
+        maxHeightPx: null,
+      }
+    );
+    // Explicit remote display resolution adjustment (`minAutoShortPx > 1440`) is preserved even over Official Relay
+    assert.deepEqual(
+      resolveStreamQualityWire("auto", {
+        isRelay: true,
+        isSelfHostedRelay: false,
+        minAutoShortPx: 2160,
+      }),
+      {
+        wirePreset: "auto",
+        maxHeightPx: 2160,
+      }
+    );
+
+    // 1.5K (`p15k`) and 3K (`p3k`) preset normalization, persistence & wire resolution
+    assert.equal(normalizeStreamQualityPreset("p15k"), "p15k");
+    assert.equal(normalizeStreamQualityPreset("p3k"), "p3k");
+    assert.deepEqual(resolveStreamQualityWire("p15k"), {
+      wirePreset: "balanced",
+      maxHeightPx: 1260,
+    });
+    assert.deepEqual(resolveStreamQualityWire("p3k"), {
+      wirePreset: "ultra",
+      maxHeightPx: 1800,
+    });
+    saveStageDisplayPreferences("host-15k", { qualityPreset: "p15k" }, 3000);
+    saveStageDisplayPreferences("host-3k", { qualityPreset: "p3k" }, 4000);
+    assert.equal(resolveInitialStageDisplayPrefs("host-15k").qualityPreset, "p15k");
+    assert.equal(resolveInitialStageDisplayPrefs("host-3k").qualityPreset, "p3k");
+  });
+
+  void it("persists, migrates, detects presets, and cycles winToMacModifierMap cleanly", () => {
+    const store = installMockWindow();
+
+    // Default matches legacy behavior (Ctrl->Command, Win->Control, Alt->Option)
+    assert.deepEqual(DEFAULT_STAGE_SHORTCUT_PREFS.winToMacModifierMap, {
+      ctrl: "command",
+      meta: "control",
+      alt: "option",
+    });
+    assert.deepEqual(loadStageShortcutPreferences().winToMacModifierMap, DEFAULT_WIN_TO_MAC_MODIFIER_MAP);
+
+    // Preset detection & duplicate check
+    assert.equal(detectWinToMacModifierPreset(WIN_TO_MAC_MODIFIER_PRESETS.default), "default");
+    assert.equal(detectWinToMacModifierPreset(WIN_TO_MAC_MODIFIER_PRESETS.physical_mac), "physical_mac");
+    assert.equal(detectWinToMacModifierPreset(WIN_TO_MAC_MODIFIER_PRESETS.direct), "direct");
+    assert.equal(
+      detectWinToMacModifierPreset({ ctrl: "option", meta: "command", alt: "control" }),
+      "custom"
+    );
+    assert.equal(hasDuplicateWinToMacModifierTargets(WIN_TO_MAC_MODIFIER_PRESETS.physical_mac), false);
+    assert.equal(
+      hasDuplicateWinToMacModifierTargets({ ctrl: "command", meta: "command", alt: "option" }),
+      true
+    );
+
+    // Preset cycle: default -> physical_mac -> direct -> default; custom -> default
+    const p1 = cycleNextWinToMacModifierMap(WIN_TO_MAC_MODIFIER_PRESETS.default);
+    assert.deepEqual(p1, WIN_TO_MAC_MODIFIER_PRESETS.physical_mac);
+    const p2 = cycleNextWinToMacModifierMap(p1);
+    assert.deepEqual(p2, WIN_TO_MAC_MODIFIER_PRESETS.direct);
+    const p3 = cycleNextWinToMacModifierMap(p2);
+    assert.deepEqual(p3, WIN_TO_MAC_MODIFIER_PRESETS.default);
+    assert.deepEqual(
+      cycleNextWinToMacModifierMap({ ctrl: "option", meta: "command", alt: "control" }),
+      WIN_TO_MAC_MODIFIER_PRESETS.default
+    );
+
+    // Persistence & invalid value normalization
+    saveStageShortcutPreferences({
+      winToMacModifierMap: WIN_TO_MAC_MODIFIER_PRESETS.physical_mac,
+    });
+    assert.deepEqual(
+      loadStageShortcutPreferences().winToMacModifierMap,
+      WIN_TO_MAC_MODIFIER_PRESETS.physical_mac
+    );
+
+    store.set(
+      STAGE_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        winToMacModifierMap: { ctrl: "invalid", meta: "option", alt: "command" },
+      })
+    );
+    assert.deepEqual(loadStageShortcutPreferences().winToMacModifierMap, {
+      ctrl: DEFAULT_WIN_TO_MAC_MODIFIER_MAP.ctrl,
+      meta: "option",
+      alt: "command",
+    });
+
+    // Legacy migration: macWinKeymapMode="direct" without winToMacModifierMap -> direct preset
+    store.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ macWinKeymapMode: "direct" }));
+    assert.deepEqual(
+      loadStageShortcutPreferences().winToMacModifierMap,
+      WIN_TO_MAC_MODIFIER_PRESETS.direct
+    );
+
+    // Legacy migration: macWinKeymapMode="smart_hybrid" without winToMacModifierMap -> default preset
+    store.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ macWinKeymapMode: "smart_hybrid" }));
+    assert.deepEqual(
+      loadStageShortcutPreferences().winToMacModifierMap,
+      WIN_TO_MAC_MODIFIER_PRESETS.default
+    );
+  });
+
+  it("keeps desktop Tauri narrow portrait windows in desktop stage layout", () => {
+    assert.equal(resolveIsStageMobile(false, true, true), false);
+    assert.equal(resolveIsStageMobile(false, true, false), false);
+    assert.equal(resolveIsStageMobile(true, true, true), true);
+    assert.equal(resolveIsStageMobile(true, false, false), true);
+    assert.equal(resolveIsStageMobile(false, false, true), true);
+    assert.equal(resolveIsStageMobile(false, false, false), false);
+  });
+
+  void it("defaults captureBareModifiers to false, persists toggles, and ignores invalid payloads", () => {
+    const store = installMockWindow();
+    const initial = loadStageShortcutPreferences();
+    assert.equal(DEFAULT_STAGE_SHORTCUT_PREFS.captureBareModifiers, false);
+    assert.equal(initial.captureBareModifiers, false);
+
+    const enabled = saveStageShortcutPreferences({ captureBareModifiers: true });
+    assert.equal(enabled.captureBareModifiers, true);
+    assert.equal(loadStageShortcutPreferences().captureBareModifiers, true);
+
+    const disabled = saveStageShortcutPreferences({ captureBareModifiers: false });
+    assert.equal(disabled.captureBareModifiers, false);
+    assert.equal(loadStageShortcutPreferences().captureBareModifiers, false);
+
+    store.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ captureBareModifiers: "yes" }));
+    assert.equal(loadStageShortcutPreferences().captureBareModifiers, false);
+  });
+
+  void it("defaults keepConnectionOnStageExit to false, migrates implicit legacy true, and preserves explicit true", () => {
+    const store = installMockWindow();
+    assert.equal(DEFAULT_STAGE_SHORTCUT_PREFS.keepConnectionOnStageExit, false);
+    assert.equal(loadStageShortcutPreferences().keepConnectionOnStageExit, false);
+
+    // Legacy v2 payload from older versions where `keepConnectionOnStageExit: true` was auto-saved without explicit opt-in
+    store.set(
+      STAGE_PREFS_STORAGE_KEY,
+      JSON.stringify({ keepConnectionOnStageExit: true, desktopStageWindowMode: "tabs" })
+    );
+    assert.equal(loadStageShortcutPreferences().keepConnectionOnStageExit, false);
+
+    // Explicit opt-in persists `true` across reloads and subsequent unrelated preference edits
+    const optedIn = saveStageShortcutPreferences({ keepConnectionOnStageExit: true });
+    assert.equal(optedIn.keepConnectionOnStageExit, true);
+    assert.equal(loadStageShortcutPreferences().keepConnectionOnStageExit, true);
+
+    saveStageShortcutPreferences({ captureBareModifiers: true });
+    assert.equal(loadStageShortcutPreferences().keepConnectionOnStageExit, true);
+
+    // Explicit opt-out persists `false`
+    const optedOut = saveStageShortcutPreferences({ keepConnectionOnStageExit: false });
+    assert.equal(optedOut.keepConnectionOnStageExit, false);
+    assert.equal(loadStageShortcutPreferences().keepConnectionOnStageExit, false);
+  });
+
+  void it("persists custom stage shortcuts, preserves explicit disabled slots, and keeps defaults for omitted actions", () => {
+    installMockWindow();
+    const initial = loadStageShortcutPreferences();
+    assert.deepEqual(initial.customShortcuts, DEFAULT_CUSTOM_STAGE_SHORTCUTS);
+
+    const updated = saveStageShortcutPreferences({
+      customShortcuts: {
+        ...initial.customShortcuts,
+        toggleFullscreen: "F11",
+        cycleMonitor: "",
+        toggleMouseLock: "Alt+Shift+L",
+      },
+    });
+    assert.equal(updated.customShortcuts.toggleFullscreen, "F11");
+    assert.equal(updated.customShortcuts.cycleMonitor, "");
+    assert.equal(updated.customShortcuts.toggleMouseLock, "Alt+Shift+L");
+    assert.equal(
+      updated.customShortcuts.toggleTopBarLock,
+      DEFAULT_CUSTOM_STAGE_SHORTCUTS.toggleTopBarLock
+    );
+
+    // Unrelated save must not overwrite customShortcuts
+    saveStageShortcutPreferences({ doubleTapCtrlUnlock: false });
+    const reloaded = loadStageShortcutPreferences();
+    assert.equal(reloaded.customShortcuts.toggleFullscreen, "F11");
+    assert.equal(reloaded.customShortcuts.cycleMonitor, "");
+    assert.equal(reloaded.customShortcuts.toggleMouseLock, "Alt+Shift+L");
   });
 });

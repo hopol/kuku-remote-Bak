@@ -422,4 +422,92 @@ await describe("Smart Clipboard Timestamp & Entry Reconciliation", async () => {
       assert.equal(res.reason, "already_equal");
     }
   });
+
+  await it("pushes re-copied identical text when local seq advances while suppressing unchanged seq on re-focus", () => {
+    const nowMs = 1_800_000_000_000;
+    const initialPush = evaluateSmartClipboardEntrySync({
+      enabled: true,
+      windowMinutes: 5,
+      viewOnly: false,
+      supportsFileClipboard: true,
+      local: makeLocalText("same-payload", { seq: 10, ageMs: 2_000 }),
+      remote: makeRemoteText("older-remote", { seq: 5, ageMs: 30_000 }),
+      nowMs,
+    });
+    assert.equal(initialPush.action, "push_local_text");
+    if (initialPush.action !== "push_local_text") return;
+
+    // Re-focusing with the same local seq=10 stays suppressed.
+    const refocusSameSeq = evaluateSmartClipboardEntrySync({
+      enabled: true,
+      windowMinutes: 5,
+      viewOnly: false,
+      supportsFileClipboard: true,
+      local: makeLocalText("same-payload", { seq: 10, ageMs: 5_000 }),
+      remote: makeRemoteText("changed-on-b", { seq: 6, ageMs: 20_000 }),
+      nowMs: nowMs + 3_000,
+      lastReconciledSignature: initialPush.signature,
+    });
+    assert.equal(refocusSameSeq.action, "none");
+    if (refocusSameSeq.action === "none") {
+      assert.equal(refocusSameSeq.reason, "already_synced_signature");
+    }
+
+    // Re-copying the exact same text on Host A / local produces a new seq=11 and MUST push again.
+    const recopiedNewSeq = evaluateSmartClipboardEntrySync({
+      enabled: true,
+      windowMinutes: 5,
+      viewOnly: false,
+      supportsFileClipboard: true,
+      local: makeLocalText("same-payload", { seq: 11, ageMs: 1_000 }),
+      remote: makeRemoteText("changed-on-b", { seq: 6, ageMs: 20_000 }),
+      nowMs: nowMs + 4_000,
+      lastReconciledSignature: initialPush.signature,
+    });
+    assert.equal(recopiedNewSeq.action, "push_local_text");
+    if (recopiedNewSeq.action === "push_local_text") {
+      assert.equal(recopiedNewSeq.text, "same-payload");
+      assert.ok(recopiedNewSeq.signature !== initialPush.signature);
+    }
+  });
+
+  await it("preserves unenumerated local file clipboard (kind='files', files=[]) instead of overwriting with older remote text", () => {
+    const nowMs = 1_800_000_000_000;
+    // Step 1: Copy text A locally and push to remote.
+    const pushTextA = evaluateSmartClipboardEntrySync({
+      enabled: true,
+      windowMinutes: 5,
+      viewOnly: false,
+      supportsFileClipboard: false,
+      local: makeLocalText("text-A", { seq: 1, ageMs: 1_000 }),
+      remote: makeRemoteText("", { seq: 0 }),
+      nowMs,
+    });
+    assert.equal(pushTextA.action, "push_local_text");
+    if (pushTextA.action !== "push_local_text") return;
+
+    // Step 2: Copy local file B while include_files=false -> local bundle has kind="files", files=[], seq=2, ageMs=300.
+    // Reconciling against remote text A (now 15s old) MUST preserve local files (action="none") and never pull text A.
+    const localOpaqueFiles: LocalClipboardBundle = {
+      kind: "files",
+      text: "",
+      files: [],
+      seq: 2,
+      ageMs: 300,
+    };
+    const res = evaluateSmartClipboardEntrySync({
+      enabled: true,
+      windowMinutes: 5,
+      viewOnly: false,
+      supportsFileClipboard: false,
+      local: localOpaqueFiles,
+      remote: makeRemoteText("text-A", { seq: 1, ageMs: 15_000 }),
+      nowMs: nowMs + 15_000,
+      lastReconciledSignature: pushTextA.signature,
+    });
+    assert.equal(res.action, "none");
+    if (res.action === "none") {
+      assert.equal(res.reason, "local_files_preserved");
+    }
+  });
 });

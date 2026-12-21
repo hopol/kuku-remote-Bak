@@ -162,24 +162,25 @@ function computeViewportPanBounds(
     Number.isFinite(bottomObstaclePx) && bottomObstaclePx > 0 ? bottomObstaclePx : 0;
   const safeRightObs =
     Number.isFinite(rightObstaclePx) && rightObstaclePx > 0 ? rightObstaclePx : 0;
+  const effWrapW = wrapWidth > 0 ? wrapWidth : boxWidth;
+  const effWrapH = wrapHeight > 0 ? wrapHeight : boxHeight;
 
-  // Reserve extra edge clearance (~72px X, ~68px Y) whenever zoomed > 1.01x so landscape
-  // right toolbar rail (68px), left edge pills, top menu bar (ny=0), and bottom taskbar/dock (ny=1)
-  // can always pan clear of floating HUD pills and bottom controls.
-  const hudAllowanceX =
+  // Reserve generous 4-side blank margin when zoomed (> 1.01x) so mobile users can pull any
+  // edge/corner clear of notch, bottom toolbar, and floating virtual mouse controls.
+  const edgeBlankX =
     zoom > 1.01
       ? boxWidth > 0
-        ? Math.min(0.18, 72 / (boxWidth * zoom))
-        : 0.08
+        ? Math.max(120, effWrapW * 0.42) / (boxWidth * zoom)
+        : 0.25
       : 0;
-  const hudAllowanceY =
+  const edgeBlankY =
     zoom > 1.01
       ? boxHeight > 0
-        ? Math.min(0.22, 68 / (boxHeight * zoom))
-        : 0.1
+        ? Math.max(120, effWrapH * 0.42) / (boxHeight * zoom)
+        : 0.25
       : 0;
-  const zoomBoundX = (zoom - 1) / (2 * zoom) + hudAllowanceX;
-  const zoomBoundY = (zoom - 1) / (2 * zoom) + hudAllowanceY;
+  const zoomBoundX = (zoom - 1) / (2 * zoom) + edgeBlankX;
+  const zoomBoundY = (zoom - 1) / (2 * zoom) + edgeBlankY;
   const containerBoundX =
     boxWidth > 0 && wrapWidth > boxWidth
       ? Math.max(0, (wrapWidth - boxWidth * 0.35) / (2 * boxWidth * zoom))
@@ -196,15 +197,25 @@ function computeViewportPanBounds(
     boxHeight > 0 && wrapHeight > 0 && boxHeight * zoom > wrapHeight
       ? Math.max(0, (boxHeight * zoom - wrapHeight) / (2 * boxHeight * zoom))
       : 0;
-  const maxPanXBase = Math.min(0.88, Math.max(zoomBoundX, containerBoundX, overflowX));
-  const maxPanYBase = Math.min(0.88, Math.max(zoomBoundY, containerBoundY, overflowY));
+  const maxCapX =
+    boxWidth > 0 && wrapWidth > boxWidth ? Math.min(2.5, Math.max(0.88, containerBoundX)) : 0.88;
+  const maxCapY =
+    boxHeight > 0 && wrapHeight > boxHeight ? Math.min(2.5, Math.max(0.88, containerBoundY)) : 0.88;
+  const maxPanXBase = Math.min(
+    maxCapX,
+    Math.max(zoomBoundX, containerBoundX, overflowX + edgeBlankX)
+  );
+  const maxPanYBase = Math.min(
+    maxCapY,
+    Math.max(zoomBoundY, containerBoundY, overflowY + edgeBlankY)
+  );
 
   let minPanX = -maxPanXBase;
   let maxPanX = maxPanXBase;
   if (safeRightObs > 0 && boxWidth > 0) {
     const leftObstacleAllowanceX = Math.min(0.12, 28 / (boxWidth * zoom));
     minPanX = Math.max(-0.95, -maxPanXBase - (safeRightObs + 18) / (boxWidth * zoom));
-    maxPanX = Math.min(0.88, maxPanXBase + leftObstacleAllowanceX);
+    maxPanX = Math.min(maxCapX, maxPanXBase + leftObstacleAllowanceX);
   }
 
   let minPanY = -maxPanYBase;
@@ -212,7 +223,7 @@ function computeViewportPanBounds(
   if (safeBottomObs > 0 && boxHeight > 0) {
     const topObstacleAllowanceY = Math.min(0.12, 28 / (boxHeight * zoom));
     minPanY = Math.max(-0.95, -maxPanYBase - (safeBottomObs + 18) / (boxHeight * zoom));
-    maxPanY = Math.min(0.88, maxPanYBase + topObstacleAllowanceY);
+    maxPanY = Math.min(maxCapY, maxPanYBase + topObstacleAllowanceY);
   }
 
   return {
@@ -314,7 +325,7 @@ export function panViewportByPixels(
   boxHeight: number,
   wrapWidth = 0,
   wrapHeight = 0,
-  rotated90: boolean | 0 | 90 | -90 = false,
+  rotated90: boolean | 0 | 90 | 180 | -90 = false,
   bottomObstaclePx = 0,
   rightObstaclePx = 0
 ): ViewportTransform {
@@ -330,9 +341,12 @@ export function panViewportByPixels(
   const zoom = bounds.normZoom;
   const safeDx = Number.isFinite(dxPx) ? dxPx : 0;
   const safeDy = Number.isFinite(dyPx) ? dyPx : 0;
-  const rotDeg = rotated90 === -90 ? -90 : rotated90 === 90 || rotated90 === true ? 90 : 0;
-  const localDx = rotDeg === 90 ? safeDy : rotDeg === -90 ? -safeDy : safeDx;
-  const localDy = rotDeg === 90 ? -safeDx : rotDeg === -90 ? safeDx : safeDy;
+  const rotDeg =
+    rotated90 === -90 ? -90 : rotated90 === 180 ? 180 : rotated90 === 90 || rotated90 === true ? 90 : 0;
+  const localDx =
+    rotDeg === 90 ? safeDy : rotDeg === -90 ? -safeDy : rotDeg === 180 ? -safeDx : safeDx;
+  const localDy =
+    rotDeg === 90 ? -safeDx : rotDeg === -90 ? safeDx : rotDeg === 180 ? -safeDy : safeDy;
 
   const prevPanX = Number.isFinite(prev.panX) ? prev.panX : 0;
   const prevPanY = Number.isFinite(prev.panY) ? prev.panY : 0;
@@ -497,9 +511,10 @@ export function clientToRemoteNorm(
   clientY: number,
   stageRect: DOMRect,
   vp: ViewportTransform,
-  rotated90: boolean | 0 | 90 | -90 = false
+  rotated90: boolean | 0 | 90 | 180 | -90 = false
 ): { nx: number; ny: number } {
-  const rotDeg = rotated90 === -90 ? -90 : rotated90 === 90 || rotated90 === true ? 90 : 0;
+  const rotDeg =
+    rotated90 === -90 ? -90 : rotated90 === 180 ? 180 : rotated90 === 90 || rotated90 === true ? 90 : 0;
   let sx: number;
   let sy: number;
   if (rotDeg === 90) {
@@ -510,6 +525,10 @@ export function clientToRemoteNorm(
     // Under CSS `rotate(-90deg)`, visual +X maps along screen -Y (bottom-to-top) and visual +Y maps along screen +X
     sx = (stageRect.bottom - clientY) / Math.max(1, stageRect.height);
     sy = (clientX - stageRect.left) / Math.max(1, stageRect.width);
+  } else if (rotDeg === 180) {
+    // Under CSS `rotate(180deg)`, visual +X maps along screen -X and visual +Y maps along screen -Y
+    sx = (stageRect.right - clientX) / Math.max(1, stageRect.width);
+    sy = (stageRect.bottom - clientY) / Math.max(1, stageRect.height);
   } else {
     sx = (clientX - stageRect.left) / Math.max(1, stageRect.width);
     sy = (clientY - stageRect.top) / Math.max(1, stageRect.height);
@@ -541,39 +560,16 @@ interface PointerBounds {
   previousY: number;
 }
 
-/** Settle a manual pan/pinch without undoing legitimate edge or keyboard clearance. */
+/** Preserve user-positioned letterbox and blank-margin pan without snapping back on lift. */
 export function settleTouchViewport(
   vp: ViewportTransform, width: number, height: number,
   wrapWidth: number, wrapHeight: number, centerX: number, centerY: number,
   insets: { left: number; top: number; right: number; bottom: number }
 ): ViewportTransform {
-  if (vp.zoom <= 1.005) {
-    const hasOverflow =
-      (width > 0 && wrapWidth > 0 && width > wrapWidth + 2) ||
-      (height > 0 && wrapHeight > 0 && height > wrapHeight + 2);
-    if (!hasOverflow) {
-      return DEFAULT_VIEWPORT;
-    }
-    const bounds = computeViewportPanBounds(1, width, height, wrapWidth, wrapHeight);
-    return {
-      zoom: 1,
-      panX: normalizeZero(Math.min(bounds.maxPanX, Math.max(bounds.minPanX, vp.panX))),
-      panY: normalizeZero(Math.min(bounds.maxPanY, Math.max(bounds.minPanY, vp.panY))),
-    };
-  }
-  function axis(current: number, size: number, center: number, low: number, high: number) {
-    const span = size * vp.zoom;
-    if (span <= 0 || low >= high) return current;
-    const a = (high - center) / span - 0.5;
-    const b = (low - center) / span + 0.5;
-    // A letterboxed axis may move inside its spare space, but never past it.
-    return Math.max(Math.min(a, b), Math.min(Math.max(a, b), current));
-  }
-  return {
-    zoom: vp.zoom,
-    panX: axis(vp.panX, width, centerX, insets.left, wrapWidth - insets.right),
-    panY: axis(vp.panY, height, centerY, insets.top, wrapHeight - insets.bottom),
-  };
+  void centerX;
+  void centerY;
+  void insets;
+  return clampViewport(vp, width, height, wrapWidth, wrapHeight);
 }
 
 // Keep the hotspot on glass. Once the actual content boundary is visible, allow
@@ -614,6 +610,34 @@ export function autoPanForCursor(
   return panX === vp.panX && panY === vp.panY ? vp : { zoom: vp.zoom, panX, panY };
 }
 
+export function projectStagePointToRemoteNorm(
+  p: { x: number; y: number },
+  width: number,
+  height: number,
+  vp: ViewportTransform,
+  clamp: boolean,
+  edgeSnapPx = 14
+): { x: number; y: number } | null {
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const zoom = Math.max(0.01, vp.zoom);
+  const rawX = 0.5 + (p.x / safeW - 0.5) / zoom - vp.panX;
+  const rawY = 0.5 + (p.y / safeH - 0.5) / zoom - vp.panY;
+  if (!clamp) {
+    const overX =
+      rawX < 0 ? -rawX * safeW * zoom : rawX > 1 ? (rawX - 1) * safeW * zoom : 0;
+    const overY =
+      rawY < 0 ? -rawY * safeH * zoom : rawY > 1 ? (rawY - 1) * safeH * zoom : 0;
+    if (overX > edgeSnapPx + 1e-6 || overY > edgeSnapPx + 1e-6) {
+      return null;
+    }
+  }
+  return {
+    x: Math.min(1, Math.max(0, rawX)),
+    y: Math.min(1, Math.max(0, rawY)),
+  };
+}
+
 /**
  * Normalizes browser `WheelEvent` deltas across macOS trackpads (`deltaMode=0`),
  * Windows discrete mouse wheels (`deltaMode=0` 100/120px ticks or `deltaMode=1` lines),
@@ -624,24 +648,27 @@ export function normalizeDesktopWheel(e: {
   deltaX: number;
   deltaY: number;
 }): { lineUnits: boolean; dx: number; dy: number } {
+  const rawDx = Number.isFinite(e.deltaX) ? e.deltaX : 0;
+  const rawDy = Number.isFinite(e.deltaY) ? e.deltaY : 0;
   if (e.deltaMode === 1) {
     return {
       lineUnits: true,
-      dx: -e.deltaX * 2.5,
-      dy: -e.deltaY * 2.5,
+      dx: normalizeZero(-rawDx * 2.5),
+      dy: normalizeZero(-rawDy * 2.5),
     };
   }
   if (e.deltaMode === 2) {
     return {
       lineUnits: true,
-      dx: -e.deltaX * 10,
-      dy: -e.deltaY * 10,
+      dx: normalizeZero(-rawDx * 10),
+      dy: normalizeZero(-rawDy * 10),
     };
   }
   const scale = 1.15;
+  const roundAxis = (v: number) => normalizeZero(Math.round(Math.max(-420, Math.min(420, v)) * 1000) / 1000);
   return {
     lineUnits: false,
-    dx: Math.max(-420, Math.min(420, -e.deltaX * scale)),
-    dy: Math.max(-420, Math.min(420, -e.deltaY * scale)),
+    dx: roundAxis(-rawDx * scale),
+    dy: roundAxis(-rawDy * scale),
   };
 }

@@ -4,10 +4,12 @@ import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { capturePointerSafe, listenHostEvent as listen, remoteApi } from "../api/remote";
 import {
+  formatControllerActivityText,
   HOST_GUARD_COLLAPSE_RESIZE_GRACE_MS,
   resolveGuardCollapseFromViewport,
   resolveGuardCollapseOnStatusUpdate,
 } from "../utils/hostGuardCollapseState";
+export { formatControllerActivityText };
 import {
   HOST_GUARD_HIDE_PAUSE_BTN_STORAGE_KEY,
   HOST_GUARD_PREFS_EVENT,
@@ -33,67 +35,6 @@ function formatElapsedClock(connectedAtMs: number, nowMs: number): string {
     return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-export function formatControllerActivityText(
-  t: TranslateFn,
-  sess: ActiveControllerSessionView
-): string {
-  const rawDetail = (sess.last_activity_detail ?? "").trim();
-  const shortDetail = rawDetail ? rawDetail.split(/[\\/]/).pop() ?? rawDetail : "";
-  switch (sess.last_activity_kind) {
-    case "mouse_click":
-      return t("kuku.guardActMouseClick");
-    case "mouse_move":
-      return t("kuku.guardActMouseMove");
-    case "mouse_scroll":
-      return t("kuku.guardActMouseScroll");
-    case "keyboard_input":
-      return t("kuku.guardActKeyboard");
-    case "shortcut_combo":
-      return shortDetail
-        ? t("kuku.guardActShortcutWith", { key: shortDetail })
-        : t("kuku.guardActShortcut");
-    case "touch_control":
-      return t("kuku.guardActTouch");
-    case "system_nav":
-      return t("kuku.guardActNav");
-    case "gamepad_input":
-      return t("kuku.guardActGamepad");
-    case "clipboard_sync":
-      return t("kuku.guardActClipboard");
-    case "file_upload":
-      return shortDetail
-        ? t("kuku.guardActFileUploadWith", { name: shortDetail })
-        : t("kuku.guardActFileUpload");
-    case "apk_install":
-      return shortDetail
-        ? t("kuku.guardActApkInstallWith", { name: shortDetail })
-        : t("kuku.guardActApkInstall");
-    case "file_download":
-      return shortDetail
-        ? t("kuku.guardActFileDownloadWith", { name: shortDetail })
-        : t("kuku.guardActFileDownload");
-    case "launch_app":
-      return shortDetail
-        ? t("kuku.guardActLaunchAppWith", { name: shortDetail })
-        : t("kuku.guardActLaunchApp");
-    case "privacy_blackout":
-      return t("kuku.guardActBlackout");
-    case "terminal_open":
-    case "mcp_terminal_open":
-      return t("terminal.toolRemoteTerminal");
-    case "exec_command":
-    case "mcp_exec_command":
-      return shortDetail ? `CLI: ${shortDetail}` : "CLI";
-    case "mcp_screen_capture":
-    case "mcp_ui_tree":
-      return "MCP";
-    case "tcp_tunnel_open":
-      return t("portMapping.entryBtn");
-    default:
-      return t("kuku.guardActViewing");
-  }
 }
 
 function stripLeadingEmoji(text: string): string {
@@ -240,6 +181,10 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
         setHidePauseHostBtn(readHideGuardPauseHostBtn());
       }
     };
+    const onCtxMenu = (ev: MouseEvent) => {
+      ev.preventDefault();
+    };
+    window.addEventListener("contextmenu", onCtxMenu);
     window.addEventListener("storage", onStorage);
     window.addEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocalPrefs);
     window.addEventListener("resize", syncCollapseWithViewport);
@@ -319,6 +264,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     });
 
     return () => {
+      window.removeEventListener("contextmenu", onCtxMenu);
       window.removeEventListener("storage", onStorage);
       window.removeEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocalPrefs);
       window.removeEventListener("resize", syncCollapseWithViewport);
@@ -399,6 +345,12 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
 
   const controllers = status?.active_controllers ?? [];
   const primary = controllers[0];
+  const rawStatus = status as unknown as {
+    mic_uplink_active?: boolean;
+    mic_uplink_controller_name?: string | null;
+  } | null;
+  const micUplinkActive = Boolean(rawStatus?.mic_uplink_active);
+  const micUplinkControllerName = rawStatus?.mic_uplink_controller_name ?? null;
   const pendingApprovals = collectActivePendingApprovals(
     status?.pending_approval,
     status?.pending_approvals,
@@ -407,12 +359,20 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
   const pendingReq = pendingApprovals[0] ?? null;
   const extraPendingCount = Math.max(0, pendingApprovals.length - 1);
 
-  if (!primary && !pendingReq) return <div className="size-full bg-background" />;
+  if (!primary && !pendingReq) {
+    return (
+      <div
+        className="size-full bg-background"
+        onContextMenu={(e) => e.preventDefault()}
+      />
+    );
+  }
 
   return (
     <div
       className="ku-guard-window"
       data-theme={uiTheme}
+      onContextMenu={(e) => e.preventDefault()}
       onPointerDown={handleDragPointerDown}
       onPointerMove={handleDragPointerMove}
       onPointerUp={handleDragPointerUp}
@@ -454,6 +414,16 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
         onResolve={handleResolveApproval}
         onDisconnect={() => { void remoteApi.disconnectActiveAgentSessions("desktop_guard_disconnect"); }}
         onStop={() => { void remoteApi.stopAllAgentSessions("desktop_guard_pause_host"); }}
+        micUplinkActive={micUplinkActive}
+        micUplinkControllerName={micUplinkControllerName}
+        onCutMicUplink={() => {
+          const api = remoteApi as unknown as {
+            hostMuteMicUplink?: (reason?: string) => Promise<unknown>;
+          };
+          if (typeof api.hostMuteMicUplink === "function") {
+            void api.hostMuteMicUplink("guard_banner_cut").catch(() => {});
+          }
+        }}
         standalone
       />
     </div>
@@ -478,6 +448,9 @@ export function InAppHostGuardStrip({
   onOpenMacScreenCapture,
   missingMacAccessibility = false,
   onOpenMacAccessibility,
+  micUplinkActive = false,
+  micUplinkControllerName = null,
+  onCutMicUplink,
 }: {
   t: TranslateFn;
   controllers: ActiveControllerSessionView[];
@@ -492,6 +465,9 @@ export function InAppHostGuardStrip({
   onOpenMacScreenCapture?: () => void;
   missingMacAccessibility?: boolean;
   onOpenMacAccessibility?: () => void;
+  micUplinkActive?: boolean;
+  micUplinkControllerName?: string | null;
+  onCutMicUplink?: () => void;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [collapsed, setCollapsed] = useState(false);
@@ -580,6 +556,9 @@ export function InAppHostGuardStrip({
         onResolve={(requestId, approved) => onResolveApproval?.(requestId, approved, approved)}
         onDisconnect={onDisconnectActive}
         onStop={onStopHosting}
+        micUplinkActive={micUplinkActive}
+        micUplinkControllerName={micUplinkControllerName}
+        onCutMicUplink={onCutMicUplink}
       />
     </div>
   );
@@ -592,6 +571,7 @@ function GuardContent({
   onResolve, onDisconnect, onStop, busy = false, standalone = false, hidePauseHostBtn = false,
   missingMacScreenCapture = false, onOpenMacScreenCapture,
   missingMacAccessibility = false, onOpenMacAccessibility,
+  micUplinkActive = false, micUplinkControllerName = null, onCutMicUplink,
 }: {
   t: TranslateFn;
   pending: PendingControlApprovalView | null;
@@ -611,6 +591,9 @@ function GuardContent({
   onOpenMacScreenCapture?: () => void;
   missingMacAccessibility?: boolean;
   onOpenMacAccessibility?: () => void;
+  micUplinkActive?: boolean;
+  micUplinkControllerName?: string | null;
+  onCutMicUplink?: () => void;
 }) {
   const toggleLabel = t(collapsed ? "kuku.guardExpandBtn" : "kuku.guardCollapseBtn");
   const toggle = (
@@ -672,6 +655,19 @@ function GuardContent({
     return (
       <div className="ku-guard ku-guard-mini" aria-label={title}>
         <span className="ku-guard-dot" aria-hidden="true" />
+        {micUplinkActive && (
+          <Badge
+            variant="destructive"
+            role="alert"
+            title={
+              micUplinkControllerName
+                ? `MIC ON · ${micUplinkControllerName}`
+                : "MIC ON"
+            }
+          >
+            MIC
+          </Badge>
+        )}
         {timer}
         {path}
         {toggle}
@@ -692,6 +688,13 @@ function GuardContent({
           <div className="ku-guard-meta">
             {standalone && timer}
             {path}
+            {micUplinkActive && (
+              <Badge variant="destructive" role="alert">
+                {micUplinkControllerName
+                  ? t("micUplink.hostActiveWithController", { name: micUplinkControllerName })
+                  : t("micUplink.hostActive")}
+              </Badge>
+            )}
             {streams > 0 && <Badge variant="outline">{t("portMapping.guardActivePill", { count: streams })}</Badge>}
             <span className="truncate" title={activity}>{activity}</span>
           </div>
@@ -721,6 +724,16 @@ function GuardContent({
               {t("macosPerm.guardA11yMissingBtn")}
             </Button>
           )
+        )}
+        {micUplinkActive && onCutMicUplink && (
+          <Button
+            type="button"
+            variant="destructive"
+            size={size}
+            onClick={onCutMicUplink}
+          >
+            {t("micUplink.hostCutBtn")}
+          </Button>
         )}
         <Button type="button" variant="destructive" size={size} onClick={onDisconnect}>
           {t("kuku.guardDisconnectBtn")}

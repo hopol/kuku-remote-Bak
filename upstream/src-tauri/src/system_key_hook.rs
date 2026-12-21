@@ -27,10 +27,39 @@ pub(crate) const LLKHF_EXTENDED: u32 = 0x01;
 pub(crate) const LLKHF_LOWER_IL_INJECTED: u32 = 0x02;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const LLKHF_INJECTED: u32 = 0x10;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const LLKHF_ALTDOWN: u32 = 0x20;
 /// Tagged on KuKu's own Windows `SendInput` keyboard events so `WH_KEYBOARD_LL` skips only
 /// self-loopback while preserving OEM/vendor keyboard filter/remapper `LLKHF_INJECTED` Win keys.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use kuku_remote_backend::desktop_host::KUKU_SYNTHETIC_WIN_EXTRA_INFO;
+
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) fn is_self_injected_kuku_key(flags: u32, extra_info: usize) -> bool {
+    (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
+        && extra_info == KUKU_SYNTHETIC_WIN_EXTRA_INFO
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WM_SYSCOMMAND_MSG: u32 = 0x0112;
+#[cfg(target_os = "windows")]
+pub(crate) const WM_NCDESTROY_MSG: u32 = 0x0082;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const SC_KEYMENU_CMD: usize = 0xF100;
+
+/// Returns `true` when an active Windows remote desktop stage window should swallow
+/// `WM_SYSCOMMAND (SC_KEYMENU)` so `Alt+Space` / lone `Alt` never pops up the local
+/// KuKu Remote window system menu or steals focus from remote launchers such as uTools.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) fn should_suppress_win_syscommand(
+    u_msg: u32,
+    w_param: usize,
+    stage_active: bool,
+) -> bool {
+    stage_active && u_msg == WM_SYSCOMMAND_MSG && (w_param & 0xFFF0) == SC_KEYMENU_CMD
+}
 
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_LCTRL: u8 = 1 << 0;
@@ -297,6 +326,7 @@ pub(crate) struct WinSystemKeyFilter {
     pub(crate) phys_mods: u8,
     swallowed_vks: [u64; 4],
     held_vks: [u64; 4],
+    capture_bare_modifiers: bool,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -317,7 +347,12 @@ impl WinSystemKeyFilter {
             phys_mods: 0,
             swallowed_vks: [0; 4],
             held_vks: [0; 4],
+            capture_bare_modifiers: false,
         }
+    }
+
+    pub(crate) fn set_capture_bare_modifiers(&mut self, enabled: bool) {
+        self.capture_bare_modifiers = enabled;
     }
 
     pub(crate) fn reset(&mut self) {
@@ -356,13 +391,38 @@ impl WinSystemKeyFilter {
                 Self::clear_bit(&mut self.held_vks, vk);
             }
         }
-        if !self.has_any_swallowed() {
+        if !self.has_any_swallowed() && !self.capture_bare_modifiers {
             const PASSIVE_MASK: u8 = MOD_LCTRL | MOD_RCTRL | MOD_LSHIFT | MOD_RSHIFT;
             let passive_up = os_mods & PASSIVE_MASK;
             self.phys_mods |= passive_up;
             for &(vk, bit) in &Self::MOD_VK_BITS {
                 if (passive_up & bit) != 0 {
                     Self::set_bit(&mut self.held_vks, vk);
+                }
+            }
+        }
+    }
+
+    /// Clears stale unswallowed keys from `held_vks` (e.g. `VK_TAB` left behind after an
+    /// `Alt+Tab` into KuKu Remote whose matching `WM_KEYUP` was dropped by UIPI while the
+    /// DWM Task Switcher held foreground) so future `Alt+Tab` presses are never misclassified
+    /// as auto-repeats and passed through unswallowed.
+    pub(crate) fn reconcile_unswallowed_held_keys<F>(&mut self, mut is_vk_down: F)
+    where
+        F: FnMut(u32) -> bool,
+    {
+        for w in 0..4usize {
+            let mut mask = self.held_vks[w] & !self.swallowed_vks[w];
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let vk = (w << 6) | bit;
+                if vk == 0 || vk >= 256 {
+                    continue;
+                }
+                if !is_vk_down(vk as u32) {
+                    Self::clear_bit(&mut self.held_vks, vk);
+                    self.phys_mods &= !modifier_bit_for_vk(vk as u32, 0, 0);
                 }
             }
         }
@@ -471,13 +531,16 @@ impl WinSystemKeyFilter {
     }
 
     #[inline]
-    fn is_system_chord(canon_vk: u32, mods: u8) -> bool {
+    fn is_system_chord(canon_vk: u32, mods: u8, capture_bare_modifiers: bool) -> bool {
         let any_win = (mods & (MOD_LWIN | MOD_RWIN)) != 0;
         let any_alt = (mods & (MOD_LALT | MOD_RALT)) != 0;
         let any_ctrl = (mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
+        let bare_ctrl_or_shift_or_caps =
+            capture_bare_modifiers && matches!(canon_vk, 0xA0..=0xA3 | 0x10 | 0x11 | 0x14);
         matches!(canon_vk, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x2C | 0x70..=0x7B)
             || any_win
             || any_alt
+            || bare_ctrl_or_shift_or_caps
             || (any_ctrl && !Self::is_modifier_vk(canon_vk))
     }
 
@@ -489,8 +552,7 @@ impl WinSystemKeyFilter {
         flags: u32,
         extra_info: usize,
     ) -> bool {
-        let is_self_injected = (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
-            && extra_info == KUKU_SYNTHETIC_WIN_EXTRA_INFO;
+        let is_self_injected = is_self_injected_kuku_key(flags, extra_info);
         if is_self_injected || vk_code == 0 || vk_code >= 256 {
             return false;
         }
@@ -501,8 +563,11 @@ impl WinSystemKeyFilter {
         if was_held && !was_swallowed {
             return false;
         }
-        let next_mods = self.phys_mods | modifier_bit_for_vk(canon_vk, scan_code, flags);
-        was_swallowed || Self::is_system_chord(canon_vk, next_mods)
+        let mut next_mods = self.phys_mods | modifier_bit_for_vk(canon_vk, scan_code, flags);
+        if (flags & LLKHF_ALTDOWN) != 0 && (next_mods & (MOD_LALT | MOD_RALT)) == 0 {
+            next_mods |= MOD_LALT;
+        }
+        was_swallowed || Self::is_system_chord(canon_vk, next_mods, self.capture_bare_modifiers)
     }
 
     /// Evaluates an incoming `WH_KEYBOARD_LL` event and returns:
@@ -516,8 +581,7 @@ impl WinSystemKeyFilter {
         is_down: bool,
         stage_focused: bool,
     ) -> (bool, Option<(&'static str, bool, u8)>) {
-        let is_self_injected = (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
-            && extra_info == KUKU_SYNTHETIC_WIN_EXTRA_INFO;
+        let is_self_injected = is_self_injected_kuku_key(flags, extra_info);
         if is_self_injected || vk_code == 0 || vk_code >= 256 {
             return (false, None);
         }
@@ -567,12 +631,19 @@ impl WinSystemKeyFilter {
             return (false, None);
         };
 
-        let should_swallow = was_swallowed || Self::is_system_chord(canon_vk, next_mods);
+        let effective_mods =
+            if (flags & LLKHF_ALTDOWN) != 0 && (next_mods & (MOD_LALT | MOD_RALT)) == 0 {
+                next_mods | MOD_LALT
+            } else {
+                next_mods
+            };
+        let should_swallow = was_swallowed
+            || Self::is_system_chord(canon_vk, effective_mods, self.capture_bare_modifiers);
 
         self.phys_mods = next_mods;
         if should_swallow {
             Self::set_bit(&mut self.swallowed_vks, vk);
-            (true, Some((code, was_held, self.phys_mods)))
+            (true, Some((code, was_held, effective_mods)))
         } else {
             (false, None)
         }
@@ -595,12 +666,89 @@ pub(crate) fn is_hook_liveness_stale(cb_count: u64, last_cb_ms: u64, now_ms: u64
     cb_count == 0 || now_ms.saturating_sub(last_cb_ms) >= 1_500
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) fn should_reconcile_swallowed_on_refresh(
+    reason_code: usize,
+    has_swallowed: bool,
+    cb_count: u64,
+    last_cb_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if !has_swallowed || matches!(reason_code, 3 | 4) {
+        return true;
+    }
+    is_hook_liveness_stale(cb_count, last_cb_ms, now_ms)
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WinZeroDeltaLeakDetector {
+    last_leak_cb_count: Option<u64>,
+    consecutive_zero_delta: u32,
+    warned_once: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl WinZeroDeltaLeakDetector {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last_leak_cb_count: None,
+            consecutive_zero_delta: 0,
+            warned_once: false,
+        }
+    }
+
+    /// Records a rearm/leak observation and returns `true` once when `>= 2` consecutive
+    /// `reason=watchdog` (`3`) or `reason=leak` (`4`) events arrive while `hook_active == true`,
+    /// `fg_matches_armed == true`, and `cb_count` did not advance (`last_leak_cb_count`).
+    pub(crate) fn observe(
+        &mut self,
+        reason_code: usize,
+        hook_active: bool,
+        fg_matches_armed: bool,
+        cb_count: u64,
+    ) -> bool {
+        if !matches!(reason_code, 3 | 4) || !hook_active || !fg_matches_armed {
+            return false;
+        }
+        match self.last_leak_cb_count {
+            Some(prev) if prev == cb_count => {
+                self.consecutive_zero_delta = self.consecutive_zero_delta.saturating_add(1);
+            }
+            _ => {
+                self.last_leak_cb_count = Some(cb_count);
+                self.consecutive_zero_delta = 0;
+            }
+        }
+        if self.consecutive_zero_delta >= 2 && !self.warned_once {
+            self.warned_once = true;
+            return true;
+        }
+        false
+    }
+}
+
+/// Progressive backoff for DOM-key watchdog `WH_KEYBOARD_LL` rearms when `cb_count` stays flat
+/// (e.g., blocked by AV/anti-keylogger software): `2s -> 8s -> 30s -> 120s`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const fn watchdog_rearm_interval_ms(streak: u32) -> u64 {
+    match streak {
+        0 => 2_000,
+        1 => 8_000,
+        2 => 30_000,
+        _ => 120_000,
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{
+        AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    };
     use std::sync::mpsc::{self, SyncSender};
     use std::sync::{Condvar, Mutex, OnceLock};
     use std::time::Instant;
@@ -628,8 +776,22 @@ mod imp {
     const THREAD_PRIORITY_HIGHEST: i32 = 2;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const MAX_ARMED_WINDOWS: usize = 16;
+    const RIDEV_REMOVE: u32 = 0x0000_0001;
+    const RIDEV_NOHOTKEYS: u32 = 0x0000_0200;
+    const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+    const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x06;
 
     type HookProc = unsafe extern "system" fn(n_code: i32, w_param: usize, l_param: isize) -> isize;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct RAWINPUTDEVICE {
+        us_usage_page: u16,
+        us_usage: u16,
+        dw_flags: u32,
+        hwnd_target: *mut c_void,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -685,8 +847,40 @@ mod imp {
         fn GetClassNameW(h_wnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowThreadProcessId(h_wnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
         fn IsIconic(hwnd: *mut c_void) -> i32;
+        fn IsWindow(hwnd: *mut c_void) -> i32;
+        fn GetFocus() -> *mut c_void;
+        fn EnumChildWindows(
+            hwnd_parent: *mut c_void,
+            lp_enum_func: extern "system" fn(hwnd: *mut c_void, lparam: isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn SendMessageTimeoutW(
+            hwnd: *mut c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+            fu_flags: u32,
+            u_timeout: u32,
+            lpdw_result: *mut usize,
+        ) -> isize;
         fn GetKeyState(n_virt_key: i32) -> i16;
         fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn DefWindowProcW(hwnd: *mut c_void, u_msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn RegisterRawInputDevices(
+            p_raw_input_devices: *const RAWINPUTDEVICE,
+            ui_num_devices: u32,
+            cb_size: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmGetContext(hwnd: *mut c_void) -> *mut c_void;
+        fn ImmReleaseContext(hwnd: *mut c_void, himc: *mut c_void) -> i32;
+        fn ImmAssociateContext(hwnd: *mut c_void, himc: *mut c_void) -> *mut c_void;
+        fn ImmAssociateContextEx(hwnd: *mut c_void, himc: *mut c_void, dw_flags: u32) -> i32;
+        fn ImmNotifyIME(himc: *mut c_void, dw_action: u32, dw_index: u32, dw_value: u32) -> i32;
+        fn ImmGetDefaultIMEWnd(hwnd: *mut c_void) -> *mut c_void;
     }
 
     #[link(name = "kernel32")]
@@ -695,6 +889,8 @@ mod imp {
         fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
         fn GetCurrentThreadId() -> u32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *const c_void;
         fn GetLastError() -> u32;
         fn OpenProcess(
             dw_desired_access: u32,
@@ -740,18 +936,31 @@ mod imp {
             cb_count: u64,
             last_cb_age_ms: u64,
             raw_fg: isize,
+            focus_hwnd: isize,
+            hmod_mode: &'static str,
             armed_count: usize,
             since_swallowed_win_ms: i64,
+            downgrade_to_verbose: bool,
         },
         DiagHookInstallFailed {
             err: u32,
         },
         DiagHookActive {
             armed_windows: usize,
+            hmod_mode: &'static str,
+        },
+        DiagHookBlockedHint {
+            cb_count: u64,
+            raw_fg: isize,
+            hmod_mode: &'static str,
+        },
+        ReassertImeSuppression {
+            target_top_hwnd: isize,
         },
     }
 
     static ARMED_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static CAPTURE_BARE_MODIFIERS: AtomicBool = AtomicBool::new(false);
     static LAST_ACTIVE_TOP_HWND: AtomicIsize = AtomicIsize::new(0);
     static ARMED_TOP_HWNDS: [AtomicIsize; MAX_ARMED_WINDOWS] = [
         AtomicIsize::new(0),
@@ -771,14 +980,468 @@ mod imp {
         AtomicIsize::new(0),
         AtomicIsize::new(0),
     ];
+    static ARMED_BARE_MODIFIERS: [AtomicBool; MAX_ARMED_WINDOWS] = [
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+    ];
+    static SYSMENU_SUPPRESSED_HWNDS: [AtomicIsize; MAX_ARMED_WINDOWS] = [
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+    ];
+    static SYSMENU_SUBCLASSED_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+    const KUKU_STAGE_SYSMENU_SUBCLASS_ID: usize = 0x4B55_4B56;
+
+    type WinSubclassProcFn = unsafe extern "system" fn(
+        hwnd: *mut c_void,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+        u_id_subclass: usize,
+        dw_ref_data: usize,
+    ) -> isize;
+    type SetWindowSubclassFn = unsafe extern "system" fn(
+        hwnd: *mut c_void,
+        pfn_subclass: WinSubclassProcFn,
+        u_id_subclass: usize,
+        dw_ref_data: usize,
+    ) -> i32;
+    type DefSubclassProcFn = unsafe extern "system" fn(
+        hwnd: *mut c_void,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize;
+    type RemoveWindowSubclassFn = unsafe extern "system" fn(
+        hwnd: *mut c_void,
+        pfn_subclass: WinSubclassProcFn,
+        u_id_subclass: usize,
+    ) -> i32;
+
+    #[derive(Clone, Copy)]
+    struct ComctlSubclassFns {
+        set_subclass: SetWindowSubclassFn,
+        def_subclass: DefSubclassProcFn,
+        remove_subclass: RemoveWindowSubclassFn,
+    }
+
+    fn comctl_subclass_fns() -> Option<ComctlSubclassFns> {
+        static FNS: OnceLock<Option<ComctlSubclassFns>> = OnceLock::new();
+        *FNS.get_or_init(|| unsafe {
+            let dll: Vec<u16> = "comctl32.dll\0".encode_utf16().collect();
+            let mut hmod = GetModuleHandleW(dll.as_ptr());
+            if hmod.is_null() {
+                hmod = LoadLibraryW(dll.as_ptr());
+            }
+            if hmod.is_null() {
+                return None;
+            }
+            let p_set = GetProcAddress(hmod, c"SetWindowSubclass".as_ptr());
+            let p_def = GetProcAddress(hmod, c"DefSubclassProc".as_ptr());
+            let p_rem = GetProcAddress(hmod, c"RemoveWindowSubclass".as_ptr());
+            if p_set.is_null() || p_def.is_null() || p_rem.is_null() {
+                return None;
+            }
+            Some(ComctlSubclassFns {
+                set_subclass: std::mem::transmute::<*const c_void, SetWindowSubclassFn>(p_set),
+                def_subclass: std::mem::transmute::<*const c_void, DefSubclassProcFn>(p_def),
+                remove_subclass: std::mem::transmute::<*const c_void, RemoveWindowSubclassFn>(
+                    p_rem,
+                ),
+            })
+        })
+    }
+
+    fn sysmenu_subclassed_set() -> &'static Mutex<HashSet<isize>> {
+        SYSMENU_SUBCLASSED_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    #[inline]
+    fn is_hwnd_sysmenu_suppressed(hwnd_val: isize) -> bool {
+        if hwnd_val == 0 {
+            return false;
+        }
+        SYSMENU_SUPPRESSED_HWNDS
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == hwnd_val)
+    }
+
+    fn set_hwnd_sysmenu_suppressed_slot(hwnd_val: isize, suppressed: bool) {
+        if hwnd_val == 0 {
+            return;
+        }
+        if suppressed {
+            for slot in &SYSMENU_SUPPRESSED_HWNDS {
+                if slot.load(Ordering::Acquire) == hwnd_val {
+                    return;
+                }
+            }
+            for slot in &SYSMENU_SUPPRESSED_HWNDS {
+                if slot
+                    .compare_exchange(0, hwnd_val, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        } else {
+            for slot in &SYSMENU_SUPPRESSED_HWNDS {
+                let _ = slot.compare_exchange(hwnd_val, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+    }
+
+    unsafe extern "system" fn win_stage_sysmenu_subclass_proc(
+        hwnd: *mut c_void,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+        u_id_subclass: usize,
+        _dw_ref_data: usize,
+    ) -> isize {
+        let hwnd_key = hwnd as isize;
+        if super::should_suppress_win_syscommand(
+            u_msg,
+            w_param,
+            is_hwnd_sysmenu_suppressed(hwnd_key),
+        ) {
+            return 0;
+        }
+        if u_msg == super::WM_NCDESTROY_MSG {
+            set_hwnd_sysmenu_suppressed_slot(hwnd_key, false);
+            if let Ok(mut set) = sysmenu_subclassed_set().lock() {
+                set.remove(&hwnd_key);
+            }
+            if let Some(fns) = comctl_subclass_fns() {
+                unsafe {
+                    let _ =
+                        (fns.remove_subclass)(hwnd, win_stage_sysmenu_subclass_proc, u_id_subclass);
+                    return (fns.def_subclass)(hwnd, u_msg, w_param, l_param);
+                }
+            }
+            return unsafe { DefWindowProcW(hwnd, u_msg, w_param, l_param) };
+        }
+        if let Some(fns) = comctl_subclass_fns() {
+            unsafe { (fns.def_subclass)(hwnd, u_msg, w_param, l_param) }
+        } else {
+            unsafe { DefWindowProcW(hwnd, u_msg, w_param, l_param) }
+        }
+    }
+
+    fn set_window_sysmenu_suppressed(window: &tauri::WebviewWindow, suppressed: bool) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(top_hwnd) = resolve_top_hwnd(window) else {
+            return;
+        };
+        set_hwnd_sysmenu_suppressed_slot(top_hwnd, suppressed);
+        if !suppressed {
+            return;
+        }
+        let already_installed = sysmenu_subclassed_set()
+            .lock()
+            .map(|set| set.contains(&top_hwnd))
+            .unwrap_or(true);
+        if already_installed {
+            return;
+        }
+        let _ = window.run_on_main_thread(move || {
+            let hwnd = top_hwnd as *mut c_void;
+            if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+                return;
+            }
+            let wnd_tid = unsafe { GetWindowThreadProcessId(hwnd, ptr::null_mut()) };
+            let cur_tid = unsafe { GetCurrentThreadId() };
+            if wnd_tid == 0 || wnd_tid != cur_tid {
+                return;
+            }
+            let Some(fns) = comctl_subclass_fns() else {
+                return;
+            };
+            let inserted = sysmenu_subclassed_set()
+                .lock()
+                .map(|mut set| set.insert(top_hwnd))
+                .unwrap_or(false);
+            if !inserted {
+                return;
+            }
+            let installed = unsafe {
+                (fns.set_subclass)(
+                    hwnd,
+                    win_stage_sysmenu_subclass_proc,
+                    KUKU_STAGE_SYSMENU_SUBCLASS_ID,
+                    0,
+                ) != 0
+            };
+            if !installed && let Ok(mut set) = sysmenu_subclassed_set().lock() {
+                set.remove(&top_hwnd);
+            }
+        });
+    }
 
     static ARMED_WINDOWS: OnceLock<Mutex<HashMap<String, (isize, tauri::WebviewWindow)>>> =
         OnceLock::new();
+    static ARMED_BARE_FLAGS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     /// Retains `(window_label -> (top_hwnd, window))` until `clear_window_capture` so synthetic
     /// key-up releases drained when disarming the hook still reach the webview reliably.
     static RELEASE_FALLBACK_WINDOWS: OnceLock<
         Mutex<HashMap<String, (isize, tauri::WebviewWindow)>>,
     > = OnceLock::new();
+
+    #[derive(Default)]
+    struct SuppressedWindowImeState {
+        /// Same-process HWNDs (`hwnd -> original_himc`) detached via `ImmAssociateContext(h, NULL)`.
+        own_hwnds: HashMap<isize, isize>,
+        /// Cross-process WebView2 IME windows (`ime_wnd -> was_open_before_suppress`) closed via
+        /// `WM_IME_CONTROL(IMC_SETOPENSTATUS, 0)`.
+        remote_ime_wnds: HashMap<isize, bool>,
+    }
+
+    static DESIRED_IME_SUPPRESS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    static SUPPRESSED_IME_STATE: OnceLock<Mutex<HashMap<String, SuppressedWindowImeState>>> =
+        OnceLock::new();
+    static IME_REASSERT_PENDING: AtomicBool = AtomicBool::new(false);
+
+    fn desired_ime_suppress_map() -> &'static Mutex<HashMap<String, bool>> {
+        DESIRED_IME_SUPPRESS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn suppressed_ime_state_map() -> &'static Mutex<HashMap<String, SuppressedWindowImeState>> {
+        SUPPRESSED_IME_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn set_desired_ime_suppress(label: &str, suppress: bool) {
+        if let Ok(mut map) = desired_ime_suppress_map().lock() {
+            if suppress {
+                map.insert(label.to_owned(), true);
+            } else {
+                map.remove(label);
+            }
+        }
+    }
+
+    fn is_desired_ime_suppress(label: &str) -> bool {
+        desired_ime_suppress_map()
+            .lock()
+            .map(|map| map.get(label).copied().unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    extern "system" fn collect_child_hwnd_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
+        if !hwnd.is_null() && lparam != 0 {
+            let out = unsafe { &mut *(lparam as *mut Vec<*mut c_void>) };
+            out.push(hwnd);
+        }
+        1
+    }
+
+    fn push_unique_hwnd(list: &mut Vec<*mut c_void>, hwnd: *mut c_void) {
+        if !hwnd.is_null() && !list.contains(&hwnd) {
+            list.push(hwnd);
+        }
+    }
+
+    unsafe fn collect_ime_target_hwnds(
+        window: &tauri::WebviewWindow,
+    ) -> Vec<*mut c_void> {
+        let mut out = Vec::with_capacity(16);
+        let raw_hwnd = window
+            .hwnd()
+            .ok()
+            .map(|h| h.0)
+            .unwrap_or(ptr::null_mut());
+        let top_hwnd = resolve_top_hwnd(window)
+            .map(|v| v as *mut c_void)
+            .unwrap_or(raw_hwnd);
+        push_unique_hwnd(&mut out, top_hwnd);
+        push_unique_hwnd(&mut out, raw_hwnd);
+        if !top_hwnd.is_null() {
+            unsafe {
+                let _ = EnumChildWindows(
+                    top_hwnd,
+                    collect_child_hwnd_proc,
+                    (&mut out as *mut Vec<*mut c_void>) as isize,
+                );
+            }
+        }
+        if !raw_hwnd.is_null() && raw_hwnd != top_hwnd {
+            unsafe {
+                let _ = EnumChildWindows(
+                    raw_hwnd,
+                    collect_child_hwnd_proc,
+                    (&mut out as *mut Vec<*mut c_void>) as isize,
+                );
+            }
+        }
+        let focus = unsafe { GetFocus() };
+        if !focus.is_null() {
+            let root = unsafe { GetAncestor(focus, GA_ROOT) };
+            if focus == top_hwnd
+                || focus == raw_hwnd
+                || (!top_hwnd.is_null() && root == top_hwnd)
+                || (!raw_hwnd.is_null() && root == raw_hwnd)
+            {
+                push_unique_hwnd(&mut out, focus);
+            }
+        }
+        out
+    }
+
+    fn sync_window_ime_on_ui_thread(window: &tauri::WebviewWindow, label: &str) {
+        const NI_COMPOSITIONSTR: u32 = 0x0015;
+        const CPS_CANCEL: u32 = 0x0004;
+        const IACE_DEFAULT: u32 = 0x0010;
+        const WM_IME_CONTROL: u32 = 0x0283;
+        const IMC_GETOPENSTATUS: usize = 0x0005;
+        const IMC_SETOPENSTATUS: usize = 0x0006;
+        const SMTO_ABORTIFHUNG: u32 = 0x0002;
+
+        let suppress = is_desired_ime_suppress(label);
+        if !suppress {
+            let drained = suppressed_ime_state_map()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(label));
+            if let Some(state) = drained {
+                unsafe {
+                    for (hwnd_val, orig_himc_val) in state.own_hwnds {
+                        let hwnd = hwnd_val as *mut c_void;
+                        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+                            continue;
+                        }
+                        if orig_himc_val != 0
+                            && ImmAssociateContextEx(hwnd, orig_himc_val as *mut c_void, 0) == 0
+                        {
+                            let _ = ImmAssociateContextEx(hwnd, ptr::null_mut(), IACE_DEFAULT);
+                        }
+                    }
+                    for (ime_wnd_val, was_open) in state.remote_ime_wnds {
+                        if !was_open {
+                            continue;
+                        }
+                        let ime_wnd = ime_wnd_val as *mut c_void;
+                        if !ime_wnd.is_null() && IsWindow(ime_wnd) != 0 {
+                            let mut dummy: usize = 0;
+                            let _ = SendMessageTimeoutW(
+                                ime_wnd,
+                                WM_IME_CONTROL,
+                                IMC_SETOPENSTATUS,
+                                1,
+                                SMTO_ABORTIFHUNG,
+                                30,
+                                &mut dummy,
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let hwnds = unsafe { collect_ime_target_hwnds(window) };
+        if hwnds.is_empty() {
+            return;
+        }
+        let self_pid = std::process::id();
+        let Ok(mut all_states) = suppressed_ime_state_map().lock() else {
+            return;
+        };
+        let state = all_states.entry(label.to_owned()).or_default();
+
+        unsafe {
+            for hwnd in hwnds {
+                if IsWindow(hwnd) == 0 {
+                    continue;
+                }
+                let mut pid: u32 = 0;
+                let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid == self_pid {
+                    let cur = ImmGetContext(hwnd);
+                    if !cur.is_null() {
+                        let _ = ImmNotifyIME(cur, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                        let _ = ImmReleaseContext(hwnd, cur);
+                    }
+                    let hwnd_val = hwnd as isize;
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        state.own_hwnds.entry(hwnd_val)
+                    {
+                        let prev = ImmAssociateContext(hwnd, ptr::null_mut());
+                        e.insert(prev as isize);
+                    } else if !cur.is_null() {
+                        let _ = ImmAssociateContext(hwnd, ptr::null_mut());
+                    }
+                } else if pid != 0 {
+                    let ime_wnd = ImmGetDefaultIMEWnd(hwnd);
+                    if !ime_wnd.is_null() && IsWindow(ime_wnd) != 0 {
+                        let mut is_open: usize = 0;
+                        let queried = SendMessageTimeoutW(
+                            ime_wnd,
+                            WM_IME_CONTROL,
+                            IMC_GETOPENSTATUS,
+                            0,
+                            SMTO_ABORTIFHUNG,
+                            30,
+                            &mut is_open,
+                        ) != 0;
+                        if queried {
+                            state
+                                .remote_ime_wnds
+                                .entry(ime_wnd as isize)
+                                .or_insert(is_open != 0);
+                            if is_open != 0 {
+                                let mut dummy: usize = 0;
+                                let _ = SendMessageTimeoutW(
+                                    ime_wnd,
+                                    WM_IME_CONTROL,
+                                    IMC_SETOPENSTATUS,
+                                    0,
+                                    SMTO_ABORTIFHUNG,
+                                    30,
+                                    &mut dummy,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn schedule_window_ime_sync(window: tauri::WebviewWindow) {
+        let label = window.label().to_owned();
+        let win_for_ui = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            sync_window_ime_on_ui_thread(&win_for_ui, &label);
+        });
+    }
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static LAST_HOOK_INSTALL_MS: AtomicU64 = AtomicU64::new(0);
     static HOOK_CALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -786,10 +1449,80 @@ mod imp {
     static LAST_SWALLOWED_WIN_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WIN_PASS_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WIN_ORPHAN_UP_DIAG_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_ALT_TAB_PASS_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_REARM_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WATCHDOG_REARM_MS: AtomicU64 = AtomicU64::new(0);
+    static WATCHDOG_ZERO_DELTA_STREAK: AtomicU32 = AtomicU32::new(0);
+    static LAST_WATCHDOG_CB_COUNT: AtomicU64 = AtomicU64::new(u64::MAX);
     static HOOK_INSTALLED_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
+    static LAST_HOOK_HMOD_MODE: AtomicU8 = AtomicU8::new(0);
+    static DESIRED_NOHOTKEYS_HWND: AtomicIsize = AtomicIsize::new(0);
+    static REGISTERED_NOHOTKEYS_HWND: AtomicIsize = AtomicIsize::new(0);
     static EMIT_TX: OnceLock<SyncSender<HookWorkerMsg>> = OnceLock::new();
+
+    #[inline]
+    fn hook_hmod_mode_str() -> &'static str {
+        match LAST_HOOK_HMOD_MODE.load(Ordering::Acquire) {
+            1 => "exe_module",
+            2 => "null_fallback",
+            _ => "none",
+        }
+    }
+
+    fn apply_desired_raw_input_nohotkeys() {
+        let want = DESIRED_NOHOTKEYS_HWND.load(Ordering::Acquire);
+        let cur = REGISTERED_NOHOTKEYS_HWND.load(Ordering::Acquire);
+        if want == cur {
+            return;
+        }
+        unsafe {
+            if want != 0 {
+                let dev = RAWINPUTDEVICE {
+                    us_usage_page: HID_USAGE_PAGE_GENERIC,
+                    us_usage: HID_USAGE_GENERIC_KEYBOARD,
+                    dw_flags: RIDEV_NOHOTKEYS,
+                    hwnd_target: want as *mut c_void,
+                };
+                if RegisterRawInputDevices(
+                    &dev,
+                    1,
+                    std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+                ) != 0
+                {
+                    REGISTERED_NOHOTKEYS_HWND.store(want, Ordering::Release);
+                } else {
+                    let err = GetLastError();
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "input.keyhook",
+                        &format!(
+                            "RegisterRawInputDevices(RIDEV_NOHOTKEYS) failed hwnd=0x{:x} err={err}",
+                            want as usize
+                        ),
+                    );
+                }
+            } else {
+                let dev = RAWINPUTDEVICE {
+                    us_usage_page: HID_USAGE_PAGE_GENERIC,
+                    us_usage: HID_USAGE_GENERIC_KEYBOARD,
+                    dw_flags: RIDEV_REMOVE,
+                    hwnd_target: ptr::null_mut(),
+                };
+                let _ = RegisterRawInputDevices(
+                    &dev,
+                    1,
+                    std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+                );
+                REGISTERED_NOHOTKEYS_HWND.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    fn schedule_raw_input_nohotkeys_sync(window: &tauri::WebviewWindow) {
+        let _ = window.run_on_main_thread(move || {
+            apply_desired_raw_input_nohotkeys();
+        });
+    }
 
     fn query_hwnd_class_and_pid(hwnd_val: isize) -> (String, u32) {
         if hwnd_val == 0 {
@@ -890,6 +1623,20 @@ mod imp {
 
     fn armed_windows_map() -> &'static Mutex<HashMap<String, (isize, tauri::WebviewWindow)>> {
         ARMED_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn armed_bare_flags_map() -> &'static Mutex<HashMap<String, bool>> {
+        ARMED_BARE_FLAGS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[inline]
+    fn capture_bare_modifiers_for_hwnd(hwnd: isize) -> bool {
+        for (idx, slot) in ARMED_TOP_HWNDS.iter().enumerate() {
+            if slot.load(Ordering::Acquire) == hwnd {
+                return ARMED_BARE_MODIFIERS[idx].load(Ordering::Acquire);
+            }
+        }
+        CAPTURE_BARE_MODIFIERS.load(Ordering::Acquire)
     }
 
     fn release_fallback_windows_map()
@@ -1102,6 +1849,9 @@ mod imp {
     fn sync_unswallowed_os_modifiers(filter: &mut WinSystemKeyFilter) {
         let os_mods = query_async_os_modifiers();
         filter.reconcile_os_modifiers(os_mods);
+        filter.reconcile_unswallowed_held_keys(|vk| unsafe {
+            (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
+        });
     }
 
     fn emit_key_releases(releases: Vec<(&'static str, u8)>) {
@@ -1145,6 +1895,10 @@ mod imp {
         let cb_count = HOOK_CALLBACK_COUNT
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
+        if WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Relaxed) != 0 {
+            WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
+            LAST_WATCHDOG_CB_COUNT.store(u64::MAX, Ordering::Release);
+        }
         let now_ms = monotonic_ms();
         LAST_CALLBACK_MS.store(now_ms, Ordering::Relaxed);
         let is_down = match w_param {
@@ -1155,6 +1909,7 @@ mod imp {
 
         let kb = unsafe { *(l_param as *const KBDLLHOOKSTRUCT) };
         let canon_vk = super::canonical_win_vk(kb.vk_code, kb.scan_code, kb.flags);
+        let is_self_injected = super::is_self_injected_kuku_key(kb.flags, kb.dw_extra_info);
         let fg_hwnd = active_armed_foreground_hwnd();
         if fg_hwnd.is_some() && (kb.flags & crate::system_key_hook::LLKHF_INJECTED) == 0 {
             let os_mods = query_async_os_modifiers();
@@ -1169,8 +1924,10 @@ mod imp {
             }
         }
 
+        let bare_mods = fg_hwnd.is_some_and(capture_bare_modifiers_for_hwnd);
         let (swallow, emit_opt) = unsafe {
             let filter = &mut *ptr::addr_of_mut!(THREAD_LOCAL_FILTER);
+            filter.set_capture_bare_modifiers(bare_mods);
             if fg_hwnd.is_some() {
                 sync_unswallowed_os_modifiers(filter);
             }
@@ -1211,34 +1968,67 @@ mod imp {
                     num_lock,
                 }));
             }
-        } else if !swallow && matches!(canon_vk, 0x5B | 0x5C) {
+        } else if !swallow && !is_self_injected {
             let armed_count = ARMED_COUNT.load(Ordering::Acquire);
-            let is_orphan_up = !is_down && fg_hwnd.is_none();
-            if armed_count > 0 && (is_down || is_orphan_up) {
-                let diag_slot = if is_down {
-                    &LAST_WIN_PASS_DIAG_MS
-                } else {
-                    &LAST_WIN_ORPHAN_UP_DIAG_MS
-                };
-                if try_claim_diag_window(diag_slot, now_ms, 2_000)
-                    && let Some(tx) = EMIT_TX.get()
-                {
-                    let raw_fg = unsafe { GetForegroundWindow() } as isize;
-                    let since_swallowed_win_ms = compute_since_swallowed_win_ms(now_ms);
-                    let _ = tx.try_send(HookWorkerMsg::DiagWinPassThrough {
-                        vk: kb.vk_code,
-                        scan: kb.scan_code,
-                        flags: kb.flags,
-                        extra_info: kb.dw_extra_info,
-                        fg_hwnd: raw_fg,
-                        matched_hwnd: fg_hwnd.unwrap_or(0),
-                        armed_count,
-                        cb_count,
-                        is_down,
-                        since_swallowed_win_ms,
-                    });
+            if armed_count > 0 && matches!(canon_vk, 0x5B | 0x5C) {
+                let is_orphan_up = !is_down && fg_hwnd.is_none();
+                if is_down || is_orphan_up {
+                    let diag_slot = if is_down {
+                        &LAST_WIN_PASS_DIAG_MS
+                    } else {
+                        &LAST_WIN_ORPHAN_UP_DIAG_MS
+                    };
+                    if try_claim_diag_window(diag_slot, now_ms, 2_000)
+                        && let Some(tx) = EMIT_TX.get()
+                    {
+                        let raw_fg = unsafe { GetForegroundWindow() } as isize;
+                        let since_swallowed_win_ms = compute_since_swallowed_win_ms(now_ms);
+                        let _ = tx.try_send(HookWorkerMsg::DiagWinPassThrough {
+                            vk: kb.vk_code,
+                            scan: kb.scan_code,
+                            flags: kb.flags,
+                            extra_info: kb.dw_extra_info,
+                            fg_hwnd: raw_fg,
+                            matched_hwnd: fg_hwnd.unwrap_or(0),
+                            armed_count,
+                            cb_count,
+                            is_down,
+                            since_swallowed_win_ms,
+                        });
+                    }
                 }
+            } else if armed_count > 0
+                && is_down
+                && canon_vk == 0x09
+                && ((kb.flags & super::LLKHF_ALTDOWN) != 0
+                    || (query_async_os_modifiers() & (MOD_LALT | MOD_RALT)) != 0)
+                && try_claim_diag_window(&LAST_ALT_TAB_PASS_DIAG_MS, now_ms, 2_000)
+                && let Some(tx) = EMIT_TX.get()
+            {
+                let raw_fg = unsafe { GetForegroundWindow() } as isize;
+                let since_swallowed_win_ms = compute_since_swallowed_win_ms(now_ms);
+                let _ = tx.try_send(HookWorkerMsg::DiagWinPassThrough {
+                    vk: kb.vk_code,
+                    scan: kb.scan_code,
+                    flags: kb.flags,
+                    extra_info: kb.dw_extra_info,
+                    fg_hwnd: raw_fg,
+                    matched_hwnd: fg_hwnd.unwrap_or(0),
+                    armed_count,
+                    cb_count,
+                    is_down,
+                    since_swallowed_win_ms,
+                });
             }
+        }
+        if !is_down
+            && matches!(canon_vk, 0xA0 | 0xA1 | 0x14 | 0x15 | 0x19)
+            && let Some(target_hwnd) = fg_hwnd
+            && let Some(tx) = EMIT_TX.get()
+        {
+            let _ = tx.try_send(HookWorkerMsg::ReassertImeSuppression {
+                target_top_hwnd: target_hwnd,
+            });
         }
 
         if swallow {
@@ -1315,11 +2105,12 @@ mod imp {
                                 let is_elevated = crate::desktop_host::is_process_elevated();
                                 let armed_hwnds = format_armed_hwnds_hex();
                                 let phase = if is_down { "down" } else { "orphan_up" };
+                                let key_label = if vk == 0x09 { "Alt+Tab" } else { "Win key" };
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Warn,
                                     "input.keyhook",
                                     &format!(
-                                        "WH_KEYBOARD_LL Win key passed through unswallowed phase={phase} vk=0x{vk:02x} scan=0x{scan:02x} flags=0x{flags:02x} extra=0x{extra_info:x} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} fg_exe=\"{fg_exe}\" self_pid={self_pid} is_elevated={is_elevated} matched=0x{:x} armed={armed_count} armed_hwnds=[{armed_hwnds}] cb_count={cb_count} since_swallowed_win_ms={since_swallowed_win_ms}",
+                                        "WH_KEYBOARD_LL {key_label} passed through unswallowed phase={phase} vk=0x{vk:02x} scan=0x{scan:02x} flags=0x{flags:02x} extra=0x{extra_info:x} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} fg_exe=\"{fg_exe}\" self_pid={self_pid} is_elevated={is_elevated} matched=0x{:x} armed={armed_count} armed_hwnds=[{armed_hwnds}] cb_count={cb_count} since_swallowed_win_ms={since_swallowed_win_ms}",
                                         fg_hwnd as usize, matched_hwnd as usize
                                     ),
                                 );
@@ -1330,8 +2121,11 @@ mod imp {
                                 cb_count,
                                 last_cb_age_ms,
                                 raw_fg,
+                                focus_hwnd,
+                                hmod_mode,
                                 armed_count,
                                 since_swallowed_win_ms,
+                                downgrade_to_verbose,
                             } => {
                                 let reason_str = match reason_code {
                                     4 => "leak",
@@ -1341,26 +2135,33 @@ mod imp {
                                 };
                                 let (fg_class, fg_pid) = query_hwnd_class_and_pid(raw_fg);
                                 let fg_exe = query_pid_image_basename(fg_pid);
+                                let (_focus_class, focus_pid) = query_hwnd_class_and_pid(focus_hwnd);
+                                let focus_exe = query_pid_image_basename(focus_pid);
                                 let self_pid = std::process::id();
                                 let is_elevated = crate::desktop_host::is_process_elevated();
                                 let armed_hwnds = format_armed_hwnds_hex();
                                 let msg = format!(
-                                    "WH_KEYBOARD_LL refresh requested (reason={reason_str}) hook_active={hook_active} cb_count={cb_count} last_cb_age_ms={} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} fg_exe=\"{fg_exe}\" self_pid={self_pid} is_elevated={is_elevated} armed={armed_count} armed_hwnds=[{armed_hwnds}] since_swallowed_win_ms={since_swallowed_win_ms}",
+                                    "WH_KEYBOARD_LL refresh requested (reason={reason_str}) hook_active={hook_active} hmod_mode={hmod_mode} cb_count={cb_count} last_cb_age_ms={} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} fg_exe=\"{fg_exe}\" focus_hwnd=0x{:x} focus_pid={focus_pid} focus_exe=\"{focus_exe}\" self_pid={self_pid} is_elevated={is_elevated} armed={armed_count} armed_hwnds=[{armed_hwnds}] since_swallowed_win_ms={since_swallowed_win_ms}",
                                     if last_cb_age_ms == u64::MAX { -1i64 } else { last_cb_age_ms as i64 },
                                     raw_fg as usize,
+                                    focus_hwnd as usize,
                                 );
-                                match reason_code {
-                                    3 | 4 => kuku_proto::record_diag(
-                                        kuku_proto::DiagLevel::Warn,
-                                        "input.keyhook",
-                                        &msg,
-                                    ),
-                                    2 => kuku_proto::record_diag(
-                                        kuku_proto::DiagLevel::Info,
-                                        "input.keyhook",
-                                        &msg,
-                                    ),
-                                    _ => kuku_proto::record_diag_verbose("input.keyhook", &msg),
+                                if downgrade_to_verbose {
+                                    kuku_proto::record_diag_verbose("input.keyhook", &msg);
+                                } else {
+                                    match reason_code {
+                                        3 | 4 => kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Warn,
+                                            "input.keyhook",
+                                            &msg,
+                                        ),
+                                        2 => kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Info,
+                                            "input.keyhook",
+                                            &msg,
+                                        ),
+                                        _ => kuku_proto::record_diag_verbose("input.keyhook", &msg),
+                                    }
                                 }
                             }
                             HookWorkerMsg::DiagHookInstallFailed { err } => {
@@ -1373,15 +2174,60 @@ mod imp {
                                     ),
                                 );
                             }
-                            HookWorkerMsg::DiagHookActive { armed_windows } => {
+                            HookWorkerMsg::DiagHookActive {
+                                armed_windows,
+                                hmod_mode,
+                            } => {
                                 let is_elevated = crate::desktop_host::is_process_elevated();
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Info,
                                     "input.keyhook",
                                     &format!(
-                                        "WH_KEYBOARD_LL active (armed_windows={armed_windows} is_elevated={is_elevated})"
+                                        "WH_KEYBOARD_LL active (armed_windows={armed_windows} hmod_mode={hmod_mode} is_elevated={is_elevated})"
                                     ),
                                 );
+                            }
+                            HookWorkerMsg::DiagHookBlockedHint {
+                                cb_count,
+                                raw_fg,
+                                hmod_mode,
+                            } => {
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "input.keyhook",
+                                    &format!(
+                                        "WH_KEYBOARD_LL callbacks blocked while foreground matches armed window (cb_count={cb_count} fg=0x{:x} hmod_mode={hmod_mode}): likely blocked by third-party keyboard/anti-keylogger protection (360/火绒/网银安全键盘) for kuku-remote-app.exe",
+                                        raw_fg as usize
+                                    ),
+                                );
+                            }
+                            HookWorkerMsg::ReassertImeSuppression { target_top_hwnd } => {
+                                let win_opt = armed_windows_map().lock().ok().and_then(|map| {
+                                    map.values()
+                                        .find(|(hwnd, _)| *hwnd == target_top_hwnd)
+                                        .map(|(_, w)| w.clone())
+                                });
+                                if let Some(win) = win_opt
+                                    && is_desired_ime_suppress(win.label())
+                                    && IME_REASSERT_PENDING
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::SeqCst,
+                                            Ordering::Relaxed,
+                                        )
+                                        .is_ok()
+                                {
+                                    let _ = std::thread::Builder::new()
+                                        .name("kuku-win-ime-reassert".into())
+                                        .spawn(move || {
+                                            std::thread::sleep(std::time::Duration::from_millis(25));
+                                            IME_REASSERT_PENDING.store(false, Ordering::Release);
+                                            if is_desired_ime_suppress(win.label()) {
+                                                schedule_window_ime_sync(win);
+                                            }
+                                        });
+                                }
                             }
                         }
                     }
@@ -1411,6 +2257,7 @@ mod imp {
                 }
 
                 let mut active_hook: *mut c_void = ptr::null_mut();
+                let mut leak_detector = super::WinZeroDeltaLeakDetector::new();
                 if ARMED_COUNT.load(Ordering::Acquire) > 0 {
                     (*ptr::addr_of_mut!(THREAD_LOCAL_FILTER))
                         .seed_os_modifiers(query_async_os_modifiers());
@@ -1431,6 +2278,7 @@ mod imp {
                             let filter = &mut *ptr::addr_of_mut!(THREAD_LOCAL_FILTER);
                             emit_drained_swallowed_releases(filter);
                             filter.reset();
+                            filter.set_capture_bare_modifiers(false);
                         }
                         continue;
                     }
@@ -1439,7 +2287,32 @@ mod imp {
                             let filter = &mut *ptr::addr_of_mut!(THREAD_LOCAL_FILTER);
                             let now_ms = monotonic_ms();
                             let reason_code = if msg.w_param == 0 { 1 } else { msg.w_param };
+                            let cb_count = HOOK_CALLBACK_COUNT.load(Ordering::Relaxed);
+                            let raw_fg = GetForegroundWindow();
+                            if matches!(reason_code, 3 | 4) {
+                                let fg_matches_armed =
+                                    !raw_fg.is_null() && match_armed_hwnd_chain(raw_fg).is_some();
+                                if leak_detector.observe(
+                                    reason_code,
+                                    !active_hook.is_null(),
+                                    fg_matches_armed,
+                                    cb_count,
+                                ) && let Some(tx) = EMIT_TX.get()
+                                {
+                                    let _ = tx.try_send(HookWorkerMsg::DiagHookBlockedHint {
+                                        cb_count,
+                                        raw_fg: raw_fg as isize,
+                                        hmod_mode: hook_hmod_mode_str(),
+                                    });
+                                }
+                            }
+                            let downgrade_watchdog_verbose = reason_code == 3
+                                && WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Acquire) >= 2;
                             let should_diag = match reason_code {
+                                3 if downgrade_watchdog_verbose => {
+                                    kuku_proto::is_diag_verbose()
+                                        && try_claim_diag_window(&LAST_REARM_DIAG_MS, now_ms, 2_000)
+                                }
                                 3 | 4 => try_claim_diag_window(&LAST_REARM_DIAG_MS, now_ms, 2_000),
                                 2 => try_claim_diag_window(&LAST_REARM_DIAG_MS, now_ms, 1_000),
                                 _ => {
@@ -1448,23 +2321,26 @@ mod imp {
                                 }
                             };
                             if should_diag && let Some(tx) = EMIT_TX.get() {
-                                let cb_count = HOOK_CALLBACK_COUNT.load(Ordering::Relaxed);
                                 let last_cb_ms = LAST_CALLBACK_MS.load(Ordering::Relaxed);
                                 let last_cb_age_ms = if last_cb_ms == 0 {
                                     u64::MAX
                                 } else {
                                     now_ms.saturating_sub(last_cb_ms)
                                 };
-                                let raw_fg = GetForegroundWindow() as isize;
+                                let (_, raw_focus) =
+                                    crate::desktop_host::platform::query_gui_thread_active_and_focus_hwnds(0);
                                 let since_swallowed_win_ms = compute_since_swallowed_win_ms(now_ms);
                                 let _ = tx.try_send(HookWorkerMsg::DiagRearm {
                                     reason_code,
                                     hook_active: !active_hook.is_null(),
                                     cb_count,
                                     last_cb_age_ms,
-                                    raw_fg,
+                                    raw_fg: raw_fg as isize,
+                                    focus_hwnd: raw_focus as isize,
+                                    hmod_mode: hook_hmod_mode_str(),
                                     armed_count: ARMED_COUNT.load(Ordering::Acquire),
                                     since_swallowed_win_ms,
+                                    downgrade_to_verbose: downgrade_watchdog_verbose,
                                 });
                             }
                             if active_hook.is_null() {
@@ -1477,11 +2353,22 @@ mod imp {
                                         LAST_HOOK_INSTALL_MS.load(Ordering::Acquire),
                                     ) >= 300
                                 {
-                                    let releases = filter.reconcile_on_hook_refresh(
-                                        query_async_os_modifiers(),
-                                        |vk| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0,
-                                    );
-                                    emit_key_releases(releases);
+                                    let last_cb_ms = LAST_CALLBACK_MS.load(Ordering::Relaxed);
+                                    if super::should_reconcile_swallowed_on_refresh(
+                                        reason_code,
+                                        filter.has_any_swallowed(),
+                                        cb_count,
+                                        last_cb_ms,
+                                        now_ms,
+                                    ) {
+                                        let releases = filter.reconcile_on_hook_refresh(
+                                            query_async_os_modifiers(),
+                                            |vk| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0,
+                                        );
+                                        emit_key_releases(releases);
+                                    } else {
+                                        sync_unswallowed_os_modifiers(filter);
+                                    }
                                     // Make-before-break: install replacement hook BEFORE unhooking
                                     // the active hook so there is zero unhooked race window and
                                     // transient install failures never leave `active_hook = NULL`.
@@ -1523,32 +2410,44 @@ mod imp {
 
     fn try_install_low_level_keyboard_hook() -> *mut c_void {
         unsafe {
-            // Microsoft recommended order for EXE-hosted `WH_KEYBOARD_LL`: try `hMod = NULL`
-            // first, falling back to `GetModuleHandleW(NULL)` only if NULL fails.
-            let mut hook = SetWindowsHookExW(
-                WH_KEYBOARD_LL,
-                low_level_keyboard_proc,
-                ptr::null_mut(),
-                0,
-            );
+            // Try `GetModuleHandleW(NULL)` first so security/anti-keylogger filters can attribute
+            // the hook cleanly to our EXE module, falling back to `NULL` only if that fails.
+            let hmod = GetModuleHandleW(ptr::null());
+            let (mut hook, mut hmod_mode_code) = if !hmod.is_null() {
+                (
+                    SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, hmod, 0),
+                    1u8,
+                )
+            } else {
+                (ptr::null_mut(), 0u8)
+            };
             if hook.is_null() {
-                let hmod = GetModuleHandleW(ptr::null());
-                if !hmod.is_null() {
-                    hook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, hmod, 0);
+                let fallback_hook = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    low_level_keyboard_proc,
+                    ptr::null_mut(),
+                    0,
+                );
+                if !fallback_hook.is_null() {
+                    hook = fallback_hook;
+                    hmod_mode_code = 2u8;
                 }
             }
             if hook.is_null() {
                 let err = GetLastError();
+                LAST_HOOK_HMOD_MODE.store(0, Ordering::Release);
                 if let Some(tx) = EMIT_TX.get() {
                     let _ = tx.try_send(HookWorkerMsg::DiagHookInstallFailed { err });
                 }
             } else {
+                LAST_HOOK_HMOD_MODE.store(hmod_mode_code, Ordering::Release);
                 LAST_HOOK_INSTALL_MS.store(monotonic_ms(), Ordering::Release);
                 if !HOOK_INSTALLED_LOGGED_ONCE.swap(true, Ordering::Relaxed)
                     && let Some(tx) = EMIT_TX.get()
                 {
                     let _ = tx.try_send(HookWorkerMsg::DiagHookActive {
                         armed_windows: ARMED_COUNT.load(Ordering::Acquire),
+                        hmod_mode: hook_hmod_mode_str(),
                     });
                 }
             }
@@ -1559,16 +2458,28 @@ mod imp {
     fn refresh_atomic_armed_hwnds_locked(
         map: &HashMap<String, (isize, tauri::WebviewWindow)>,
     ) -> usize {
+        let bare_guard = armed_bare_flags_map().lock().ok();
         let mut idx = 0usize;
-        for &(hwnd, _) in map.values() {
+        let mut any_bare = false;
+        for (lbl, &(hwnd, _)) in map.iter() {
             if hwnd != 0 && idx < MAX_ARMED_WINDOWS {
+                let bare = bare_guard
+                    .as_ref()
+                    .and_then(|g| g.get(lbl).copied())
+                    .unwrap_or(false);
+                any_bare |= bare;
                 ARMED_TOP_HWNDS[idx].store(hwnd, Ordering::Release);
+                ARMED_BARE_MODIFIERS[idx].store(bare, Ordering::Release);
                 idx += 1;
             }
         }
         for slot in &ARMED_TOP_HWNDS[idx..] {
             slot.store(0, Ordering::Release);
         }
+        for slot in &ARMED_BARE_MODIFIERS[idx..] {
+            slot.store(false, Ordering::Release);
+        }
+        CAPTURE_BARE_MODIFIERS.store(any_bare && idx > 0, Ordering::Release);
         ARMED_COUNT.store(idx, Ordering::Release);
         idx
     }
@@ -1577,16 +2488,21 @@ mod imp {
         window: &tauri::WebviewWindow,
         enabled: bool,
         reason: Option<&str>,
+        capture_bare_modifiers: bool,
+        suppress_sysmenu: bool,
     ) -> Result<bool, String> {
         if cfg!(test) {
             return Ok(enabled);
         }
+        set_window_sysmenu_suppressed(window, suppress_sysmenu);
         let label = window.label().to_owned();
-        let (was_already_armed, count) = {
+        let (was_already_armed, armed_top_hwnd, removed_hwnd, count) = {
             let mut map = armed_windows_map()
                 .lock()
                 .map_err(|_| "armed_windows_map poisoned".to_owned())?;
             let existed = map.contains_key(&label);
+            let mut armed_hwnd = None;
+            let mut removed = None;
             if enabled {
                 let Some(top_hwnd) = resolve_top_hwnd(window) else {
                     let is_elevated = crate::desktop_host::is_process_elevated();
@@ -1600,14 +2516,41 @@ mod imp {
                     return Ok(false);
                 };
                 map.insert(label.clone(), (top_hwnd, window.clone()));
+                if let Ok(mut bare_map) = armed_bare_flags_map().lock() {
+                    bare_map.insert(label.clone(), capture_bare_modifiers);
+                }
                 if let Ok(mut fb) = release_fallback_windows_map().lock() {
                     fb.insert(label, (top_hwnd, window.clone()));
                 }
+                armed_hwnd = Some(top_hwnd);
             } else {
-                map.remove(&label);
+                if let Ok(mut bare_map) = armed_bare_flags_map().lock() {
+                    bare_map.remove(&label);
+                }
+                if let Some((old_hwnd, _)) = map.remove(&label) {
+                    removed = Some(old_hwnd);
+                }
             }
-            (existed, refresh_atomic_armed_hwnds_locked(&map))
+            (
+                existed,
+                armed_hwnd,
+                removed,
+                refresh_atomic_armed_hwnds_locked(&map),
+            )
         };
+
+        if let Some(top_hwnd) = armed_top_hwnd {
+            WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
+            LAST_WATCHDOG_CB_COUNT.store(u64::MAX, Ordering::Release);
+            DESIRED_NOHOTKEYS_HWND.store(top_hwnd, Ordering::Release);
+            schedule_raw_input_nohotkeys_sync(window);
+        } else if !enabled {
+            let cur_desired = DESIRED_NOHOTKEYS_HWND.load(Ordering::Acquire);
+            if count == 0 || removed_hwnd.is_some_and(|h| h == cur_desired) {
+                DESIRED_NOHOTKEYS_HWND.store(0, Ordering::Release);
+                schedule_raw_input_nohotkeys_sync(window);
+            }
+        }
 
         if count > 0 || HOOK_THREAD_ID.load(Ordering::Acquire) != 0 {
             let tid = ensure_hook_workers_started();
@@ -1622,6 +2565,8 @@ mod imp {
                 }
             }
         }
+        set_desired_ime_suppress(window.label(), enabled && count > 0);
+        schedule_window_ime_sync(window.clone());
         Ok(enabled && count > 0)
     }
 
@@ -1637,18 +2582,40 @@ mod imp {
         if cfg!(test) || ARMED_COUNT.load(Ordering::Acquire) == 0 {
             return;
         }
-        let is_armed = armed_windows_map()
+        let win_opt = armed_windows_map()
             .lock()
-            .map(|map| map.contains_key(window_label))
-            .unwrap_or(false);
-        if !is_armed {
+            .ok()
+            .and_then(|map| map.get(window_label).cloned());
+        let Some((top_hwnd, win)) = win_opt else {
             return;
+        };
+        WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
+        LAST_WATCHDOG_CB_COUNT.store(u64::MAX, Ordering::Release);
+        DESIRED_NOHOTKEYS_HWND.store(top_hwnd, Ordering::Release);
+        schedule_raw_input_nohotkeys_sync(&win);
+        if is_desired_ime_suppress(window_label) {
+            schedule_window_ime_sync(win);
         }
         let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
         if tid != 0 {
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_APP_REFRESH_HOOK, 1, 0);
             }
+        }
+    }
+
+    pub fn on_window_blurred(window_label: &str) {
+        if cfg!(test) {
+            return;
+        }
+        let armed_hwnd = armed_windows_map()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(window_label).map(|(h, _)| *h));
+        let cur_desired = DESIRED_NOHOTKEYS_HWND.load(Ordering::Acquire);
+        if cur_desired != 0 && (armed_hwnd == Some(cur_desired) || armed_hwnd.is_none()) {
+            DESIRED_NOHOTKEYS_HWND.store(0, Ordering::Release);
+            apply_desired_raw_input_nohotkeys();
         }
     }
 
@@ -1674,8 +2641,24 @@ mod imp {
         if !super::is_hook_liveness_stale(cb_count, last_cb_ms, now_ms) {
             return;
         }
-        if !try_claim_diag_window(&LAST_WATCHDOG_REARM_MS, now_ms, 2_000) {
+        let prev_streak = WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Acquire);
+        let interval_ms = super::watchdog_rearm_interval_ms(prev_streak);
+        if !try_claim_diag_window(&LAST_WATCHDOG_REARM_MS, now_ms, interval_ms) {
             return;
+        }
+        let prev_cb = LAST_WATCHDOG_CB_COUNT.swap(cb_count, Ordering::AcqRel);
+        if prev_cb == cb_count {
+            let mut cur = WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Acquire);
+            while let Err(next) = WATCHDOG_ZERO_DELTA_STREAK.compare_exchange_weak(
+                cur,
+                cur.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                cur = next;
+            }
+        } else {
+            WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
         }
         let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
         if tid != 0 {
@@ -1693,18 +2676,45 @@ mod imp {
         if trimmed.is_empty() {
             return;
         }
-        let (removed, count) = {
+        set_desired_ime_suppress(trimmed, false);
+        let (removed_hwnd, count, win_opt) = {
             let Ok(mut map) = armed_windows_map().lock() else {
                 return;
             };
-            let existed = map.remove(trimmed).is_some();
-            if let Ok(mut fb) = release_fallback_windows_map().lock() {
-                fb.remove(trimmed);
+            if let Ok(mut bare_map) = armed_bare_flags_map().lock() {
+                bare_map.remove(trimmed);
             }
+            let armed_entry = map.remove(trimmed);
+            let fb_entry = release_fallback_windows_map()
+                .lock()
+                .ok()
+                .and_then(|mut fb| fb.remove(trimmed));
+            let removed_hwnd = armed_entry.as_ref().map(|(h, _)| *h);
+            let win_opt = armed_entry
+                .as_ref()
+                .map(|(_, w)| w.clone())
+                .or_else(|| fb_entry.map(|(_, w)| w));
             let c = refresh_atomic_armed_hwnds_locked(&map);
-            (existed, c)
+            (removed_hwnd, c, win_opt)
         };
-        if removed {
+        if let Some(win) = win_opt {
+            if let Some(h) = removed_hwnd {
+                set_hwnd_sysmenu_suppressed_slot(h, false);
+            }
+            let cur_desired = DESIRED_NOHOTKEYS_HWND.load(Ordering::Acquire);
+            if count == 0 || removed_hwnd.is_some_and(|h| h == cur_desired) {
+                DESIRED_NOHOTKEYS_HWND.store(0, Ordering::Release);
+                schedule_raw_input_nohotkeys_sync(&win);
+            }
+            schedule_window_ime_sync(win);
+        } else if count == 0 {
+            for slot in &SYSMENU_SUPPRESSED_HWNDS {
+                slot.store(0, Ordering::Release);
+            }
+            DESIRED_NOHOTKEYS_HWND.store(0, Ordering::Release);
+            apply_desired_raw_input_nohotkeys();
+        }
+        if removed_hwnd.is_some() {
             let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
             if tid != 0 {
                 unsafe {
@@ -1876,6 +2886,7 @@ pub(crate) struct MacSystemKeyFilter {
     pub(crate) phys_mods: u8,
     swallowed_kcs: [u64; 4],
     held_kcs: [u64; 4],
+    capture_bare_modifiers: bool,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1885,7 +2896,12 @@ impl MacSystemKeyFilter {
             phys_mods: 0,
             swallowed_kcs: [0; 4],
             held_kcs: [0; 4],
+            capture_bare_modifiers: false,
         }
+    }
+
+    pub(crate) fn set_capture_bare_modifiers(&mut self, enabled: bool) {
+        self.capture_bare_modifiers = enabled;
     }
 
     pub(crate) fn reset(&mut self) {
@@ -2018,6 +3034,14 @@ impl MacSystemKeyFilter {
         if keycode >= 256 {
             return (false, None);
         }
+        // Physical CapsLock on macOS fires one `kCGEventFlagsChanged` toggle per tap; when strict
+        // passthrough is armed while focused, swallow it before WindowServer toggles local CapsLock
+        // and emit a synthetic press+release pair (see `on_mac_key_hook`).
+        if keycode == 0x39 && stage_focused && self.capture_bare_modifiers {
+            Self::clear_bit(&mut self.held_kcs, 0x39);
+            Self::clear_bit(&mut self.swallowed_kcs, 0x39);
+            return (true, Some(("CapsLock", false, self.phys_mods)));
+        }
         let kc = keycode as usize;
         let mod_bit = modifier_bit_for_macos_keycode(keycode);
         let was_held = Self::is_bit_set(&self.held_kcs, kc);
@@ -2067,8 +3091,11 @@ impl MacSystemKeyFilter {
         let any_cmd = (next_mods & (MOD_LMETA_ALIAS | MOD_RMETA_ALIAS)) != 0;
         let any_ctrl = (next_mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
         let any_alt = (next_mods & (MOD_LALT | MOD_RALT)) != 0;
+        let bare_ctrl_or_shift =
+            self.capture_bare_modifiers && matches!(keycode, 0x3B | 0x3E | 0x38 | 0x3C);
 
         let should_swallow = was_swallowed
+            || bare_ctrl_or_shift
             || matches!(
                 keycode,
                 0x36
@@ -2095,6 +3122,7 @@ impl MacSystemKeyFilter {
             )
             || any_cmd
             || (any_ctrl && !any_cmd && (keycode == 0x31 || matches!(keycode, 0x7B..=0x7E)))
+            || (any_alt && !any_cmd && keycode == 0x31)
             || (any_ctrl && !any_alt && !any_cmd && keycode == 0x30);
 
         self.phys_mods = next_mods;
@@ -2151,6 +3179,7 @@ mod imp {
         window: tauri::WebviewWindow,
         sys_keys: bool,
         trackpad: bool,
+        bare_modifiers: bool,
     }
 
     enum MacEmitEvent {
@@ -2273,14 +3302,33 @@ mod imp {
                 });
             }
             if let Some((code, repeat, mods)) = emit_opt {
-                let _ = tx.try_send(MacEmitEvent::Key {
-                    ns_win: ns_window_ptr,
-                    code,
-                    down: is_down != 0,
-                    repeat,
-                    mods,
-                    caps_lock,
-                });
+                if mac_keycode == 0x39 && code == "CapsLock" {
+                    let _ = tx.try_send(MacEmitEvent::Key {
+                        ns_win: ns_window_ptr,
+                        code,
+                        down: true,
+                        repeat: false,
+                        mods,
+                        caps_lock,
+                    });
+                    let _ = tx.try_send(MacEmitEvent::Key {
+                        ns_win: ns_window_ptr,
+                        code,
+                        down: false,
+                        repeat: false,
+                        mods,
+                        caps_lock,
+                    });
+                } else {
+                    let _ = tx.try_send(MacEmitEvent::Key {
+                        ns_win: ns_window_ptr,
+                        code,
+                        down: is_down != 0,
+                        repeat,
+                        mods,
+                        caps_lock,
+                    });
+                }
             }
         }
         i32::from(swallow)
@@ -2456,6 +3504,7 @@ mod imp {
         window: &tauri::WebviewWindow,
         sys_keys_patch: Option<bool>,
         trackpad_patch: Option<bool>,
+        bare_modifiers_patch: Option<bool>,
     ) -> Result<bool, String> {
         if cfg!(test) {
             return Ok(sys_keys_patch.or(trackpad_patch).unwrap_or(false));
@@ -2467,14 +3516,20 @@ mod imp {
         ensure_mac_input_bridge_started();
 
         let label = window.label().to_owned();
-        let (was_sys_keys, sys_keys, trackpad, remaining_sys) = {
+        let (was_sys_keys, sys_keys, trackpad, bare_modifiers, remaining_sys) = {
             let mut map = mac_windows_map()
                 .lock()
                 .map_err(|_| "mac_windows_map poisoned".to_owned())?;
             let cur_sys = map.get(&label).is_some_and(|e| e.sys_keys);
             let cur_tp = map.get(&label).is_some_and(|e| e.trackpad);
+            let cur_bare = map.get(&label).is_some_and(|e| e.bare_modifiers);
             let next_sys = sys_keys_patch.unwrap_or(cur_sys);
             let next_tp = trackpad_patch.unwrap_or(cur_tp);
+            let next_bare = if next_sys {
+                bare_modifiers_patch.unwrap_or(cur_bare)
+            } else {
+                false
+            };
             if !next_sys && !next_tp {
                 map.remove(&label);
             } else {
@@ -2485,34 +3540,34 @@ mod imp {
                         window: window.clone(),
                         sys_keys: next_sys,
                         trackpad: next_tp,
+                        bare_modifiers: next_bare,
                     },
                 );
             }
             let rem_sys = map.values().filter(|e| e.sys_keys).count();
-            (cur_sys, next_sys, next_tp, rem_sys)
+            (cur_sys, next_sys, next_tp, next_bare, rem_sys)
         };
 
-        if was_sys_keys
-            && !sys_keys
-            && remaining_sys == 0
-            && let Ok(mut filter) = mac_key_filter().lock()
-        {
-            let releases = filter.drain_swallowed_releases();
-            if !releases.is_empty()
-                && let Some(tx) = MAC_EMIT_TX.get()
-            {
-                for (code, mods) in releases {
-                    let _ = tx.try_send(MacEmitEvent::DirectKey {
-                        label: label.clone(),
-                        window: Box::new(window.clone()),
-                        code,
-                        down: false,
-                        repeat: false,
-                        mods,
-                        caps_lock: false,
-                    });
+        if let Ok(mut filter) = mac_key_filter().lock() {
+            if was_sys_keys && !sys_keys && remaining_sys == 0 {
+                let releases = filter.drain_swallowed_releases();
+                if !releases.is_empty()
+                    && let Some(tx) = MAC_EMIT_TX.get()
+                {
+                    for (code, mods) in releases {
+                        let _ = tx.try_send(MacEmitEvent::DirectKey {
+                            label: label.clone(),
+                            window: Box::new(window.clone()),
+                            code,
+                            down: false,
+                            repeat: false,
+                            mods,
+                            caps_lock: false,
+                        });
+                    }
                 }
             }
+            filter.set_capture_bare_modifiers(sys_keys && bare_modifiers);
         }
 
         unsafe {
@@ -2528,32 +3583,42 @@ mod imp {
         window: &tauri::WebviewWindow,
         enabled: bool,
         _reason: Option<&str>,
+        capture_bare_modifiers: bool,
+        _suppress_sysmenu: bool,
     ) -> Result<bool, String> {
-        update_window_flags(window, Some(enabled), None)
+        update_window_flags(window, Some(enabled), None, Some(enabled && capture_bare_modifiers))
     }
 
     pub fn set_trackpad_capture(
         window: &tauri::WebviewWindow,
         enabled: bool,
     ) -> Result<bool, String> {
-        update_window_flags(window, None, Some(enabled))
+        update_window_flags(window, None, Some(enabled), None)
     }
 
     pub fn on_window_focused(window_label: &str) {
         if cfg!(test) {
             return;
         }
-        let ns_win = mac_windows_map()
+        let (ns_win, bare_modifiers) = mac_windows_map()
             .lock()
             .ok()
-            .and_then(|map| map.get(window_label.trim()).map(|entry| entry.ns_win))
-            .unwrap_or(0);
+            .and_then(|map| {
+                map.get(window_label.trim())
+                    .map(|entry| (entry.ns_win, entry.sys_keys && entry.bare_modifiers))
+            })
+            .unwrap_or((0, false));
+        if let Ok(mut filter) = mac_key_filter().lock() {
+            filter.set_capture_bare_modifiers(bare_modifiers);
+        }
         unsafe {
             kuku_macos_refresh_window_focus(ns_win);
         }
     }
 
     pub fn on_window_fullscreen_changed() {}
+
+    pub fn on_window_blurred(_window_label: &str) {}
 
     pub fn check_liveness_on_dom_key() {}
 
@@ -2579,6 +3644,7 @@ mod imp {
                 && remaining_sys == 0
                 && let Ok(mut filter) = mac_key_filter().lock()
             {
+                filter.set_capture_bare_modifiers(false);
                 let releases = filter.drain_swallowed_releases();
                 if !releases.is_empty()
                     && let Some(tx) = MAC_EMIT_TX.get()
@@ -2616,6 +3682,8 @@ mod imp {
         _window: &tauri::WebviewWindow,
         enabled: bool,
         _reason: Option<&str>,
+        _capture_bare_modifiers: bool,
+        _suppress_sysmenu: bool,
     ) -> Result<bool, String> {
         if !cfg!(test) {
             unsafe {
@@ -2639,6 +3707,8 @@ mod imp {
 
     pub fn on_window_focused(_window_label: &str) {}
 
+    pub fn on_window_blurred(_window_label: &str) {}
+
     pub fn on_window_fullscreen_changed() {}
 
     pub fn check_liveness_on_dom_key() {}
@@ -2659,6 +3729,8 @@ mod imp {
         window: &tauri::WebviewWindow,
         enabled: bool,
         _reason: Option<&str>,
+        _capture_bare_modifiers: bool,
+        _suppress_sysmenu: bool,
     ) -> Result<bool, String> {
         let _ = (window, enabled);
         Ok(false)
@@ -2673,6 +3745,8 @@ mod imp {
     }
 
     pub fn on_window_focused(_window_label: &str) {}
+
+    pub fn on_window_blurred(_window_label: &str) {}
 
     pub fn on_window_fullscreen_changed() {}
 
@@ -2690,7 +3764,7 @@ pub fn set_system_key_capture(
     window: &tauri::WebviewWindow,
     enabled: bool,
 ) -> Result<bool, String> {
-    imp::set_system_key_capture(window, enabled, None)
+    set_system_key_capture_with_options(window, enabled, None, false, enabled)
 }
 
 /// Same as [`set_system_key_capture`], with an optional telemetry/refresh `reason`
@@ -2700,7 +3774,27 @@ pub fn set_system_key_capture_with_reason(
     enabled: bool,
     reason: Option<&str>,
 ) -> Result<bool, String> {
-    imp::set_system_key_capture(window, enabled, reason)
+    set_system_key_capture_with_options(window, enabled, reason, false, enabled)
+}
+
+/// Same as [`set_system_key_capture_with_reason`], with `capture_bare_modifiers` to also
+/// intercept bare `Ctrl` / `Shift` presses on Windows (`WH_KEYBOARD_LL`) and `suppress_sysmenu`
+/// to block `WM_SYSCOMMAND (SC_KEYMENU)` on active remote desktop stage windows even if
+/// third-party security software blocks `WH_KEYBOARD_LL`.
+pub fn set_system_key_capture_with_options(
+    window: &tauri::WebviewWindow,
+    enabled: bool,
+    reason: Option<&str>,
+    capture_bare_modifiers: bool,
+    suppress_sysmenu: bool,
+) -> Result<bool, String> {
+    imp::set_system_key_capture(
+        window,
+        enabled,
+        reason,
+        capture_bare_modifiers,
+        suppress_sysmenu,
+    )
 }
 
 /// Arms (`enabled == true`) or disarms (`enabled == false`) native trackpad multi-touch gesture &
@@ -2714,6 +3808,12 @@ pub fn set_trackpad_capture(window: &tauri::WebviewWindow, enabled: bool) -> Res
 /// refresh `WH_KEYBOARD_LL` health if evicted or stacked behind another hook.
 pub fn on_window_focused(window_label: &str) {
     imp::on_window_focused(window_label);
+}
+
+/// Notifies the native key-hook backend that `window_label` lost OS focus so Windows can
+/// cleanly unregister foreground `RIDEV_NOHOTKEYS` raw-input suppression.
+pub fn on_window_blurred(window_label: &str) {
+    imp::on_window_blurred(window_label);
 }
 
 /// Notifies the native key-hook backend that a window's fullscreen style changed so Windows
@@ -2865,6 +3965,18 @@ mod tests {
         assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
         assert!(!f.has_any_swallowed());
         assert_eq!(f.phys_mods, 0);
+    }
+
+    #[test]
+    fn win_stage_syscommand_keymenu_suppression_blocks_only_sc_keymenu_when_active() {
+        assert!(should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, SC_KEYMENU_CMD, true));
+        assert!(should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, 0xF101, true));
+        assert!(should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, 0xF10F, true));
+        assert!(!should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, SC_KEYMENU_CMD, false));
+        assert!(!should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, 0xF020, true)); // SC_MINIMIZE
+        assert!(!should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, 0xF030, true)); // SC_MAXIMIZE
+        assert!(!should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, 0xF060, true)); // SC_CLOSE
+        assert!(!should_suppress_win_syscommand(0x0100, SC_KEYMENU_CMD, true)); // WM_KEYDOWN
     }
 
     #[test]
@@ -3333,4 +4445,283 @@ mod tests {
         );
         assert!(!f.has_any_swallowed());
     }
+
+    #[test]
+    fn win_zero_delta_leak_detector_emits_once_after_two_consecutive_zero_delta_leaks() {
+        let mut det = WinZeroDeltaLeakDetector::new();
+
+        // Ignored when not reason=watchdog (3) / leak (4), hook inactive, or foreground doesn't match armed.
+        assert!(!det.observe(1, true, true, 10));
+        assert!(!det.observe(4, false, true, 10));
+        assert!(!det.observe(4, true, false, 10));
+        assert!(!det.observe(3, false, true, 10));
+
+        // 1st leak sets baseline cb_count=10.
+        assert!(!det.observe(4, true, true, 10));
+        // 1st zero-delta leak (cb_count still 10).
+        assert!(!det.observe(4, true, true, 10));
+        // Callback progresses -> resets consecutive counter to new baseline 12.
+        assert!(!det.observe(4, true, true, 12));
+        // 1st zero-delta leak at 12.
+        assert!(!det.observe(4, true, true, 12));
+        // 2nd consecutive zero-delta leak at 12 -> emits warning once.
+        assert!(det.observe(4, true, true, 12));
+        // Subsequent zero-delta leaks do not re-emit.
+        assert!(!det.observe(4, true, true, 12));
+
+        // Watchdog (reason=3) also triggers the blocked-hook detector after two zero-delta ticks.
+        let mut wd_det = WinZeroDeltaLeakDetector::new();
+        assert!(!wd_det.observe(3, true, true, 0));
+        assert!(!wd_det.observe(3, true, true, 0));
+        assert!(wd_det.observe(3, true, true, 0));
+        assert!(!wd_det.observe(3, true, true, 0));
+    }
+
+    #[test]
+    fn watchdog_rearm_interval_backs_off_progressively() {
+        assert_eq!(watchdog_rearm_interval_ms(0), 2_000);
+        assert_eq!(watchdog_rearm_interval_ms(1), 8_000);
+        assert_eq!(watchdog_rearm_interval_ms(2), 30_000);
+        assert_eq!(watchdog_rearm_interval_ms(3), 120_000);
+        assert_eq!(watchdog_rearm_interval_ms(99), 120_000);
+    }
+
+    #[test]
+    fn win_capture_bare_modifiers_option_controls_ctrl_and_shift_interception() {
+        // Default (`capture_bare_modifiers == false`) lets bare Ctrl, Shift, and CapsLock pass through locally.
+        let mut f = WinSystemKeyFilter::new();
+        assert!(!f.is_system_key_candidate(0xA2, 0x1D, 0, 0));
+        assert!(!f.is_system_key_candidate(0xA3, 0x1D, LLKHF_EXTENDED, 0));
+        assert!(!f.is_system_key_candidate(0xA0, 0x2A, 0, 0));
+        assert!(!f.is_system_key_candidate(0xA1, 0x36, 0, 0));
+        assert!(!f.is_system_key_candidate(0x14, 0x3A, 0, 0));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0x14, 0x3A, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0x14, 0x3A, 0, 0, false, true), (false, None));
+        assert!(!f.has_any_swallowed());
+
+        // With `capture_bare_modifiers == true`, bare Left/Right Ctrl, Shift & CapsLock are swallowed down+up.
+        f.set_capture_bare_modifiers(true);
+        assert!(f.is_system_key_candidate(0xA2, 0x1D, 0, 0));
+        assert!(f.is_system_key_candidate(0xA3, 0x1D, LLKHF_EXTENDED, 0));
+        assert!(f.is_system_key_candidate(0xA0, 0x2A, 0, 0));
+        assert!(f.is_system_key_candidate(0xA1, 0x36, 0, 0));
+        assert!(f.is_system_key_candidate(0x14, 0x3A, 0, 0));
+
+        assert_eq!(
+            f.process_key(0x14, 0x3A, 0, 0, true, true),
+            (true, Some(("CapsLock", false, 0)))
+        );
+        assert_eq!(
+            f.process_key(0x14, 0x3A, 0, 0, false, true),
+            (true, Some(("CapsLock", false, 0)))
+        );
+
+        assert_eq!(
+            f.process_key(0xA2, 0x1D, 0, 0, true, true),
+            (true, Some(("ControlLeft", false, MOD_LCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0xA2, 0x1D, 0, 0, false, true),
+            (true, Some(("ControlLeft", false, 0)))
+        );
+
+        assert_eq!(
+            f.process_key(0xA3, 0x1D, LLKHF_EXTENDED, 0, true, true),
+            (true, Some(("ControlRight", false, MOD_RCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0xA3, 0x1D, LLKHF_EXTENDED, 0, false, true),
+            (true, Some(("ControlRight", false, 0)))
+        );
+
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, true, true),
+            (true, Some(("ShiftLeft", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, false, true),
+            (true, Some(("ShiftLeft", false, 0)))
+        );
+
+        assert_eq!(
+            f.process_key(0xA1, 0x36, 0, 0, true, true),
+            (true, Some(("ShiftRight", false, MOD_RSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0xA1, 0x36, 0, 0, false, true),
+            (true, Some(("ShiftRight", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+
+        // Stale GetAsyncKeyState after a swallowed release must NOT resurrect MOD_LCTRL or break next press.
+        f.reconcile_os_modifiers(MOD_LCTRL);
+        assert_eq!(f.phys_mods, 0);
+        assert_eq!(f.process_key(0x46, 0x21, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0x46, 0x21, 0, 0, false, true), (false, None));
+
+        // Key held before focus entry (`stage_focused == false`) must NOT swallow mid-hold repeats.
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, false), (false, None));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.phys_mods, 0);
+    }
+
+    #[test]
+    fn mac_capture_bare_modifiers_option_controls_ctrl_shift_and_capslock_passthrough() {
+        let mut f = MacSystemKeyFilter::new();
+        // Default: bare ControlLeft (0x3B), ShiftLeft (0x38), and CapsLock (0x39) pass through locally.
+        assert_eq!(f.process_key(0x3B, 0x0004_0000, true, false, true), (false, None));
+        assert_eq!(f.process_key(0x3B, 0, false, false, true), (false, None));
+        assert_eq!(f.process_key(0x38, 0x0002_0000, true, false, true), (false, None));
+        assert_eq!(f.process_key(0x38, 0, false, false, true), (false, None));
+        assert_eq!(f.process_key(0x39, 0x0001_0000, true, false, true), (false, None));
+        assert!(!f.has_any_swallowed());
+
+        // Enabled: bare Ctrl, Shift, and CapsLock are swallowed and forwarded.
+        f.set_capture_bare_modifiers(true);
+        assert_eq!(
+            f.process_key(0x3B, 0x0004_0000, true, false, true),
+            (true, Some(("ControlLeft", false, MOD_LCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0x3B, 0, false, false, true),
+            (true, Some(("ControlLeft", false, 0)))
+        );
+        assert_eq!(
+            f.process_key(0x38, 0x0002_0000, true, false, true),
+            (true, Some(("ShiftLeft", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x38, 0, false, false, true),
+            (true, Some(("ShiftLeft", false, 0)))
+        );
+        assert_eq!(
+            f.process_key(0x39, 0x0001_0000, true, false, true),
+            (true, Some(("CapsLock", false, 0)))
+        );
+        assert_eq!(
+            f.process_key(0x39, 0, false, false, true),
+            (true, Some(("CapsLock", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+    }
+
+    #[test]
+    fn mac_option_plus_space_swallowed_and_paired_cleanly() {
+        let mut f = MacSystemKeyFilter::new();
+        // Press Option/AltLeft (0x3A) -> local pass-through, tracked in phys_mods
+        assert_eq!(f.process_key(0x3A, 0x0008_0000, true, false, true), (false, None));
+        // Press Space (0x31) with Alt held -> swallowed and emitted so remote uTools receives Alt+Space
+        assert_eq!(
+            f.process_key(0x31, 0x0008_0000, true, false, true),
+            (true, Some(("Space", false, MOD_LALT)))
+        );
+        // Release Space -> swallowed and emitted
+        assert_eq!(
+            f.process_key(0x31, 0x0008_0000, false, false, true),
+            (true, Some(("Space", false, MOD_LALT)))
+        );
+        // Release Option -> local pass-through
+        assert_eq!(f.process_key(0x3A, 0, false, false, true), (false, None));
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.phys_mods, 0);
+    }
+
+    #[test]
+    fn win_stale_unswallowed_tab_from_alt_tab_entry_self_heals_for_next_alt_tab() {
+        let mut f = WinSystemKeyFilter::new();
+        // User enters KuKu Remote via Alt+Tab (initial downs occur while unfocused):
+        assert_eq!(f.process_key(0xA4, 0x38, 0, 0, true, false), (false, None));
+        assert_eq!(
+            f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, true, false),
+            (false, None)
+        );
+        // Simulate UIPI dropping both WM_KEYUPs while DWM Task Switcher owned foreground.
+        // KeyA (0x41) is pressed while unfocused and remains genuinely held, while Alt/Tab are up:
+        assert_eq!(f.process_key(0x41, 0x1E, 0, 0, true, false), (false, None));
+        f.reconcile_os_modifiers(0);
+        f.reconcile_unswallowed_held_keys(|vk| vk == 0x41);
+
+        // Actually-held KeyA stays held (auto-repeat is not lost):
+        assert!(WinSystemKeyFilter::is_bit_set(&f.held_vks, 0x41));
+        assert!(!WinSystemKeyFilter::is_bit_set(&f.held_vks, 0x09));
+        assert!(!WinSystemKeyFilter::is_bit_set(&f.held_vks, 0xA4));
+        assert_eq!(f.phys_mods, 0);
+
+        // Next focused Alt+Tab down/up MUST be swallowed and emitted cleanly!
+        assert_eq!(
+            f.process_key(0xA4, 0x38, 0, 0, true, true),
+            (true, Some(("AltLeft", false, MOD_LALT)))
+        );
+        assert_eq!(
+            f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, true, true),
+            (true, Some(("Tab", false, MOD_LALT)))
+        );
+        assert_eq!(
+            f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, false, true),
+            (true, Some(("Tab", false, MOD_LALT)))
+        );
+        assert_eq!(
+            f.process_key(0xA4, 0x38, 0, 0, false, true),
+            (true, Some(("AltLeft", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.phys_mods, 0);
+    }
+
+    #[test]
+    fn win_llkhf_altdown_swallows_alt_tab_even_if_phys_mods_lost_alt() {
+        let mut f = WinSystemKeyFilter::new();
+        assert_eq!(f.phys_mods, 0);
+        assert!(f.is_system_key_candidate(0x09, 0x0F, LLKHF_ALTDOWN, 0));
+        assert_eq!(
+            f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, true, true),
+            (true, Some(("Tab", false, MOD_LALT)))
+        );
+        // Must NOT leave a phantom MOD_LALT stuck in phys_mods after release!
+        assert_eq!(f.phys_mods, 0);
+        assert_eq!(
+            f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, false, true),
+            (true, Some(("Tab", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.phys_mods, 0);
+    }
+
+    #[test]
+    fn win_routine_fullscreen_refresh_preserves_active_swallowed_alt_while_stale_or_leak_reconciles() {
+        // Nothing swallowed -> always reconcile.
+        assert!(should_reconcile_swallowed_on_refresh(1, false, 10, 1_000, 1_100));
+        assert!(should_reconcile_swallowed_on_refresh(2, false, 10, 1_000, 1_100));
+        // Routine focus (1) / fullscreen (2) refresh while hook is actively alive -> preserve swallowed keys.
+        assert!(!should_reconcile_swallowed_on_refresh(1, true, 10, 1_000, 2_499));
+        assert!(!should_reconcile_swallowed_on_refresh(2, true, 10, 1_000, 2_499));
+        // Hook liveness stale -> reconcile even for focus/fullscreen.
+        assert!(should_reconcile_swallowed_on_refresh(1, true, 10, 1_000, 2_500));
+        assert!(should_reconcile_swallowed_on_refresh(2, true, 0, 0, 100));
+        // Watchdog (3) / leak (4) -> always reconcile.
+        assert!(should_reconcile_swallowed_on_refresh(3, true, 10, 1_000, 1_100));
+        assert!(should_reconcile_swallowed_on_refresh(4, true, 10, 1_000, 1_100));
+    }
+
+    #[test]
+    fn win_self_injected_helper_distinguishes_kuku_sendinput_from_oem() {
+        assert!(is_self_injected_kuku_key(
+            LLKHF_INJECTED,
+            KUKU_SYNTHETIC_WIN_EXTRA_INFO
+        ));
+        assert!(is_self_injected_kuku_key(
+            LLKHF_LOWER_IL_INJECTED,
+            KUKU_SYNTHETIC_WIN_EXTRA_INFO
+        ));
+        assert!(!is_self_injected_kuku_key(LLKHF_INJECTED, 0));
+        assert!(!is_self_injected_kuku_key(0, KUKU_SYNTHETIC_WIN_EXTRA_INFO));
+        assert!(!is_self_injected_kuku_key(0, 0));
+    }
+
 }

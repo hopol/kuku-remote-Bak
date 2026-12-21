@@ -1974,10 +1974,22 @@ impl HostUdpSessionHandle {
         };
         let is_lan_peer = self.mux.relay_info.is_none()
             && crate::discovery::is_endpoint_on_local_lan(&initial_addr.to_string(), false);
-        // Proactively attach Parity FEC on BOTH LAN and WAN multi-chunk frames (`>= 4` chunks ->
-        // 12.5% parity; `>= 28` chunks large P/IDR frames -> 25% parity `group_size = 4`) so Wi-Fi
-        // and VPN `utun` burst drops reconstruct in 0 RTT without stalling the H.264 stream!
-        let effective_fec = if crate::net_profile::active_network_profile().fec_enabled {
+        let cur_bps_for_fec = self.slot.target_bps.load(Ordering::Relaxed);
+        let narrowband_link = !is_lan_peer && cur_bps_for_fec > 0 && cur_bps_for_fec <= 6_000_000;
+        let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
+        let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && fec_group_size == 0;
+        // Proactively attach Parity FEC on WAN (>= 6 Mbps) and lossy/higher-RTT LAN multi-chunk
+        // frames, while disabling speculative +25% parity bloat on narrowband <= 6 Mbps links
+        // so 3M–5M relays/policers are never flooded (`docs/33` §4).
+        let effective_fec = if narrowband_link {
+            if fec_group_size >= 2 {
+                fec_group_size.max(8)
+            } else {
+                0
+            }
+        } else if crate::net_profile::active_network_profile().fec_enabled
+            && !clean_low_rtt_lan
+        {
             if encoded.len() >= MAX_UDP_VIDEO_CHUNK * 28 {
                 if (2..=4).contains(&fec_group_size) {
                     fec_group_size
@@ -2045,9 +2057,17 @@ impl HostUdpSessionHandle {
         let burst_wire_bytes: usize = dgrams.iter().map(Vec::len).sum();
         let actual_sndbuf = self.mux.actual_udp_sndbuf;
         let exceeds_sndbuf_half = burst_wire_bytes > (actual_sndbuf / 2).max(64 * 1024);
-        let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
         let low_rtt_lan = is_lan_peer && srtt_ms < 30 && !exceeds_sndbuf_half;
-        let fast_burst_cap = if low_rtt_lan { 64 } else { 20 };
+        let cur_bps_for_burst = self.slot.target_bps.load(Ordering::Relaxed);
+        let fast_burst_cap = if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && !exceeds_sndbuf_half {
+            192
+        } else if low_rtt_lan {
+            64
+        } else if cur_bps_for_burst > 0 && cur_bps_for_burst <= 10_000_000 {
+            4
+        } else {
+            20
+        };
         if total_dgrams <= fast_burst_cap && !exceeds_sndbuf_half {
             let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
             for (idx, dgram) in dgrams.into_iter().enumerate() {
@@ -2062,12 +2082,10 @@ impl HostUdpSessionHandle {
                 }
             }
         } else {
-            // Smooth Sub-Frame Micro-Pacing for ANY large burst (`> fast_burst_cap` or exceeding
-            // half of the kernel-granted UDP SO_SNDBUF), gating the aggressive `<= 5ms` / `96 Mbps`
-            // LAN profile on `is_lan_peer && srtt_ms < 30 && !exceeds_sndbuf_half` (accounting for
-            // WebCodecs decode delay in `OP_VIDEO_ACK` RTT).
-            // Higher-RTT LANs (`srtt_ms >= 30`) and bursts exceeding half of Linux `wmem_max` use
-            // smooth `25..=45ms` pacing so IDR bursts never tail-drop in OS/Wi-Fi queues.
+            // Smooth Sub-Frame Micro-Pacing for large bursts (`> fast_burst_cap` or exceeding half
+            // of `SO_SNDBUF`). Clean low-RTT LANs (`srtt_ms < 15`) with Linux default `wmem_max`
+            // use a high-throughput `<= 10ms` / 32-dgram stride (400/240 Mbps) so 4K60 bursts stay
+            // within a 16.6ms frame interval instead of falling back to 25..=45ms WAN pacing.
             let cur_bps = self.slot.target_bps.load(Ordering::Relaxed);
             let (pace_us, max_pace_budget) = compute_udp_pacing_params_for_sndbuf(
                 is_lan_peer,
@@ -2077,13 +2095,27 @@ impl HostUdpSessionHandle {
                 burst_wire_bytes,
                 actual_sndbuf,
             );
+            let pace_stride = if is_lan_peer && srtt_ms < 15 && exceeds_sndbuf_half {
+                32
+            } else {
+                16
+            };
             let pace_started = Instant::now();
+            let mut target_elapsed = Duration::ZERO;
             let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
             for (idx, dgram) in dgrams.into_iter().enumerate() {
-                if idx > 0 && idx % 16 == 0 && pace_started.elapsed() < max_pace_budget {
-                    tokio::time::sleep(Duration::from_micros(pace_us)).await;
-                    if let Some(updated) = self.slot.active_peer_addr() {
-                        cur_addr = updated;
+                if idx > 0 && idx % pace_stride == 0 {
+                    target_elapsed = target_elapsed.saturating_add(Duration::from_micros(pace_us));
+                    let elapsed = pace_started.elapsed();
+                    if elapsed < max_pace_budget
+                        && let Some(wait) = target_elapsed.checked_sub(elapsed)
+                        && wait >= Duration::from_millis(1)
+                    {
+                        tokio::time::sleep(wait.min(max_pace_budget.saturating_sub(elapsed)))
+                            .await;
+                        if let Some(updated) = self.slot.active_peer_addr() {
+                            cur_addr = updated;
+                        }
                     }
                 }
                 if self.mux.send_datagram(&dgram, cur_addr).await.is_err() {
@@ -2125,17 +2157,28 @@ fn compute_udp_pacing_params_for_sndbuf(
     let sndbuf_half = (actual_udp_sndbuf / 2).max(64 * 1024);
     let exceeds_sndbuf_half = burst_wire_bytes > sndbuf_half;
     let low_rtt_lan = is_lan_peer && srtt_ms < 30 && !exceeds_sndbuf_half;
-    let pace_bps = if low_rtt_lan {
+    let lan_sndbuf_fast = is_lan_peer && srtt_ms < 15 && exceeds_sndbuf_half;
+    let pace_bps = if lan_sndbuf_fast {
+        if srtt_ms < 10 {
+            400_000_000u64
+        } else {
+            240_000_000u64
+        }
+    } else if low_rtt_lan {
         96_000_000u64
     } else if is_lan_peer && srtt_ms < 30 {
         (u64::from(cur_bps) * 2).clamp(48_000_000, 96_000_000)
     } else {
-        (u64::from(cur_bps) * 2).clamp(20_000_000, 96_000_000)
+        let base_bps = u64::from(cur_bps.max(1_200_000));
+        ((base_bps.saturating_mul(5)) / 4).clamp(1_500_000, 96_000_000)
     };
-    let burst_bits: u64 = 16 * (UDP_PROBE_WIRE_LEN as u64) * 8;
-    let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(250, 900);
+    let stride = if lan_sndbuf_fast { 32u64 } else { 16u64 };
+    let burst_bits: u64 = stride * (UDP_PROBE_WIRE_LEN as u64) * 8;
+    let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, 900);
     let max_pace_budget = if low_rtt_lan {
         Duration::from_millis(5)
+    } else if lan_sndbuf_fast {
+        Duration::from_millis(10)
     } else {
         let extra_ms = (total_dgrams.saturating_sub(100) / 10).min(20) as u64;
         Duration::from_millis(25 + extra_ms)
@@ -3281,7 +3324,7 @@ impl HostUdpMux {
         if let Some(ref m) = self.relay_meter {
             m.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
-        let had_recent_flow = slot.has_recent_rx(Duration::from_millis(2500));
+        let had_recent_flow = slot.has_recent_rx(Duration::from_millis(5000));
         slot.record_authenticated_rx(peer, wire_seq, is_newest_seq);
         match kind {
             UDP_PKT_PROBE => {
@@ -4365,12 +4408,21 @@ mod tests {
         );
         assert!(pace_hi_rtt >= 250);
 
-        // On Linux with default `wmem_max=212992`, a 220 KiB IDR burst (> actual_udp_sndbuf/2)
-        // must engage smooth 25..=45ms micro-pacing even when srtt_ms < 15.
+        // On Linux with default `wmem_max=212992`, a 220 KiB burst (> actual_udp_sndbuf/2) on
+        // a clean `<15ms` LAN engages high-speed micro-pacing capped at `10ms` (rather than WAN
+        // `25..=45ms`) so 4K60 fits inside a single 16.6ms frame interval.
         let (pace_sndbuf, budget_sndbuf) =
             compute_udp_pacing_params_for_sndbuf(true, 2, 24_000_000, 200, 220 * 1024, 212_992);
-        assert!(budget_sndbuf >= Duration::from_millis(25));
+        assert_eq!(budget_sndbuf, Duration::from_millis(10));
         assert!(pace_sndbuf >= 250);
+
+        // Clean `<10ms` LAN with default Linux sndbuf uses tighter budget than `38ms` LAN or WAN.
+        let (_, budget_10ms_lan) =
+            compute_udp_pacing_params_for_sndbuf(true, 8, 24_000_000, 200, 220 * 1024, 212_992);
+        assert_eq!(budget_10ms_lan, Duration::from_millis(10));
+        let (_, budget_wan_sndbuf) =
+            compute_udp_pacing_params_for_sndbuf(false, 2, 24_000_000, 200, 220 * 1024, 212_992);
+        assert!(budget_wan_sndbuf >= Duration::from_millis(25));
     }
 
     #[test]
@@ -4530,5 +4582,9 @@ mod tests {
         let mut rel_pkt = hover_pkt;
         rel_pkt[1] = 1;
         assert!(!should_drop_out_of_order_udp_ctrl(false, &rel_pkt));
+
+        // Controller microphone uplink travels via UDP_PKT_CTRL_INPUT, which MUST stay Full AEAD b"KU".
+        assert!(!is_udp_bulk_media_kind(UDP_PKT_CTRL_INPUT));
+        assert!(is_udp_bulk_media_kind(UDP_PKT_AUDIO_FRAME));
     }
 }

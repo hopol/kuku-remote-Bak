@@ -1397,11 +1397,9 @@ void kuku_ios_set_background_host_keepalive(int enabled) {
 
 void kuku_ios_configure_audio_session(void) {
     kuku_ios_ensure_loopback_bridge_started();
-    @autoreleasepool {
+    kuku_run_on_main_async(^{
         BOOL wantExclusive = __atomic_load_n(&gPipDesiredEligible, __ATOMIC_ACQUIRE) != 0;
         kuku_ios_apply_audio_session_for_pip_locked(wantExclusive);
-    }
-    kuku_run_on_main_async(^{
         kuku_ios_register_lifecycle_observers_on_main();
         kuku_ios_sync_silent_host_keepalive_on_main();
     });
@@ -1471,13 +1469,17 @@ void kuku_ios_init_clipboard_observer(void) {
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
-                        kuku_ios_observe_pasteboard_metadata_on_main();
+                        kuku_run_on_main_async(^{
+                            kuku_ios_observe_pasteboard_metadata_on_main();
+                        });
                     }];
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
-                        kuku_ios_observe_pasteboard_metadata_on_main();
+                        kuku_run_on_main_async(^{
+                            kuku_ios_observe_pasteboard_metadata_on_main();
+                        });
                     }];
     });
 }
@@ -1625,6 +1627,7 @@ int kuku_ios_set_clipboard(const char *utf8) {
     if (!utf8) return 0;
     NSString *str = [NSString stringWithUTF8String:utf8];
     if (!str) return 0;
+    NSString *strCopy = [str copy];
 
     os_unfair_lock_lock(&gIosClipboardLock);
     if (gCachedClipboardUtf8) {
@@ -1639,7 +1642,7 @@ int kuku_ios_set_clipboard(const char *utf8) {
     dispatch_block_t writeBlock = ^{
         UIPasteboard *pb = [UIPasteboard generalPasteboard];
         if (pb) {
-            pb.string = str;
+            pb.string = strCopy;
             NSInteger newCc = pb.changeCount;
             os_unfair_lock_lock(&gIosClipboardLock);
             gLastPasteboardChangeCount = newCc;
@@ -1650,9 +1653,10 @@ int kuku_ios_set_clipboard(const char *utf8) {
     };
 
     if ([NSThread isMainThread]) {
-        @autoreleasepool {
-            writeBlock();
-        }
+        // Never mutate `UIPasteboard` synchronously inside `tao`'s `handle_wakeup_transition`:
+        // setting `pb.string` posts synchronous main-thread pasteboard notifications while
+        // `AppState` is `State::InProgress`. `strCopy` is an ARC-retained `NSString` copy.
+        kuku_run_on_main_async(writeBlock);
     } else if (!kuku_run_on_main_bounded(800, writeBlock)) {
         kuku_run_on_main_async(writeBlock);
     }
@@ -1702,29 +1706,35 @@ static void kuku_ios_register_lifecycle_observers_on_main(void) {
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
-                        kuku_ios_on_device_orientation_did_change_on_main();
+                        kuku_run_on_main_async(^{
+                            kuku_ios_on_device_orientation_did_change_on_main();
+                        });
                     }];
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
-                        kuku_ios_set_device_orientation_monitoring_on_main(YES);
-                        int wantAwake = __atomic_load_n(&gDesiredKeepScreenAwake, __ATOMIC_ACQUIRE);
-                        [UIApplication sharedApplication].idleTimerDisabled = (wantAwake != 0) ? YES : NO;
-                        BOOL wantExclusive = __atomic_load_n(&gPipDesiredEligible, __ATOMIC_ACQUIRE) != 0;
-                        kuku_ios_apply_audio_session_for_pip_locked(wantExclusive);
-                        kuku_ios_sync_silent_host_keepalive_on_main();
-                        if (sHapticLight) [sHapticLight prepare];
-                        if (sHapticMedium) [sHapticMedium prepare];
-                        if (sHapticRigid) [sHapticRigid prepare];
-                        kuku_ios_reapply_display_state_on_main();
+                        kuku_run_on_main_async(^{
+                            kuku_ios_set_device_orientation_monitoring_on_main(YES);
+                            int wantAwake = __atomic_load_n(&gDesiredKeepScreenAwake, __ATOMIC_ACQUIRE);
+                            [UIApplication sharedApplication].idleTimerDisabled = (wantAwake != 0) ? YES : NO;
+                            BOOL wantExclusive = __atomic_load_n(&gPipDesiredEligible, __ATOMIC_ACQUIRE) != 0;
+                            kuku_ios_apply_audio_session_for_pip_locked(wantExclusive);
+                            kuku_ios_sync_silent_host_keepalive_on_main();
+                            if (sHapticLight) [sHapticLight prepare];
+                            if (sHapticMedium) [sHapticMedium prepare];
+                            if (sHapticRigid) [sHapticRigid prepare];
+                            kuku_ios_reapply_display_state_on_main();
+                        });
                     }];
         [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
-                        kuku_ios_set_device_orientation_monitoring_on_main(NO);
-                        kuku_ios_sync_silent_host_keepalive_on_main();
+                        kuku_run_on_main_async(^{
+                            kuku_ios_set_device_orientation_monitoring_on_main(NO);
+                            kuku_ios_sync_silent_host_keepalive_on_main();
+                        });
                     }];
         [nc addObserverForName:AVAudioSessionInterruptionNotification
                         object:nil
@@ -1732,7 +1742,9 @@ static void kuku_ios_register_lifecycle_observers_on_main(void) {
                     usingBlock:^(NSNotification *note) {
                         NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
                         if (typeNum && [typeNum unsignedIntegerValue] == AVAudioSessionInterruptionTypeEnded) {
-                            kuku_ios_sync_silent_host_keepalive_on_main();
+                            kuku_run_on_main_async(^{
+                                kuku_ios_sync_silent_host_keepalive_on_main();
+                            });
                         }
                     }];
         [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
@@ -1755,7 +1767,9 @@ static void kuku_ios_register_lifecycle_observers_on_main(void) {
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
-                        (void)kuku_ios_suppress_wk_input_accessory_on_main();
+                        kuku_run_on_main_async(^{
+                            (void)kuku_ios_suppress_wk_input_accessory_on_main();
+                        });
                     }];
         if (!kuku_ios_suppress_wk_input_accessory_on_main()) {
             dispatch_after(
@@ -2541,29 +2555,31 @@ int kuku_ios_pip_set_auto_state(int eligible, uint32_t width, uint32_t height) {
 }
 
 int kuku_ios_pip_enter_now(uint32_t width, uint32_t height) {
-    __block int resultFlags = 0;
-    (void)kuku_run_on_main_bounded(1500, ^{
-        if (![AVPictureInPictureController isPictureInPictureSupported]) {
-            return;
-        }
-        if (@available(iOS 15.0, *)) {
+    if (![AVPictureInPictureController isPictureInPictureSupported]) {
+        return 0;
+    }
+    int resultFlags = 0;
+    if (@available(iOS 15.0, *)) {
+        resultFlags = 1 | 2; // supported | start requested
+        uint32_t clampedW = width >= 16u ? width : 16u;
+        uint32_t clampedH = height >= 9u ? height : 9u;
+        __atomic_store_n(&gPipDesiredEligible, 1, __ATOMIC_RELEASE);
+        kuku_run_on_main_async(^{
+            kuku_ios_register_lifecycle_observers_on_main();
+            kuku_ios_apply_audio_session_for_pip_locked(YES);
             KukuIosPipManager *mgr = [KukuIosPipManager shared];
             mgr.eligible = YES;
-            mgr.targetW = width >= 16u ? width : 16u;
-            mgr.targetH = height >= 9u ? height : 9u;
-            __atomic_store_n(&gPipDesiredEligible, 1, __ATOMIC_RELEASE);
-            kuku_ios_apply_audio_session_for_pip_locked(YES);
+            mgr.targetW = clampedW;
+            mgr.targetH = clampedH;
             [mgr ensurePipControllerOnMain];
             if (mgr.pipController) {
-                resultFlags |= 1; // supported
                 [mgr enqueuePrimingBlackFrameOnMainWithWidth:mgr.targetW height:mgr.targetH];
                 if (!mgr.pipController.isPictureInPictureActive) {
                     [mgr.pipController startPictureInPicture];
                 }
-                resultFlags |= 2; // started/requested
             }
-        }
-    });
+        });
+    }
     return resultFlags;
 }
 
@@ -2576,6 +2592,9 @@ void kuku_ios_pip_push_packet(const uint8_t *pkt, size_t len) {
         if (len <= 20u) return;
         uint32_t flags = 0;
         memcpy(&flags, pkt + 16u, 4u);
+        // iOS `AVSampleBufferDisplayLayer` PiP only consumes single-stream H.264/HEVC Annex-B;
+        // ignore Dual YUV444 (bit 2 = 4), AV1 OBU (bit 3 = 8), and VP9 (bit 4 = 16) frames.
+        if ((flags & (4u | 8u | 16u)) != 0u) return;
         BOOL isHevc = (flags & 2u) != 0u;
         [mgr pushAnnexB:pkt + 20u length:len - 20u isHevc:isHevc];
         return;
@@ -3683,4 +3702,23 @@ void kuku_ios_set_trackpad_gesture_capture(bool enabled) {
             [kuku_ios_trackpad_bridge_singleton() syncWithWebView:wv enabled:nextEnabled];
         }
     });
+}
+
+size_t kuku_ios_main_bundle_id(char *out_buf, size_t cap) {
+    if (out_buf == NULL || cap == 0) {
+        return 0;
+    }
+    out_buf[0] = '\0';
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+    if (bid == nil || [bid length] == 0) {
+        return 0;
+    }
+    const char *utf8 = [bid UTF8String];
+    if (utf8 == NULL) {
+        return 0;
+    }
+    size_t n = strnlen(utf8, cap - 1);
+    memcpy(out_buf, utf8, n);
+    out_buf[n] = '\0';
+    return n;
 }

@@ -18,6 +18,65 @@ type Pair = {
   pendingWheel?: { id: number; dx: number; dy: number };
 };
 export type GestureFeedback = "drag" | "scroll" | "right" | null;
+export type WheelGesturePhase = "began" | "changed" | "ended" | "cancelled";
+
+/**
+ * Encodes a semantic wheel gesture phase to KRP wire `phase_flags`
+ * (`shared/kuku-proto/src/wire.rs`: BEGAN=1, CHANGED=2, ENDED=3, CANCELLED=4).
+ */
+export function encodeWheelGesturePhaseFlags(
+  phase: WheelGesturePhase | undefined,
+  supportsTrackpadPhases: boolean
+): number {
+  if (!supportsTrackpadPhases || !phase) return 0;
+  return phase === "began"
+    ? 1
+    : phase === "changed"
+      ? 2
+      : phase === "ended"
+        ? 3
+        : 4;
+}
+
+/** Suppresses pure zero-delta unphased wheel packets while preserving phase boundaries. */
+export function shouldSendRemoteWheelPacket(
+  dx: number,
+  dy: number,
+  phaseFlags: number
+): boolean {
+  return dx !== 0 || dy !== 0 || phaseFlags !== 0;
+}
+
+/**
+ * Maps a tap on the trackpad floating wheel strip into a single notch scroll delta
+ * (`+notchPx` scroll up for visual upper half, `-notchPx` scroll down for lower half),
+ * accounting for `0° / +90° / -90° / 180°` stage rotation.
+ */
+export function resolveFloatingWheelStripTapDy(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+  cssRotDeg: 0 | 90 | 180 | -90,
+  notchPx = 48
+): number {
+  const coord =
+    cssRotDeg === 90
+      ? -clientX
+      : cssRotDeg === -90
+        ? clientX
+        : cssRotDeg === 180
+          ? -clientY
+          : clientY;
+  const mid =
+    cssRotDeg === 90
+      ? -(rect.left + rect.width / 2)
+      : cssRotDeg === -90
+        ? rect.left + rect.width / 2
+        : cssRotDeg === 180
+          ? -(rect.top + rect.height / 2)
+          : rect.top + rect.height / 2;
+  return coord <= mid ? notchPx : -notchPx;
+}
 
 /** All contact geometry is in local, orientation-corrected CSS pixels. */
 export interface MouseSurface {
@@ -31,7 +90,7 @@ export interface MouseSurface {
   project: (p: Point, clamp: boolean) => Point | null;
   offset: (dx: number, dy: number) => Point;
   pointer: (p: Point, buttons: number, dragging: boolean) => void;
-  wheel: (dx: number, dy: number) => void;
+  wheel: (dx: number, dy: number, phase?: WheelGesturePhase) => void;
   canPan: boolean;
   pan: (dx: number, dy: number) => void;
   pinch: (factor: number, anchor: Point, dx: number, dy: number) => void;
@@ -113,8 +172,10 @@ export class MobileMouseGestures {
   private resumeZoom = false;
   private adjustedViewport = false;
   private doubleTapArmed = false;
+  private wheelActive = false;
 
   get active() { return this.contacts.size > 0; }
+  get contactCount() { return this.contacts.size; }
   get busy() { return this.active || this.pulse !== null; }
   get buttons() { return this.down ? this.button : 0; }
 
@@ -143,6 +204,7 @@ export class MobileMouseGestures {
   }
 
   cancel() {
+    this.endWheel(this.surface, true);
     this.disarm();
     this.finishPulse();
     this.release();
@@ -164,6 +226,7 @@ export class MobileMouseGestures {
   // An explicit button owns the mask from here on. A finger on the canvas
   // may keep moving the cursor, but must never also click on lift.
   buttonChanged() {
+    this.endWheel(this.surface, true);
     this.disarm();
     this.finishPulse();
     this.release();
@@ -345,11 +408,25 @@ export class MobileMouseGestures {
     }
   }
 
+  private emitWheel(io: MouseSurface, dx: number, dy: number) {
+    const phase: WheelGesturePhase = this.wheelActive ? "changed" : "began";
+    this.wheelActive = true;
+    io.wheel(dx, dy, phase);
+  }
+
+  private endWheel(io: MouseSurface | null, cancelled: boolean) {
+    if (!this.wheelActive) return;
+    this.wheelActive = false;
+    if (io && !io.readOnly) {
+      io.wheel(0, 0, cancelled ? "cancelled" : "ended");
+    }
+  }
+
   private scroll(io: MouseSurface, dx: number, dy: number) {
     if (io.readOnly || (!dx && !dy)) return;
     // KRP negates horizontal wheel data on the Windows host.
-    if (Math.abs(dx) > Math.abs(dy)) io.wheel(wheelAmount(dx), 0);
-    else io.wheel(0, wheelAmount(dy));
+    if (Math.abs(dx) > Math.abs(dy)) this.emitWheel(io, wheelAmount(dx), 0);
+    else this.emitWheel(io, 0, wheelAmount(dy));
   }
 
   // Android's two contacts arrive as separate PointerEvents. Use the longer
@@ -503,6 +580,7 @@ export class MobileMouseGestures {
     if (this.pair) {
       this.liftPair(io, this.pair, c);
     } else {
+      this.endWheel(io, false);
       if (this.down) {
         if (io.mode === "touch") this.down = io.project(c, true) ?? this.down;
         this.release();

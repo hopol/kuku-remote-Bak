@@ -4,7 +4,7 @@
 //! remote connections at SDDM/GDM/LightDM/greetd login screens and lockscreens via DRM/KMS +
 //! `/dev/uinput`, and cleanly yield KRP Host ownership to the unprivileged user GUI upon login.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 use std::fs;
 use std::path::Path;
 #[cfg(target_os = "linux")]
@@ -63,7 +63,7 @@ pub fn format_linux_systemd_unit(exe_path: &str) -> String {
     format!(
         "[Unit]\n\
 Description=KuKu Remote Pre-Login DRM/KMS & Lockscreen Host Service\n\
-After=network-online.target systemd-logind.service display-manager.service\n\
+After=network-online.target systemd-logind.service display-manager.service plymouth-quit.service plymouth-quit-wait.service\n\
 Wants=network-online.target\n\
 \n\
 [Service]\n\
@@ -149,23 +149,32 @@ fn resolve_persistent_linux_exe_path() -> Result<String, String> {
     Ok(raw)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn copy_host_profile_files(src_dir: &Path, dst_dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
 
     let _ = fs::create_dir_all(dst_dir);
     for fname in [
         "cloud_session.json",
+        "cloud_authority_pubkey.txt",
+        "session_pop.key",
+        "session_pop.jkt",
+        "session_hw_attest.json",
         "account.json",
         "host_ed25519.key",
         "host_security.json",
         ".host_pin_master.key",
+        "host_totp.enc",
         "device-id.txt",
+        "device-name.txt",
         "network_proxy.json",
         "mcp_policy.json",
         "host_policy.json",
-        "trusted_devices.json",
+        "trusted_controllers.json",
         "device_acl.json",
+        "pinned_hosts.json",
+        "self_hosted_relays.json",
+        "ui_preferences.json",
         "portable_mode.json",
     ] {
         let src = src_dir.join(fname);
@@ -354,19 +363,7 @@ pub fn install_linux_prelogin_service(user_data_dir: &Path) -> Result<LinuxPrelo
         let _ = fs::write(stage_data.join(OWNER_UID_FILE), owner_uid.to_string().as_bytes());
 
         // Ensure hosting_remembered + silent_autostart are active in SystemHost
-        let sec_path = stage_data.join("host_security.json");
-        let mut sec_json: serde_json::Value = fs::read_to_string(&sec_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        if let Some(obj) = sec_json.as_object_mut() {
-            obj.insert("hosting_remembered".into(), serde_json::Value::Bool(true));
-            obj.insert("remember_hosting_state".into(), serde_json::Value::Bool(true));
-            obj.insert("silent_autostart".into(), serde_json::Value::Bool(true));
-        }
-        if let Ok(serialized) = serde_json::to_string_pretty(&sec_json) {
-            let _ = fs::write(&sec_path, serialized);
-        }
+        ensure_prelogin_host_security_flags(&stage_data);
 
         let stage_unit = stage_dir.join(LINUX_SERVICE_NAME);
         fs::write(&stage_unit, format_linux_systemd_unit(&exe))
@@ -509,6 +506,46 @@ pub fn clear_linux_system_host_cloud_session(user_data_dir: &Path) {
 #[cfg(not(target_os = "linux"))]
 pub fn clear_linux_system_host_cloud_session(_user_data_dir: &Path) {}
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn ensure_prelogin_host_security_flags(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sec_path = dir.join("host_security.json");
+    let mut sec_json: serde_json::Value = fs::read_to_string(&sec_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = sec_json.as_object_mut() {
+        obj.insert("hosting_remembered".into(), serde_json::Value::Bool(true));
+        obj.insert("remember_hosting_state".into(), serde_json::Value::Bool(true));
+        obj.insert("silent_autostart".into(), serde_json::Value::Bool(true));
+    }
+    if let Ok(serialized) = serde_json::to_string_pretty(&sec_json)
+        && fs::write(&sec_path, serialized).is_ok()
+    {
+        let _ = fs::set_permissions(&sec_path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn merge_trusted_controllers_across_dirs(preserve_from: &[kuku_proto::TrustedControllerEntry], target_dir: &Path) {
+    if preserve_from.is_empty() {
+        return;
+    }
+    let now_ms = current_unix_ms();
+    if let Ok(vault) = kuku_remote::e2ee::TrustedControllerVault::load_or_create(target_dir) {
+        let _ = vault.merge_entries(preserve_from, now_ms);
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn sync_from_registered_user_dir_to_system(sys_dir: &Path) {
     let Ok(raw) = fs::read_to_string(sys_dir.join(SOURCE_USER_DIR_FILE)) else {
@@ -516,11 +553,18 @@ fn sync_from_registered_user_dir_to_system(sys_dir: &Path) {
     };
     let user_dir = PathBuf::from(raw.trim());
     if user_dir.is_dir() && user_dir != sys_dir {
+        let now_ms = current_unix_ms();
+        let existing_sys_trusted = kuku_remote::e2ee::TrustedControllerVault::load_or_create(sys_dir)
+            .ok()
+            .map(|v| v.list_active(now_ms))
+            .unwrap_or_default();
         copy_host_profile_files(&user_dir, sys_dir);
+        ensure_prelogin_host_security_flags(sys_dir);
+        merge_trusted_controllers_across_dirs(&existing_sys_trusted, sys_dir);
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cloud"))]
 fn atomic_copy_to_user_file(from: &Path, to: &Path, owner_uid: u32, owner_gid: u32) {
     use std::io::Write;
     use std::os::fd::AsRawFd;
@@ -567,81 +611,105 @@ fn atomic_copy_to_user_file(from: &Path, to: &Path, owner_uid: u32, owner_gid: u
 
 #[cfg(target_os = "linux")]
 fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
-    use std::os::unix::fs::MetadataExt;
+    #[cfg(not(feature = "cloud"))]
+    {
+        let _ = sys_dir;
+    }
+    #[cfg(feature = "cloud")]
+    {
+        use std::os::unix::fs::MetadataExt;
 
-    let Ok(raw) = fs::read_to_string(sys_dir.join(SOURCE_USER_DIR_FILE)) else {
-        return;
-    };
-    let user_dir = PathBuf::from(raw.trim());
-    if !user_dir.is_dir() || user_dir == sys_dir {
-        return;
-    }
-    let Some(sys_sess) = kuku_remote::load_cloud_session(sys_dir) else {
-        return;
-    };
-    let Some(user_sess) = kuku_remote::load_cloud_session(&user_dir) else {
-        let _ = clear_system_dir_cloud_session_direct(sys_dir);
-        return;
-    };
-    if user_sess.lease.user_id != sys_sess.lease.user_id {
-        return;
-    }
-    let owner_uid: u32 = fs::read_to_string(sys_dir.join(OWNER_UID_FILE))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-    let owner_gid: u32 = fs::metadata(&user_dir)
-        .map(|m| m.gid())
-        .unwrap_or(owner_uid);
-    for fname in ["cloud_session.json", "account.json"] {
-        let from = sys_dir.join(fname);
-        if fs::symlink_metadata(&from).is_ok_and(|m| m.file_type().is_file()) {
-            atomic_copy_to_user_file(&from, &user_dir.join(fname), owner_uid, owner_gid);
+        let Ok(raw) = fs::read_to_string(sys_dir.join(SOURCE_USER_DIR_FILE)) else {
+            return;
+        };
+        let user_dir = PathBuf::from(raw.trim());
+        if !user_dir.is_dir() || user_dir == sys_dir {
+            return;
+        }
+        let Some(sys_sess) = kuku_remote::load_cloud_session(sys_dir) else {
+            return;
+        };
+        let Some(user_sess) = kuku_remote::load_cloud_session(&user_dir) else {
+            let _ = clear_system_dir_cloud_session_direct(sys_dir);
+            return;
+        };
+        if user_sess.lease.user_id != sys_sess.lease.user_id {
+            return;
+        }
+        let owner_uid: u32 = fs::read_to_string(sys_dir.join(OWNER_UID_FILE))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let owner_gid: u32 = fs::metadata(&user_dir)
+            .map(|m| m.gid())
+            .unwrap_or(owner_uid);
+        for fname in [
+            "cloud_session.json",
+            "cloud_authority_pubkey.txt",
+            "account.json",
+        ] {
+            let from = sys_dir.join(fname);
+            if fs::symlink_metadata(&from).is_ok_and(|m| m.file_type().is_file()) {
+                atomic_copy_to_user_file(&from, &user_dir.join(fname), owner_uid, owner_gid);
+            }
+        }
+        let now_ms = current_unix_ms();
+        if let Ok(sys_vault) = kuku_remote::e2ee::TrustedControllerVault::load_or_create(sys_dir) {
+            let sys_trusted = sys_vault.list_active(now_ms);
+            merge_trusted_controllers_across_dirs(&sys_trusted, &user_dir);
+            if owner_uid != 0 {
+                let tc_path = user_dir.join("trusted_controllers.json");
+                if tc_path.is_file() {
+                    let c_path = std::ffi::CString::new(tc_path.to_string_lossy().as_bytes()).ok();
+                    if let Some(cp) = c_path {
+                        let _ = unsafe {
+                            libc::chown(
+                                cp.as_ptr(),
+                                owner_uid as libc::uid_t,
+                                owner_gid as libc::gid_t,
+                            )
+                        };
+                    }
+                }
+            }
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 async fn refresh_linux_headless_session_if_needed(state: &crate::RemoteAppState) {
-    let needs_refresh = state
-        .account
-        .read()
-        .map(|a| !a.signed_in && a.refresh_token.is_some())
-        .unwrap_or(false);
-    if !needs_refresh {
-        return;
-    }
-    let Some(persisted) = kuku_remote::load_cloud_session(&state.data_dir) else {
-        return;
-    };
-    if persisted.refresh_token.trim().is_empty() {
-        return;
-    }
-    let client = kuku_remote::CloudClient::new(&persisted.cloud_base_url);
-    if let Ok(res) = client
-        .refresh_session(&persisted.refresh_token, &state.device_id)
-        .await
+    #[cfg(not(feature = "cloud"))]
     {
-        let updated = kuku_remote::PersistedCloudSession {
-            cloud_base_url: persisted.cloud_base_url.clone(),
-            access_token: res.access_token.clone(),
-            refresh_token: res.refresh_token.clone(),
-            lease: res.lease.clone(),
-        };
-        let _ = kuku_remote::save_cloud_session(&state.data_dir, &updated);
-        if let Ok(mut acc) = state.account.write() {
-            acc.signed_in = true;
-            acc.email = Some(res.lease.email.clone());
-            acc.display_name = Some(res.lease.display_name.clone());
-            acc.cloud_url = Some(persisted.cloud_base_url);
-            acc.device_id = state.device_id.clone();
-            acc.access_token = Some(res.access_token);
-            acc.refresh_token = Some(res.refresh_token);
-            acc.lease = Some(res.lease);
-            acc.policy = res.policy;
-        }
-        sync_cloud_session_back_to_user_dir(&state.data_dir);
+        let _ = state;
     }
+    #[cfg(feature = "cloud")]
+    {
+        if !crate::ops::cloud_session_needs_maintenance(state) {
+            return;
+        }
+        let Some(_maint_guard) = state.cloud.try_begin_session_maintenance() else {
+            return;
+        };
+        match crate::ops::maintain_cloud_session_health(state).await {
+            crate::ops::CloudSessionHealthAction::Refreshed(_)
+            | crate::ops::CloudSessionHealthAction::SignedOut(_) => {
+                sync_cloud_session_back_to_user_dir(&state.data_dir);
+            }
+            crate::ops::CloudSessionHealthAction::Unchanged
+            | crate::ops::CloudSessionHealthAction::TransientFailure(_) => {}
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxPrivacyServiceState {
+    guard: super::linux::privacy_curtain::LinuxPrivacyGuard,
+    privacy_owner_conn_id: Option<u64>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_release_privacy_for_disconnect(owner_conn_id: Option<u64>, conn_id: u64) -> bool {
+    owner_conn_id == Some(conn_id)
 }
 
 #[cfg(target_os = "linux")]
@@ -652,6 +720,7 @@ struct LinuxServiceIpcState {
     last_gui_seen_ms: AtomicU64,
     disconnected_at_ms: AtomicU64,
     input_state: Mutex<DesktopInputState>,
+    privacy_state: Mutex<LinuxPrivacyServiceState>,
     sys_dir: PathBuf,
     epoch: Instant,
 }
@@ -660,6 +729,126 @@ struct LinuxServiceIpcState {
 impl LinuxServiceIpcState {
     fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn begin_privacy_shutdown(&self) {
+        if let Ok(mut st) = self.privacy_state.lock() {
+            st.guard.begin_shutdown();
+            st.privacy_owner_conn_id = None;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+extern "C" fn handle_linux_service_term_signal(_sig: libc::c_int) {
+    SERVICE_STOP_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_service_signal_handlers() {
+    SERVICE_STOP_REQUESTED.store(false, Ordering::Release);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_linux_service_term_signal as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+#[cfg(target_os = "linux")]
+static GUI_EXIT_SIG_WRITE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+#[cfg(target_os = "linux")]
+static GUI_EXIT_SIG_NUM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(target_os = "linux")]
+extern "C" fn handle_linux_gui_exit_signal(sig: libc::c_int) {
+    let _ = GUI_EXIT_SIG_NUM.compare_exchange(0, sig, Ordering::AcqRel, Ordering::Acquire);
+    let fd = GUI_EXIT_SIG_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        let _ = unsafe { libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1) };
+    }
+}
+
+/// Installs async-signal-safe `SIGTERM` / `SIGINT` handlers for Linux GUI hosts (`src-tauri`
+/// and `src-lite`) so privacy curtain gamma ramps & helper grabs are always restored before exit.
+pub fn install_linux_gui_privacy_signal_handlers() {
+    #[cfg(target_os = "linux")]
+    {
+        if cfg!(test) || is_linux_prelogin_service_mode() {
+            return;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let mut fds = [-1 as libc::c_int; 2];
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+                return;
+            }
+            let read_fd = fds[0];
+            let write_fd = fds[1];
+            GUI_EXIT_SIG_WRITE_FD.store(write_fd, Ordering::Release);
+
+            let spawned = std::thread::Builder::new()
+                .name("kuku-linux-exit-sig".into())
+                .spawn(move || {
+                    let mut pfd = libc::pollfd {
+                        fd: read_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    loop {
+                        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+                        if rc < 0 {
+                            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                            if err == libc::EINTR {
+                                continue;
+                            }
+                            break;
+                        }
+                        if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                            break;
+                        }
+                    }
+                    let mut drain = [0u8; 8];
+                    let _ = unsafe {
+                        libc::read(read_fd, drain.as_mut_ptr().cast::<libc::c_void>(), drain.len())
+                    };
+                    crate::desktop_host::shutdown_for_process_exit();
+                    super::linux::privacy_curtain::mutter_gamma::recover_orphaned_mutter_gamma_on_startup();
+
+                    let sig = GUI_EXIT_SIG_NUM.load(Ordering::Acquire);
+                    let target_sig = if sig > 0 { sig } else { libc::SIGTERM };
+                    unsafe {
+                        let mut dfl: libc::sigaction = std::mem::zeroed();
+                        dfl.sa_sigaction = libc::SIG_DFL;
+                        libc::sigemptyset(&mut dfl.sa_mask);
+                        let _ = libc::sigaction(target_sig, &dfl, std::ptr::null_mut());
+                        let _ = libc::raise(target_sig);
+                        libc::_exit(128 + target_sig);
+                    }
+                });
+            if spawned.is_err() {
+                GUI_EXIT_SIG_WRITE_FD.store(-1, Ordering::Release);
+                unsafe {
+                    let _ = libc::close(read_fd);
+                    let _ = libc::close(write_fd);
+                }
+                return;
+            }
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = handle_linux_gui_exit_signal as *const () as libc::sighandler_t;
+                libc::sigemptyset(&mut sa.sa_mask);
+                sa.sa_flags = libc::SA_RESTART;
+                let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+                let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+            }
+        });
     }
 }
 
@@ -734,6 +923,84 @@ impl super::linux::helper_ipc::HelperServiceHandler for LinuxServiceIpcState {
     fn on_release_all(&self, held_buttons: u8) -> bool {
         crate::desktop_host::platform::release_all_root_uinput_direct(held_buttons)
     }
+
+    fn on_set_privacy_blackout(
+        &self,
+        conn_id: u64,
+        enabled: bool,
+        grab_input: bool,
+        dim_backlight: bool,
+    ) -> super::linux::helper_ipc::PrivacyBlackoutResp {
+        if enabled && SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+            return super::linux::helper_ipc::PrivacyBlackoutResp {
+                ok: false,
+                message: Some("service_shutting_down".to_owned()),
+                ..Default::default()
+            };
+        }
+        let Ok(mut st) = self.privacy_state.lock() else {
+            return super::linux::helper_ipc::PrivacyBlackoutResp {
+                ok: false,
+                message: Some("privacy_guard_mutex_poisoned".to_owned()),
+                ..Default::default()
+            };
+        };
+        if enabled {
+            if SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+                return super::linux::helper_ipc::PrivacyBlackoutResp {
+                    ok: false,
+                    message: Some("service_shutting_down".to_owned()),
+                    ..Default::default()
+                };
+            }
+            let r = st.guard.enable(grab_input, dim_backlight);
+            if r.ok || r.input_locked || r.backlight_dimmed {
+                st.privacy_owner_conn_id = Some(conn_id);
+            } else if st.privacy_owner_conn_id == Some(conn_id) {
+                st.privacy_owner_conn_id = None;
+            }
+            r
+        } else {
+            let r = st.guard.disable();
+            st.privacy_owner_conn_id = None;
+            r
+        }
+    }
+
+    fn on_privacy_heartbeat(&self, conn_id: u64) -> super::linux::helper_ipc::PrivacyBlackoutResp {
+        let Ok(mut st) = self.privacy_state.lock() else {
+            return super::linux::helper_ipc::PrivacyBlackoutResp {
+                ok: false,
+                message: Some("privacy_guard_mutex_poisoned".to_owned()),
+                ..Default::default()
+            };
+        };
+        let r = st.guard.heartbeat();
+        if (r.emergency_exited || !r.ok) && st.privacy_owner_conn_id == Some(conn_id) {
+            st.privacy_owner_conn_id = None;
+        }
+        r
+    }
+
+    fn on_privacy_client_disconnected(&self, conn_id: u64) {
+        let Ok(mut st) = self.privacy_state.lock() else {
+            return;
+        };
+        if !should_release_privacy_for_disconnect(st.privacy_owner_conn_id, conn_id) {
+            tracing::debug!(
+                conn_id,
+                owner = ?st.privacy_owner_conn_id,
+                "Ignoring privacy disconnect from non-owner helper IPC connection"
+            );
+            return;
+        }
+        tracing::warn!(
+            conn_id,
+            "Privacy curtain owner disconnected; releasing evdev grabs and restoring backlight"
+        );
+        st.guard.release_now();
+        st.privacy_owner_conn_id = None;
+    }
 }
 
 /// Entry point for `--linux-prelogin-service` (runs headless under `kuku-remote.service` with zero
@@ -741,6 +1008,7 @@ impl super::linux::helper_ipc::HelperServiceHandler for LinuxServiceIpcState {
 #[cfg(target_os = "linux")]
 pub fn run_linux_prelogin_service() {
     mark_linux_prelogin_service_mode();
+    install_linux_service_signal_handlers();
     let sys_dir = PathBuf::from(LINUX_SYSTEM_HOST_DATA_DIR);
     let _ = fs::create_dir_all(&sys_dir);
     kuku_proto::init_diagnostic_logger(
@@ -748,6 +1016,7 @@ pub fn run_linux_prelogin_service() {
         &kuku_proto::native_build_version(),
         &sys_dir,
     );
+    super::linux::privacy_curtain::recover_orphaned_backlight_on_startup();
 
     let owner_uid: u32 = fs::read_to_string(sys_dir.join(OWNER_UID_FILE))
         .ok()
@@ -762,9 +1031,14 @@ pub fn run_linux_prelogin_service() {
         last_gui_seen_ms: AtomicU64::new(0),
         disconnected_at_ms: AtomicU64::new(0),
         input_state: Mutex::new(DesktopInputState::default()),
+        privacy_state: Mutex::new(LinuxPrivacyServiceState {
+            guard: super::linux::privacy_curtain::LinuxPrivacyGuard::new(),
+            privacy_owner_conn_id: None,
+        }),
         sys_dir: sys_dir.clone(),
         epoch: Instant::now(),
     });
+    let ipc_state_final = Arc::clone(&ipc_state);
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     if let Err(e) = super::linux::helper_ipc::start_helper_ipc_server(
@@ -796,12 +1070,33 @@ pub fn run_linux_prelogin_service() {
             .and_then(|a| a.cloud_url.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
-        let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+        crate::cloud_account::refresh_network_profile_if_enabled(&boot_cloud_url).await;
 
         let mut prelogin_hosting_active = false;
         let mut tick: u64 = 0;
 
         loop {
+            if SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+                tracing::info!(
+                    "Received SIGTERM/SIGINT; releasing privacy curtain and stopping Linux pre-login service"
+                );
+                stop_flag.store(true, Ordering::Release);
+                ipc_state.begin_privacy_shutdown();
+                crate::desktop_host::stop_capture();
+                crate::linux::drm_capture::release_drm_card_pool();
+                crate::desktop_host::release_all_modifiers();
+                state.shutdown_cloud();
+                if let Ok(mut sh) = state.standby_sh_shutdown.lock()
+                    && let Some(prev) = sh.take()
+                {
+                    let _ = prev.send(true);
+                }
+                #[cfg(feature = "role-agent")]
+                state
+                    .agent_backend
+                    .yield_for_session_takeover("service_shutdown");
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(80)).await;
             tick = tick.wrapping_add(1);
 
@@ -809,15 +1104,19 @@ pub fn run_linux_prelogin_service() {
             if yielded {
                 if prelogin_hosting_active {
                     sync_cloud_session_back_to_user_dir(&sys_dir);
+                    crate::desktop_host::stop_capture();
+                    crate::linux::drm_capture::release_drm_card_pool();
                     crate::desktop_host::release_all_modifiers();
-                    state.replace_cloud_handle(None);
+                    state.shutdown_cloud();
                     if let Ok(mut sh) = state.standby_sh_shutdown.lock()
                         && let Some(prev) = sh.take()
                     {
                         let _ = prev.send(true);
                     }
                     #[cfg(feature = "role-agent")]
-                    state.agent_backend.emergency_stop("user_session_takeover");
+                    state
+                        .agent_backend
+                        .yield_for_session_takeover("user_session_takeover");
                     prelogin_hosting_active = false;
                     prelogin_hosting_flag.store(false, Ordering::Release);
                     tracing::info!("Linux pre-login KRP host yielded to user GUI session");
@@ -832,6 +1131,14 @@ pub fn run_linux_prelogin_service() {
                     ipc_state.gui_yielded.store(false, Ordering::Release);
                     ipc_state.disconnected_at_ms.store(0, Ordering::Release);
                     sync_from_registered_user_dir_to_system(&sys_dir);
+                    #[cfg(feature = "role-agent")]
+                    state.agent_backend.reload_security_and_trust_from_disk();
+                    let reloaded_account = crate::load_account(&sys_dir);
+                    if let Ok(mut acc) = state.account.write() {
+                        *acc = reloaded_account;
+                    }
+                    kuku_remote::init_global_pinned_hosts(&sys_dir);
+                    crate::apply_ui_preferences_runtime(&crate::load_ui_preferences(&sys_dir));
                     tracing::info!("User GUI disconnected >1.5s; resuming Linux pre-login host");
                 }
                 continue;
@@ -849,10 +1156,13 @@ pub fn run_linux_prelogin_service() {
                 if state.agent_backend.krp_port() == 0 {
                     refresh_linux_headless_session_if_needed(&state).await;
                     crate::ops::force_start_loginwindow_hosting(&state);
+                } else if tick.is_multiple_of(375) {
+                    refresh_linux_headless_session_if_needed(&state).await;
                 }
             }
         }
     });
+    ipc_state_final.begin_privacy_shutdown();
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -870,6 +1180,14 @@ mod tests {
         assert!(unit.contains("CAP_SYS_ADMIN"));
         assert!(unit.contains("NoNewPrivileges=yes"));
         assert!(unit.contains("WantedBy=multi-user.target"));
+        assert!(unit.contains("plymouth-quit.service plymouth-quit-wait.service"));
+    }
+
+    #[test]
+    fn privacy_disconnect_only_releases_matching_owner_conn_id() {
+        assert!(should_release_privacy_for_disconnect(Some(42), 42));
+        assert!(!should_release_privacy_for_disconnect(Some(42), 43));
+        assert!(!should_release_privacy_for_disconnect(None, 42));
     }
 
     #[test]
@@ -883,5 +1201,108 @@ mod tests {
             Some("gdm3")
         );
         assert_eq!(parse_display_manager_from_target(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_host_profile_files_copies_trusted_controllers_and_security_configs() {
+        let root = std::env::temp_dir().join(format!(
+            "kuku-linux-svc-copy-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        std::fs::write(src.join("trusted_controllers.json"), br#"[{"id":"c1"}]"#).unwrap();
+        std::fs::write(src.join("host_security.json"), br#"{"pin":"1234"}"#).unwrap();
+        std::fs::write(src.join("host_totp.enc"), b"KHTP-enc-blob").unwrap();
+        std::fs::write(src.join("cloud_authority_pubkey.txt"), b"00112233").unwrap();
+        std::fs::write(src.join("session_pop.key"), b"aa".repeat(32)).unwrap();
+        std::fs::write(src.join("session_pop.jkt"), b"test-jkt").unwrap();
+        std::fs::write(src.join("session_hw_attest.json"), br#"{"jkt":"test-jkt"}"#).unwrap();
+        std::fs::write(src.join("device-name.txt"), b"MyLinuxBox").unwrap();
+        std::fs::write(src.join("pinned_hosts.json"), br#"[]"#).unwrap();
+        std::fs::write(src.join("self_hosted_relays.json"), br#"[]"#).unwrap();
+        std::fs::write(src.join("ui_preferences.json"), br#"{"theme":"dark"}"#).unwrap();
+        // Legacy typo file must NOT be copied, and stale cloud_session.json in dst must be purged.
+        std::fs::write(src.join("trusted_devices.json"), br#"[{"id":"stale"}]"#).unwrap();
+        std::fs::write(dst.join("cloud_session.json"), br#"{"stale":true}"#).unwrap();
+
+        copy_host_profile_files(&src, &dst);
+
+        assert_eq!(
+            std::fs::read(dst.join("trusted_controllers.json")).unwrap(),
+            br#"[{"id":"c1"}]"#
+        );
+        assert_eq!(
+            std::fs::read(dst.join("host_security.json")).unwrap(),
+            br#"{"pin":"1234"}"#
+        );
+        assert_eq!(
+            std::fs::read(dst.join("host_totp.enc")).unwrap(),
+            b"KHTP-enc-blob"
+        );
+        assert_eq!(std::fs::read(dst.join("cloud_authority_pubkey.txt")).unwrap(), b"00112233");
+        assert_eq!(std::fs::read(dst.join("session_pop.key")).unwrap(), b"aa".repeat(32));
+        assert!(dst.join("session_pop.jkt").is_file());
+        assert!(dst.join("session_hw_attest.json").is_file());
+        assert_eq!(std::fs::read(dst.join("device-name.txt")).unwrap(), b"MyLinuxBox");
+        assert!(dst.join("pinned_hosts.json").is_file());
+        assert!(dst.join("self_hosted_relays.json").is_file());
+        assert!(dst.join("ui_preferences.json").is_file());
+        assert!(!dst.join("trusted_devices.json").exists());
+        assert!(!dst.join("cloud_session.json").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_controller_merge_preserves_prelogin_enrollments_and_security_flags() {
+        let root = std::env::temp_dir().join(format!(
+            "kuku-linux-svc-merge-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let user_dir = root.join("user");
+        let sys_dir = root.join("sys");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&sys_dir).unwrap();
+
+        let kp1 = kuku_remote::e2ee::HostIdentityKeypair::generate_ephemeral();
+        let kp2 = kuku_remote::e2ee::HostIdentityKeypair::generate_ephemeral();
+        let pk1_hex = kp1.pubkey_hex();
+        let pk2_hex = kp2.pubkey_hex();
+        let now_ms = current_unix_ms();
+
+        let user_vault = kuku_remote::e2ee::TrustedControllerVault::load_or_create(&user_dir).unwrap();
+        user_vault.enroll("ctrl-user", &pk1_hex, "UserCtrl", "windows", vec![], now_ms).unwrap();
+
+        let sys_vault = kuku_remote::e2ee::TrustedControllerVault::load_or_create(&sys_dir).unwrap();
+        sys_vault.enroll("ctrl-prelogin", &pk2_hex, "PreloginCtrl", "android", vec![], now_ms).unwrap();
+        let existing_sys = sys_vault.list_active(now_ms);
+        drop(sys_vault);
+
+        std::fs::write(user_dir.join("host_security.json"), br#"{"require_pin":false}"#).unwrap();
+        copy_host_profile_files(&user_dir, &sys_dir);
+        ensure_prelogin_host_security_flags(&sys_dir);
+        merge_trusted_controllers_across_dirs(&existing_sys, &sys_dir);
+
+        let merged_sys = kuku_remote::e2ee::TrustedControllerVault::load_or_create(&sys_dir)
+            .unwrap()
+            .list_active(now_ms);
+        assert_eq!(merged_sys.len(), 2);
+        assert!(merged_sys.iter().any(|e| e.controller_id == "ctrl-user"));
+        assert!(merged_sys.iter().any(|e| e.controller_id == "ctrl-prelogin"));
+
+        let sec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(sys_dir.join("host_security.json")).unwrap()).unwrap();
+        assert_eq!(sec.get("hosting_remembered").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(sec.get("silent_autostart").and_then(|v| v.as_bool()), Some(true));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

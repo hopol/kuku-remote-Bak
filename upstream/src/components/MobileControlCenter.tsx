@@ -24,13 +24,16 @@ import type {
 } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import type { StageScaleMode } from "../utils/stageViewportEngine";
+import type { PreferredVideoCodec } from "../utils/stageViewportPreferences";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
+  formatHostEncryptionDetail,
   formatHostEncryptionShortLabel,
   formatStageConnectionMode,
   isHostDirectWanP2p,
   isHostOnLan,
+  resolveHostTransportTier,
   resolveStageTransportBadge,
 } from "../utils/lanTransport";
 import {
@@ -55,15 +58,23 @@ import {
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
+  isRemoteHostOtaIndeterminate,
 } from "../utils/remoteHostOta";
 import {
   DEVICE_ROUTE_OVERRIDE_EVENT,
+  getDevicePreferredEndpoint,
   getDeviceRouteModeOverride,
+  setDevicePreferredEndpoint,
   setDeviceRouteModeOverride,
+  subscribeDevicePreferredEndpoints,
   type DeviceRouteModeOverride,
 } from "../utils/deviceRouteOverride";
+import type { DeviceEndpointCandidate } from "../types/remote";
+import { EndpointSwitchPopover, type EndpointSelectionPayload } from "./EndpointSwitchPopover";
 import {
   computeToggleLockHideTopBarPatch,
+  DEFAULT_WIN_TO_MAC_MODIFIER_MAP,
+  detectWinToMacModifierPreset,
   loadStageShortcutPreferences,
   saveStageShortcutPreferences,
   STAGE_PREFS_STORAGE_KEY,
@@ -72,7 +83,9 @@ import {
   type MobileStageOrientationMode,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
+import { isLocalMacClient } from "../utils/hidKeyMap";
 
 export type ControlCenterPage =
   | "main"
@@ -115,6 +128,11 @@ interface MobileControlCenterProps {
   preferYuv444?: boolean;
   liveYuv444?: boolean;
   onTogglePreferYuv444?: () => void;
+  dataSaver?: boolean;
+  onToggleDataSaver?: () => void;
+  preferredCodec?: PreferredVideoCodec;
+  supportedCodecs?: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean };
+  onChangePreferredCodec?: (codec: PreferredVideoCodec) => void;
   mobileNative1To1Zoom?: number;
   isMobileNative1To1?: boolean;
   onToggleMobileNative1To1?: () => void;
@@ -133,6 +151,8 @@ interface MobileControlCenterProps {
   smartMacWinMap: boolean;
   macWinKeymapMode?: MacWinKeymapMode;
   onToggleSmartMacWinMap: () => void;
+  winToMacModifierMap?: WinToMacModifierMap;
+  onToggleWinToMacModifierMap?: () => void;
   gamepadConnected: boolean;
   viewOnlyMode: boolean;
   onToggleViewOnlyMode: () => void;
@@ -165,6 +185,10 @@ interface MobileControlCenterProps {
   forceSafeRelay: boolean;
   onToggleForceSafeRelay: () => void;
   onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
+  endpointCandidates?: DeviceEndpointCandidate[];
+  endpointDefaultPort?: number;
+  onReconnectWithEndpoint?: (deviceId: string, payload: EndpointSelectionPayload) => void;
+  onAddCustomEndpoint?: (hostId: string, addr: string) => Promise<void> | void;
   presets: BuiltinKeymapSummary[];
   activeKeymap: KeymapProfile | null;
   onToggleKeymapMaster: () => void;
@@ -427,6 +451,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     preferYuv444 = false,
     liveYuv444 = false,
     onTogglePreferYuv444,
+    dataSaver = false,
+    onToggleDataSaver,
+    preferredCodec = "auto",
+    supportedCodecs,
+    onChangePreferredCodec,
     mobileNative1To1Zoom = 1,
     isMobileNative1To1 = false,
     onToggleMobileNative1To1,
@@ -445,6 +474,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     smartMacWinMap,
     macWinKeymapMode,
     onToggleSmartMacWinMap,
+    winToMacModifierMap,
+    onToggleWinToMacModifierMap,
     gamepadConnected,
     viewOnlyMode,
     onToggleViewOnlyMode,
@@ -477,6 +508,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     forceSafeRelay: _forceSafeRelay,
     onToggleForceSafeRelay: _onToggleForceSafeRelay,
     onReconnectWithRouteMode,
+    endpointCandidates = [],
+    endpointDefaultPort = 17582,
+    onReconnectWithEndpoint,
+    onAddCustomEndpoint,
     presets,
     activeKeymap,
     onToggleKeymapMaster,
@@ -534,10 +569,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const [routeModeOverride, setRouteModeOverride] = useState<DeviceRouteModeOverride>(() =>
     activeHost?.host_id ? getDeviceRouteModeOverride(activeHost.host_id) : "inherit"
   );
+  const [preferredEndpoint, setPreferredEndpoint] = useState<string | null>(() =>
+    activeHost?.host_id ? getDevicePreferredEndpoint(activeHost.host_id) : null
+  );
 
   useEffect(() => {
     const hid = activeHost?.host_id ?? "";
     setRouteModeOverride(hid ? getDeviceRouteModeOverride(hid) : "inherit");
+    setPreferredEndpoint(hid ? getDevicePreferredEndpoint(hid) : null);
     const onRouteChange = (ev: Event) => {
       const detail = (ev as CustomEvent<{ deviceId?: string; mode?: DeviceRouteModeOverride }>)
         .detail;
@@ -546,7 +585,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
       }
     };
     window.addEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
-    return () => window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
+    const unsubEp = subscribeDevicePreferredEndpoints(() => {
+      setPreferredEndpoint(hid ? getDevicePreferredEndpoint(hid) : null);
+      setRouteModeOverride(hid ? getDeviceRouteModeOverride(hid) : "inherit");
+    });
+    return () => {
+      window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
+      unsubEp();
+    };
   }, [activeHost?.host_id]);
 
   const handleSelectRouteMode = (nextMode: DeviceRouteModeOverride) => {
@@ -554,6 +600,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     if (!hid) return;
     setDeviceRouteModeOverride(hid, nextMode);
     setRouteModeOverride(nextMode);
+    if (nextMode === "force_relay") {
+      setPreferredEndpoint(null);
+    }
     if (onReconnectWithRouteMode) {
       onReconnectWithRouteMode(hid, nextMode);
     } else {
@@ -709,43 +758,58 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     val: number,
     curPreset: StreamQualityPreset
   ): StreamQualityPreset => {
-    if (curPreset === "original" || val >= 32) return "original";
-    if (curPreset === "p4k" || curPreset === "ultra" || val >= 24) return "p4k";
-    if (curPreset === "p2k" || val > 12) return "p2k";
+    if (curPreset === "original" || val >= 36) return "original";
+    if (curPreset === "p4k" || curPreset === "ultra" || val >= 28) return "p4k";
+    if (curPreset === "p3k" || val >= 22) return "p3k";
+    if (curPreset === "p2k" || val > 14) return "p2k";
+    if (curPreset === "p15k" || val > 9) return "p15k";
     if (val > 5) return "p1080";
     return "p720";
   };
   const autoTierMbpsMap = isDirectTransport
     ? [24.0, 14.0, 8.0, 5.0, 3.5, 2.5]
     : [10.0, 6.0, 4.5, 3.5, 2.5, 2.0];
-  const effectiveMbps =
-    customBitrateMbps != null
-      ? customBitrateMbps
-      : qualityPreset === "original"
-      ? isDirectTransport
-        ? 45.0
-        : 32.0
-      : qualityPreset === "p4k" || qualityPreset === "ultra"
-      ? isDirectTransport
-        ? 32.0
-        : 24.0
-      : qualityPreset === "p2k"
-      ? isDirectTransport
-        ? 20.0
-        : 15.0
-      : qualityPreset === "p1080" || qualityPreset === "balanced"
-      ? isDirectTransport
-        ? 12.0
-        : 8.0
-      : qualityPreset === "p720" ||
-        qualityPreset === "smooth" ||
-        qualityPreset === "low" ||
-        qualityPreset === "ultra_low"
-      ? isDirectTransport
-        ? 6.0
-        : 4.5
-      : autoTierMbpsMap[Math.min(5, Math.max(0, autoEquilibriumTier))] ??
-        (isDirectTransport ? 15.0 : 6.0);
+  const effectiveMbps = dataSaver
+    ? customBitrateMbps != null
+      ? Math.min(customBitrateMbps, 2.2)
+      : isDirectTransport
+      ? 2.1
+      : 1.8
+    : customBitrateMbps != null
+    ? customBitrateMbps
+    : qualityPreset === "original"
+    ? isDirectTransport
+      ? 45.0
+      : 32.0
+    : qualityPreset === "p4k" || qualityPreset === "ultra"
+    ? isDirectTransport
+      ? 32.0
+      : 24.0
+    : qualityPreset === "p3k"
+    ? isDirectTransport
+      ? 26.0
+      : 19.0
+    : qualityPreset === "p2k"
+    ? isDirectTransport
+      ? 20.0
+      : 15.0
+    : qualityPreset === "p15k"
+    ? isDirectTransport
+      ? 16.0
+      : 11.0
+    : qualityPreset === "p1080" || qualityPreset === "balanced"
+    ? isDirectTransport
+      ? 12.0
+      : 8.0
+    : qualityPreset === "p720" ||
+      qualityPreset === "smooth" ||
+      qualityPreset === "low" ||
+      qualityPreset === "ultra_low"
+    ? isDirectTransport
+      ? 6.0
+      : 4.5
+    : autoTierMbpsMap[Math.min(5, Math.max(0, autoEquilibriumTier))] ??
+      (isDirectTransport ? 15.0 : 6.0);
   const fpsOptions = [30, 60, 90, 120, 144] as const;
   const highlightedFps = fpsOptions.reduce((best, cur) =>
     Math.abs(cur - targetFps) < Math.abs(best - targetFps) ? cur : best
@@ -754,19 +818,25 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const rttDisplay = liveRttMs > 0 ? liveRttMs : activeHost.rtt_ms || 12;
   const transportBadge = resolveStageTransportBadge(t, activeHost, udpFastActive);
   const yuv444StatusBadge = preferYuv444
-    ? liveYuv444
+    ? dataSaver
+      ? t("stage.yuv444PausedByDataSaverBadge")
+      : liveYuv444
       ? t("stage.yuv444ActiveBadge")
       : t("stage.yuv444FallbackBadge")
     : null;
-  const qualitySummary =
+  const baseQualitySummary =
     customBitrateMbps != null
       ? `${customBitrateMbps}M`
       : qualityPreset === "original"
       ? t("kuku.qOriginal")
       : qualityPreset === "p4k" || qualityPreset === "ultra"
       ? "4K"
+      : qualityPreset === "p3k"
+      ? "3K"
       : qualityPreset === "p2k"
       ? "2K"
+      : qualityPreset === "p15k"
+      ? "1.5K"
       : qualityPreset === "p1080" || qualityPreset === "balanced"
       ? "1080P"
       : qualityPreset === "p720" ||
@@ -775,6 +845,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
         qualityPreset === "ultra_low"
       ? "720P"
       : t("kuku.qAuto");
+  const qualitySummary = dataSaver
+    ? `${baseQualitySummary} · ${t("stage.dataSaverShortBadge")}`
+    : baseQualitySummary;
 
   const routeModeOptions: Array<{ mode: DeviceRouteModeOverride; label: string }> = [
     { mode: "inherit", label: t("bento.routeModeInherit") },
@@ -818,6 +891,57 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             );
           })}
         </div>
+        {(endpointCandidates.length > 0 || preferredEndpoint) && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "4px 2px 0",
+            }}
+          >
+            <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
+              {t("endpointSwitch.label")}
+            </span>
+            <EndpointSwitchPopover
+              t={t}
+              candidates={endpointCandidates}
+              defaultPort={endpointDefaultPort}
+              selectedAddr={preferredEndpoint}
+              isForceRelay={routeModeOverride === "force_relay"}
+              align="end"
+              showAddCustom={Boolean(onAddCustomEndpoint)}
+              onShowToast={onShowToast}
+              onAddCustomEndpoint={
+                onAddCustomEndpoint
+                  ? (addr) => onAddCustomEndpoint(activeHost.host_id, addr)
+                  : undefined
+              }
+              onSelect={(payload) => {
+                if (payload.forceRelay) {
+                  setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
+                  setRouteModeOverride("force_relay");
+                  setPreferredEndpoint(null);
+                } else {
+                  setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
+                  setPreferredEndpoint(payload.addr);
+                  if (routeModeOverride === "force_relay") {
+                    setRouteModeOverride("inherit");
+                  }
+                }
+                if (onReconnectWithEndpoint) {
+                  onReconnectWithEndpoint(activeHost.host_id, {
+                    ...payload,
+                    persist: true,
+                  });
+                } else {
+                  onShowToast?.(t("bento.routeModeSavedReconnectToast"));
+                }
+              }}
+            />
+          </div>
+        )}
       </div>
     ) : null;
 
@@ -924,6 +1048,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   className="kr-android-mobile-quick-btn"
                   onClick={() => {
                     onSendNav("lock");
+                    if (activeTarget.capabilities.node_kind === "android_device") {
+                      onShowToast?.(t("stage.androidLockCaptureNoticeToast"));
+                    }
                     onClose();
                   }}
                 >
@@ -1755,11 +1882,25 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                                   return;
                                 }
                               }
+                              const selectedMode =
+                                raw !== "restore"
+                                  ? modes.find((m) => m.width === w && m.height === h)
+                                  : undefined;
                               const reqHiDpi =
                                 raw === "restore"
                                   ? null
+                                  : hiDpiOverride !== undefined && hiDpiOverride !== null
+                                  ? hostSupportsHiDpi
+                                    ? hiDpiOverride
+                                    : null
                                   : hostSupportsHiDpi
-                                  ? hiDpiOverride ?? (effectiveHiDpiEnabled ? true : null)
+                                  ? selectedMode?.has_hi_dpi === false && selectedMode?.has_lo_dpi !== false
+                                    ? false
+                                    : selectedMode?.has_hi_dpi === true && selectedMode?.has_lo_dpi === false
+                                    ? true
+                                    : effectiveHiDpiEnabled
+                                    ? true
+                                    : null
                                   : null;
                               if (onRequestDisplayResolution) {
                                 onRequestDisplayResolution(
@@ -2051,7 +2192,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <div
                   style={{
                     display: "grid",
-                    gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                    gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
                     gap: 6,
                   }}
                 >
@@ -2076,9 +2217,19 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       active: qualityPreset === "p1080" || qualityPreset === "balanced",
                     },
                     {
+                      label: t("kuku.q15k"),
+                      preset: "p15k" as StreamQualityPreset,
+                      active: qualityPreset === "p15k",
+                    },
+                    {
                       label: t("kuku.q2k"),
                       preset: "p2k" as StreamQualityPreset,
                       active: qualityPreset === "p2k",
+                    },
+                    {
+                      label: t("kuku.q3k"),
+                      preset: "p3k" as StreamQualityPreset,
+                      active: qualityPreset === "p3k",
                     },
                     {
                       label: t("kuku.q4k"),
@@ -2098,7 +2249,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         type="button"
                         aria-pressed={isSelected}
                         className={`kr-kuku-seg-btn ${isSelected ? "active" : ""}`}
-                        style={{ height: 34, fontSize: 12 }}
+                        style={{ height: 34, fontSize: 12, padding: "0 4px" }}
                         onClick={() => onApplyStreamQuality(opt.preset, null)}
                       >
                         {opt.label}
@@ -2149,8 +2300,83 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 </div>
               )}
 
+              {onToggleDataSaver && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    padding: "10px 12px",
+                    borderRadius: 10,
+                    border: dataSaver
+                      ? "1px solid var(--accent, #0ea5e9)"
+                      : "1px solid var(--muted)",
+                    background: dataSaver
+                      ? "var(--accent-soft, rgba(14, 165, 233, 0.08))"
+                      : "var(--card)",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontSize: 13,
+                        fontWeight: 600,
+                        color: "var(--foreground)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <span>{t("stage.dataSaverToggle")}</span>
+                      {dataSaver && (
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            padding: "1px 7px",
+                            borderRadius: 999,
+                            background: "var(--accent-soft, rgba(14, 165, 233, 0.16))",
+                            color: "var(--accent-text, #38bdf8)",
+                            fontWeight: 600,
+                          }}
+                        >
+                          {t("stage.dataSaverIdleZeroBadge")}
+                        </span>
+                      )}
+                    </span>
+                    <Switch
+                      aria-label={t("stage.dataSaverToggle")}
+                      checked={dataSaver}
+                      onCheckedChange={() => onToggleDataSaver()}
+                    />
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", lineHeight: 1.4 }}>
+                    {dataSaver ? t("stage.dataSaverHintOn") : t("stage.dataSaverHintOff")}
+                  </div>
+                  {dataSaver && preferYuv444 && (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--accent-text, #38bdf8)",
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      {t("stage.yuv444PausedByDataSaverHint")}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
-                {t("kuku.estDataPerMin", { mb: estMbPerMin })}
+                {dataSaver
+                  ? t("kuku.estDataPerMinDataSaver", { mb: estMbPerMin })
+                  : t("kuku.estDataPerMin", { mb: estMbPerMin })}
               </div>
 
               {onTogglePreferYuv444 && (() => {
@@ -2191,10 +2417,16 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                               fontSize: 10.5,
                               padding: "1px 7px",
                               borderRadius: 999,
-                              background: liveYuv444
+                              background: dataSaver
+                                ? "var(--accent-soft, rgba(14, 165, 233, 0.16))"
+                                : liveYuv444
                                 ? "rgba(34, 197, 94, 0.16)"
                                 : "rgba(245, 158, 11, 0.16)",
-                              color: liveYuv444 ? "#22c55e" : "#f59e0b",
+                              color: dataSaver
+                                ? "var(--accent-text, #38bdf8)"
+                                : liveYuv444
+                                ? "#22c55e"
+                                : "#f59e0b",
                               fontWeight: 600,
                             }}
                           >
@@ -2213,6 +2445,91 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     </div>
                     <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", lineHeight: 1.4 }}>
                       {supportsYuv444 ? t("stage.yuv444Hint") : t("stage.yuv444UnsupportedHint")}
+                    </div>
+                  </div>
+                );
+              })()}
+              {onChangePreferredCodec && (() => {
+                const codecSupport = supportedCodecs ?? {
+                  h264: true,
+                  hevc: true,
+                  av1: false,
+                  vp9: false,
+                };
+                const codecOptions: Array<{
+                  value: PreferredVideoCodec;
+                  label: string;
+                  supported: boolean;
+                }> = [
+                  { value: "auto", label: t("stage.videoCodecAuto"), supported: true },
+                  { value: "h264", label: t("stage.videoCodecH264"), supported: true },
+                  {
+                    value: "hevc",
+                    label: t("stage.videoCodecHevc"),
+                    supported: codecSupport.hevc,
+                  },
+                  {
+                    value: "av1",
+                    label: t("stage.videoCodecAv1"),
+                    supported: codecSupport.av1,
+                  },
+                  {
+                    value: "vp9",
+                    label: t("stage.videoCodecVp9"),
+                    supported: codecSupport.vp9,
+                  },
+                ];
+                const hasUnsupported = codecOptions.some((opt) => !opt.supported);
+                return (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                      padding: "10px 12px",
+                      borderRadius: 12,
+                      border: "1px solid var(--border)",
+                      background: "var(--background)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: 13,
+                        fontWeight: 600,
+                        color: "var(--foreground)",
+                      }}
+                    >
+                      {t("stage.videoCodecLabel")}
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {codecOptions.map((opt) => {
+                        const selected = preferredCodec === opt.value;
+                        return (
+                          <Button
+                            key={opt.value}
+                            type="button"
+                            size="xs"
+                            variant={selected ? "default" : "outline"}
+                            disabled={!opt.supported}
+                            aria-pressed={selected}
+                            style={!opt.supported ? { opacity: 0.48 } : undefined}
+                            onClick={() => onChangePreferredCodec(opt.value)}
+                          >
+                            {opt.label}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--muted-foreground)",
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      {hasUnsupported
+                        ? t("stage.videoCodecUnsupportedHint")
+                        : t("stage.videoCodecAutoHint")}
                     </div>
                   </div>
                 );
@@ -2274,8 +2591,17 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             .then(async (updated) => {
                               onUntrackVirtualDisplay?.(activeHost.host_id, target.id);
                               await onRefreshHosts?.();
-                              if (activeTarget.id === target.id && updated[0]) {
-                                onSelectTarget({ ...activeHost, targets: updated }, updated[0]);
+                              const nextTarget =
+                                updated.find((tg) => !tg.capabilities.desktop?.is_virtual) ??
+                                updated[0];
+                              if (activeTarget.id === target.id && nextTarget) {
+                                onSelectTarget({ ...activeHost, targets: updated }, nextTarget);
+                              }
+                              if (stagePrefs.mobileAutoVddOnAspectMismatch) {
+                                const next = saveStageShortcutPreferences({
+                                  mobileAutoVddOnAspectMismatch: false,
+                                });
+                                setStagePrefs(next);
                               }
                               onShowToast?.(t("stage.virtualDisplayRemovedToast"));
                             })
@@ -2337,8 +2663,17 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           .then(async (updated) => {
                             onUntrackVirtualDisplay?.(activeHost.host_id, activeTarget.id);
                             await onRefreshHosts?.();
-                            if (updated[0]) {
-                              onSelectTarget({ ...activeHost, targets: updated }, updated[0]);
+                            const nextTarget =
+                              updated.find((tg) => !tg.capabilities.desktop?.is_virtual) ??
+                              updated[0];
+                            if (nextTarget) {
+                              onSelectTarget({ ...activeHost, targets: updated }, nextTarget);
+                            }
+                            if (stagePrefs.mobileAutoVddOnAspectMismatch) {
+                              const next = saveStageShortcutPreferences({
+                                mobileAutoVddOnAspectMismatch: false,
+                              });
+                              setStagePrefs(next);
                             }
                             onShowToast?.(t("stage.virtualDisplayRemovedToast"));
                             onClose();
@@ -2547,7 +2882,24 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             {renderBackHeader(t("kuku.menuPeripherals"))}
 
             <div className="kr-kuku-card-group">
-              {(() => {
+              {isMacTarget && !isLocalMacClient() && onToggleWinToMacModifierMap ? (() => {
+                const effMap = winToMacModifierMap ?? DEFAULT_WIN_TO_MAC_MODIFIER_MAP;
+                const preset = detectWinToMacModifierPreset(effMap);
+                const modeLabelKey =
+                  preset === "default"
+                    ? "kuku.periphWinToMacDefault"
+                    : preset === "physical_mac"
+                    ? "kuku.periphWinToMacPhysical"
+                    : preset === "direct"
+                    ? "kuku.periphWinToMacDirect"
+                    : "kuku.periphWinToMacCustom";
+                return (
+                  <div className="kr-kuku-row-item">
+                    <span>{t(modeLabelKey)}</span>
+                    <ToggleSwitch label={t(modeLabelKey)} checked={preset !== "direct"} onChange={onToggleWinToMacModifierMap} />
+                  </div>
+                );
+              })() : !isMacTarget && isLocalMacClient() ? (() => {
                 const effMode: MacWinKeymapMode =
                   macWinKeymapMode ?? (smartMacWinMap ? "smart_hybrid" : "direct");
                 const modeLabelKey =
@@ -2562,7 +2914,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     <ToggleSwitch label={t(modeLabelKey)} checked={effMode !== "direct"} onChange={onToggleSmartMacWinMap} />
                   </div>
                 );
-              })()}
+              })() : null}
 
               <div className="kr-kuku-row-item">
                 <div style={{ minWidth: 0, paddingRight: 8 }}>
@@ -3184,6 +3536,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <strong style={{ color: "var(--foreground)" }}>
                   {activeHost.transport_kind === "direct_p2p" && activeHost.direct_network !== undefined
                     ? formatStageConnectionMode(t, activeHost, udpFastActive)
+                    : resolveHostTransportTier(activeHost) === "overlay"
+                    ? `${t("stage.badgeOverlayDirect")}${udpFastActive ? " · UDP" : ""}`
                     : isHostOnLan(activeHost)
                     ? udpFastActive
                       ? t("kuku.netLanUdp")
@@ -3203,6 +3557,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     const encShort = formatHostEncryptionShortLabel(t, activeHost);
                     return encShort ? ` · ${encShort}` : "";
                   })()}
+                </strong>
+              </div>
+              <div className="kr-kuku-row-item">
+                <span>{t("proHome.telemEncryption")}</span>
+                <strong style={{ color: "var(--foreground)", textAlign: "right" }}>
+                  {formatHostEncryptionDetail(t, activeHost)}
                 </strong>
               </div>
               {isHostOnLan(activeHost) && formatCleanPeerAddr(activeHost.addr) && (
@@ -3320,6 +3680,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
           const otaError = isRemoteHostOtaError(hostSt);
           const hasUpdate = hasRemoteHostOtaUpdate(hostSt);
           const pct = hostSt ? Math.min(100, Math.max(0, Math.round(hostSt.percent || 0))) : 0;
+          const isIndeterminate = isRemoteHostOtaIndeterminate(hostSt, triggeringHostOta);
           const tierBg =
             hostSt?.update_mode === "ui_hot"
               ? "rgba(34, 197, 94, 0.18)"
@@ -3394,10 +3755,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       }}
                     >
                       <span style={{ minWidth: 0, wordBreak: "break-word" }}>
-                        {getRemoteHostOtaStageLabel(hostSt, t)}
+                        {hostSt
+                          ? getRemoteHostOtaStageLabel(hostSt, t)
+                          : t("proHome.updStageDownloading")}
                       </span>
                       <strong style={{ fontVariantNumeric: "tabular-nums", flexShrink: 0 }}>
-                        {pct}%
+                        {isIndeterminate ? "…" : `${pct}%`}
                       </strong>
                     </div>
                     <div
@@ -3405,7 +3768,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       aria-label={t("stage.hostOtaMenuBtn")}
                       aria-valuemin={0}
                       aria-valuemax={100}
-                      aria-valuenow={pct}
+                      aria-valuenow={isIndeterminate ? undefined : pct}
                       style={{
                         width: "100%",
                         height: 6,
@@ -3415,8 +3778,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       }}
                     >
                       <div
+                        className={isIndeterminate ? "kr-host-ota-bar-indeterminate" : undefined}
                         style={{
-                          width: `${Math.max(otaActive ? 6 : 0, pct)}%`,
+                          width: isIndeterminate ? "42%" : `${Math.max(otaActive ? 6 : 0, pct)}%`,
                           height: "100%",
                           borderRadius: 999,
                           background: otaError
@@ -3424,7 +3788,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             : otaDone
                             ? "var(--ku-good)"
                             : "var(--primary)",
-                          transition: "width 0.16s ease",
+                          transition: isIndeterminate ? undefined : "width 0.16s ease",
                         }}
                       />
                     </div>
@@ -3482,6 +3846,17 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     disabled={otaActive}
                     onClick={() => {
                       setTriggeringHostOta(true);
+                      onUpdateRemoteHostUpdateStatus?.({
+                        host_id: activeHost.host_id,
+                        current_version: hostCurVer,
+                        latest_version: hostSt?.latest_version ?? null,
+                        update_mode: hostSt?.update_mode ?? "full_installer",
+                        stage: "downloading",
+                        percent: 0,
+                        file_size_bytes: hostSt?.file_size_bytes ?? 0,
+                        changelog: hostSt?.changelog ?? null,
+                        detail: t("proHome.updStageDownloading"),
+                      });
                       void remoteApi
                         .triggerRemoteHostUpdate(
                           activeHost.host_id,
@@ -3491,7 +3866,21 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         .then((st) => {
                           onUpdateRemoteHostUpdateStatus?.(st);
                         })
-                        .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+                        .catch((err) => {
+                          const msg = localizeRemoteError(err, t);
+                          onUpdateRemoteHostUpdateStatus?.({
+                            host_id: activeHost.host_id,
+                            current_version: hostCurVer,
+                            latest_version: hostSt?.latest_version ?? null,
+                            update_mode: hostSt?.update_mode ?? "full_installer",
+                            stage: "error",
+                            percent: 0,
+                            file_size_bytes: hostSt?.file_size_bytes ?? 0,
+                            changelog: hostSt?.changelog ?? null,
+                            detail: msg,
+                          });
+                          onShowToast?.(msg);
+                        })
                         .finally(() => setTriggeringHostOta(false));
                     }}
                   >

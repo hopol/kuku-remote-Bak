@@ -15,8 +15,10 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { isWebControllerRuntime, remoteApi } from "../api/remote";
+import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import { SelfHostedRelayQuickDeployCard } from "./SelfHostedRelayDeployModal";
 import { KrSelect } from "./KrSelect";
+import { localizeSelfHostedFallbackDetail } from "../utils/errorLocalizer";
 import {
   decodeRelayQuickCodeSync,
   isEncryptedRelayBundleCode,
@@ -27,6 +29,7 @@ import {
   type ConnectedHostView,
   type DeviceEnrollTokenView,
   type DiscoveredPeer,
+  type HostTotpMode,
   type MeshNodeSummary,
   type OfficialRelayNodeCert,
   type PrivateCloudStatusView,
@@ -65,6 +68,27 @@ export function useBackdropClose(onClose: () => void) {
   };
 }
 
+const KCREMOTE_HOST_ID_RE = /^kcremote-[a-z0-9_-]+$/i;
+const PEER_CODE_DIGITS_RE = /^\d{6,12}$/;
+
+/**
+ * Normalize a direct-entry Peer ID (6-12 digits, whitespace stripped) or `kcremote-*` Host ID.
+ * Returns `null` for IP/host/port inputs containing `.` or `:` or non-host-ID hostnames.
+ */
+export function normalizePeerOrHostIdInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes(".") || trimmed.includes(":")) return null;
+  if (KCREMOTE_HOST_ID_RE.test(trimmed)) return trimmed;
+  const compact = trimmed.replace(/\s+/g, "");
+  if (PEER_CODE_DIGITS_RE.test(compact)) return compact;
+  return null;
+}
+
+/** Whether `raw` is a 6-12 digit Peer ID or `kcremote-*` Host ID that should use peer resolution. */
+export function isPeerOrHostIdInput(raw: string): boolean {
+  return normalizePeerOrHostIdInput(raw) !== null;
+}
+
 interface AddDeviceModalProps {
   open: boolean;
   initialTab?: AddDeviceTab;
@@ -78,12 +102,13 @@ interface AddDeviceModalProps {
   onConnectEnrolledNode?: (node: MeshNodeSummary, openTerminal: boolean) => void;
   onShowToast?: (msg: string) => void;
   privateCloud: PrivateCloudStatusView | null;
-  privateNodeInput: string;
-  setPrivateNodeInput: (v: string) => void;
-  privateKeyInput: string;
-  setPrivateKeyInput: (v: string) => void;
-  privateBusy: boolean;
-  onSavePrivateCloud: () => void;
+  privateNodeInput?: string;
+  setPrivateNodeInput?: (v: string) => void;
+  privateKeyInput?: string;
+  setPrivateKeyInput?: (v: string) => void;
+  privateBusy?: boolean;
+  onSavePrivateCloud?: () => void;
+  onOpenRelaySettings?: () => void;
   onCopyPeerId: (code: string) => void;
   onSyncAccountDevices: () => void;
   peerIdInput: string;
@@ -113,7 +138,8 @@ interface AddDeviceModalProps {
   shLinkModeInput?: RelayLinkMode;
   setShLinkModeInput?: (v: RelayLinkMode) => void;
   onOpenQrScanner: () => void;
-  onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
+  onOpenAuthModal: (mode: "qr" | "login" | "register") => void;
+  cloudEnabled?: boolean;
   onScanLan?: () => void;
   discoveredPeers?: DiscoveredPeer[];
   onConnectAddr?: (addr: string, pin?: string | null, label?: string) => void;
@@ -137,12 +163,8 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     onConnectEnrolledNode,
     onShowToast,
     privateCloud,
-    privateNodeInput,
-    setPrivateNodeInput,
-    privateKeyInput,
-    setPrivateKeyInput,
-    privateBusy,
-    onSavePrivateCloud,
+    privateBusy = false,
+    onOpenRelaySettings,
     onCopyPeerId,
     onSyncAccountDevices,
     peerIdInput,
@@ -182,10 +204,12 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     onConnectSelfHostedRoom,
   } = props;
 
-  const [tab, setTab] = useState<AddDeviceTab>(initialTab);
+  const effectiveCloudEnabled = CLOUD_COMPILED_IN && (props.cloudEnabled ?? true);
+  const [tab, setTab] = useState<AddDeviceTab>(
+    !effectiveCloudEnabled && initialTab === "account" ? "peer_id" : initialTab
+  );
   const [localDiscovered, setLocalDiscovered] = useState<DiscoveredPeer[]>([]);
   const [localScanning, setLocalScanning] = useState(false);
-  const [editingPrivateNode, setEditingPrivateNode] = useState(false);
   const [linuxPresetName, setLinuxPresetName] = useState("");
   const [linuxInstallMode, setLinuxInstallMode] = useState<"server" | "desktop" | "user">("server");
   const [linuxMirror, setLinuxMirror] = useState<"cn" | "intl">(() =>
@@ -238,10 +262,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
       setNewlyOnlineNode(null);
       return;
     }
-    setTab(initialTab);
-    setEditingPrivateNode(false);
+    setTab(!effectiveCloudEnabled && initialTab === "account" ? "peer_id" : initialTab);
     setLinuxMirror(language.toLowerCase().startsWith("zh-cn") ? "cn" : "intl");
-  }, [open, initialTab, language]);
+  }, [open, initialTab, language, effectiveCloudEnabled]);
 
   useEffect(() => {
     if (!open || tab !== "linux" || !account?.signed_in) return;
@@ -334,6 +357,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
       args.push("--allow-mcp");
     }
     if (
+      effectiveCloudEnabled &&
       account?.cloud_url &&
       !account.cloud_url.includes("api.kukuvm.com") &&
       !account.cloud_url.includes("cloud.kukuvm.com") &&
@@ -378,7 +402,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
   const handleSubmitPeerIdOrAddr = () => {
     const trimmed = peerIdInput.trim();
     if (!trimmed || connecting || privateBusy) return;
-    if (/[.:a-zA-Z]/.test(trimmed)) {
+    if (!isPeerOrHostIdInput(trimmed) && /[.:a-zA-Z]/.test(trimmed)) {
       if (onConnectAddr) {
         onConnectAddr(trimmed, pinInput);
       } else {
@@ -405,16 +429,18 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
         </header>
         {/* Manual activation: keyboard navigation alone must not start Linux enrollment. */}
         <Tabs value={tab} onValueChange={(value) => setTab(value as AddDeviceTab)} activationMode="manual" className="min-w-0 gap-5">
-          <TabsList className="grid h-auto group-data-horizontal/tabs:h-auto w-full min-w-0 grid-cols-2 gap-1 sm:grid-cols-4" aria-label={t("desk.addTitle")}>
+          <TabsList className={`grid h-auto group-data-horizontal/tabs:h-auto w-full min-w-0 grid-cols-2 gap-1 ${effectiveCloudEnabled ? "sm:grid-cols-4" : "sm:grid-cols-3"}`} aria-label={t("desk.addTitle")}>
             <TabsTrigger className="h-8 min-w-0 truncate" value="peer_id" title={t("hosts.addTabPeerId")}>{t("desk.idLink")}</TabsTrigger>
             <TabsTrigger className="h-8 min-w-0 truncate" value="linux" title={t("linuxEnroll.tabTitle")}>Linux</TabsTrigger>
             <TabsTrigger className="h-8 min-w-0 truncate" value="lan" title={t("hosts.addTabLan")}>{t("desk.lanLink")}</TabsTrigger>
-            <TabsTrigger className="h-8 min-w-0 truncate" value="account" title={t("hosts.addTabAccount")}>{t("desk.cloudLink")}</TabsTrigger>
+            {effectiveCloudEnabled && (
+              <TabsTrigger className="h-8 min-w-0 truncate" value="account" title={t("hosts.addTabAccount")}>{t("desk.cloudLink")}</TabsTrigger>
+            )}
           </TabsList>
         {/* ================= TAB 2: ONE-CLICK LINUX INSTALL & AUTO-ONLINE ================= */}
           <TabsContent value="linux" className="min-w-0">
           <div style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
-            {!account?.signed_in ? (
+            {!effectiveCloudEnabled ? null : !account?.signed_in ? (
               <div
                 style={{
                   padding: 12,
@@ -802,18 +828,31 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
               </div>
             )}
 
-            {/* Optional Self-Hosted Private Cloud Node Status or Collapsible Setup */}
-            {privateCloud?.enabled && !editingPrivateNode ? (
+            {/* Active Self-Hosted Relay Status + Bookmark Hint + Settings Shortcut */}
+            <div
+              style={{
+                padding: "9px 11px",
+                borderRadius: 9,
+                background:
+                  privateCloud?.connection_state === "online"
+                    ? "rgba(16, 185, 129, 0.1)"
+                    : "var(--bg-elevated)",
+                border:
+                  privateCloud?.connection_state === "online"
+                    ? "1px solid rgba(16, 185, 129, 0.35)"
+                    : "1px solid var(--border-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+              }}
+            >
               <div
                 style={{
-                  padding: "8px 11px",
-                  borderRadius: 9,
-                  background: "rgba(16, 185, 129, 0.1)",
-                  border: "1px solid rgba(16, 185, 129, 0.35)",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
                   gap: 8,
+                  flexWrap: "wrap",
                 }}
               >
                 <div style={{ minWidth: 0, flex: 1, display: "flex", alignItems: "center", gap: 6 }}>
@@ -822,116 +861,52 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                       width: 7,
                       height: 7,
                       borderRadius: 999,
-                      background: "var(--online)",
+                      background:
+                        privateCloud?.connection_state === "online"
+                          ? "var(--online)"
+                          : privateCloud?.connection_state === "degraded"
+                            ? "#ef4444"
+                            : "var(--text-muted)",
                       flexShrink: 0,
                     }}
                   />
                   <span
                     style={{
                       fontSize: 11.5,
-                      color: "var(--online-text)",
+                      fontWeight: 600,
+                      color:
+                        privateCloud?.connection_state === "online"
+                          ? "var(--online-text)"
+                          : "var(--text-secondary)",
                       overflow: "hidden",
                       textOverflow: "ellipsis",
                       whiteSpace: "nowrap",
                     }}
                   >
-                    {t("hosts.privateNodeConnectedShort", { url: privateCloud.ws_url ?? "" })}
+                    {privateCloud?.ws_url
+                      ? `${privateCloud.node_name || t("hosts.privateCloudHeaderLabel")}: ${privateCloud.ws_url}`
+                      : t("hosts.selfHostedNotConfiguredShort")}
                   </span>
                 </div>
-                <Button
-                  type="button"
-                  variant="outline" size="sm"
-                  style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11, flexShrink: 0 }}
-                  onClick={() => setEditingPrivateNode(true)}
-                >
-                  {t("hosts.privateNodeEditBtn")}
-                </Button>
-              </div>
-            ) : (
-              <details
-                open={editingPrivateNode || Boolean(privateNodeInput.trim())}
-                style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}
-              >
-                <summary className="kr-details-toggle">
-                  <span style={{ fontSize: 11.5 }}>{t("hosts.optionalPrivateNodeSummary")}</span>
-                  <span>▾</span>
-                </summary>
-                <div
-                  style={{
-                    marginTop: 8,
-                    padding: "10px 11px",
-                    borderRadius: 9,
-                    background: "var(--bg-elevated)",
-                    border: "1px solid var(--border-subtle)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 8,
-                  }}
-                >
-                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                    {t("hosts.privateNodeSetupHint")}
-                  </div>
-                  <Input
-                    value={privateNodeInput}
-                    onChange={(e) => {
-                      const nextVal = e.target.value;
-                      if (isEncryptedRelayBundleCode(nextVal)) {
-                        onShowToast?.(t("relaySync.errEncryptedUseImportBtn"));
-                        return;
-                      }
-                      const parsed = decodeRelayQuickCodeSync(nextVal);
-                      if (parsed && parsed.length > 0) {
-                        setPrivateNodeInput(parsed[0].ws_url);
-                        if (parsed[0].access_token) {
-                          setPrivateKeyInput(parsed[0].access_token);
-                        }
-                        onShowToast?.(t("relayDeploy.codeParsedToast"));
-                        return;
-                      }
-                      setPrivateNodeInput(nextVal);
+                {onOpenRelaySettings && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11, flexShrink: 0 }}
+                    onClick={() => {
+                      onClose();
+                      onOpenRelaySettings();
                     }}
-                    placeholder={t("hosts.privateNodePlaceholder")}
-                  />
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <Input
-                      type="password"
-                      style={{ flex: 1 }}
-                      value={privateKeyInput}
-                      onChange={(e) => setPrivateKeyInput(e.target.value)}
-                      placeholder={t("hosts.privateKeyPlaceholder")}
-                    />
-                    <Button
-                      type="button"
-                      variant="outline" size="sm"
-                      disabled={privateBusy || !privateNodeInput.trim()}
-                      onClick={() => {
-                        onSavePrivateCloud();
-                        setEditingPrivateNode(false);
-                      }}
-                    >
-                      {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
-                    </Button>
-                  </div>
-                  <details style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 6 }}>
-                    <summary className="kr-details-toggle">
-                      <span style={{ fontSize: 11.5 }}>{t("relayDeploy.inlineToggleTitle")}</span>
-                      <span>▾</span>
-                    </summary>
-                    <div style={{ marginTop: 8 }}>
-                      <SelfHostedRelayQuickDeployCard
-                        t={t}
-                        language={language}
-                        syncedAccessKey={privateKeyInput}
-                        onSyncAccessKey={setPrivateKeyInput}
-                        onSyncWsUrl={setPrivateNodeInput}
-                        onShowToast={onShowToast}
-                        compact
-                      />
-                    </div>
-                  </details>
-                </div>
-              </details>
-            )}
+                  >
+                    {t("desk.openPrivateCloudSettingsBtn")}
+                  </Button>
+                )}
+              </div>
+              <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                {t("hosts.selfHostedBookmarkHint")}
+              </div>
+            </div>
           </div>
           </TabsContent>
 
@@ -1064,7 +1039,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 <span>▾</span>
               </summary>
               <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
-                {officialNodes.length > 0 && (
+                {effectiveCloudEnabled && officialNodes.length > 0 && (
                   <KrSelect
                     className="kr-input"
                     ariaLabel={t("hosts.officialNodeSelectLabel")}
@@ -1298,7 +1273,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   {t("hosts.cloudRefreshBtn")}
                 </Button>
               </div>
-            ) : (
+            ) : effectiveCloudEnabled ? (
               <div
                 style={{
                   padding: 12,
@@ -1339,7 +1314,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   </Button>
                 </div>
               </div>
-            )}
+            ) : null}
           </div>
           </TabsContent>
         </Tabs>
@@ -1368,9 +1343,14 @@ interface PinPromptModalProps {
     meshDest?: "window" | "wall" | "transfer" | "terminal" | "none";
     retryWithPin?: (pin: string) => void;
     livePending?: LivePendingAuthState;
+    hostTotpMode?: HostTotpMode;
   } | null;
   pinPromptInput: string;
   setPinPromptInput: (v: string) => void;
+  pinPromptTotpInput?: string;
+  setPinPromptTotpInput?: (v: string) => void;
+  pinPromptTotpUseRecovery?: boolean;
+  setPinPromptTotpUseRecovery?: (v: boolean) => void;
   submitting?: boolean;
   errorMessage?: string | null;
   onClearError?: () => void;
@@ -1383,6 +1363,10 @@ export function PinPromptModal({
   pinPrompt,
   pinPromptInput,
   setPinPromptInput,
+  pinPromptTotpInput = "",
+  setPinPromptTotpInput,
+  pinPromptTotpUseRecovery = false,
+  setPinPromptTotpUseRecovery,
   submitting = false,
   errorMessage = null,
   onClearError,
@@ -1404,12 +1388,28 @@ export function PinPromptModal({
   if (!pinPrompt) return null;
 
   const live = pinPrompt.livePending;
+  const hostTotpMode: HostTotpMode = pinPrompt.hostTotpMode ?? "off";
+  const isTotpOnly = hostTotpMode === "totp_only";
+  const isPasswordAndTotp = hostTotpMode === "password_and_totp";
   const secLeft = live ? Math.max(0, Math.ceil((live.expiresAtMs - nowMs) / 1000)) : 0;
   const showCredentialInput = live ? live.credentialAccepted : true;
+  const canSubmit = isTotpOnly
+    ? Boolean(pinPromptTotpInput.trim())
+    : isPasswordAndTotp
+      ? Boolean(pinPromptInput.trim() && pinPromptTotpInput.trim())
+      : Boolean(pinPromptInput.trim());
+
+  const modalTitle = isPasswordAndTotp
+    ? t("hostTotp.promptPasswordAndTotpTitle")
+    : isTotpOnly
+      ? t("hostTotp.promptTotpOnlyTitle")
+      : live
+        ? t("stage.authPendingTitle")
+        : t("stage.pinModalTitle");
 
   return (
     <DecisionDialog
-      title={live ? t("stage.authPendingTitle") : t("stage.pinModalTitle")}
+      title={modalTitle}
       description={pinPrompt.label}
       icon={KeyRound}
       busy={submitting}
@@ -1420,7 +1420,7 @@ export function PinPromptModal({
           {t("app.cancel")}
         </Button>
         {showCredentialInput && (
-          <Button type="button" size="sm" disabled={submitting || !pinPromptInput.trim()} onClick={() => onConfirm(trustDevice)}>
+          <Button type="button" size="sm" disabled={submitting || !canSubmit} onClick={() => onConfirm(trustDevice)}>
             {submitting ? t("hosts.connectingBtn") : t("stage.pinConfirmBtn")}
           </Button>
         )}
@@ -1433,37 +1433,121 @@ export function PinPromptModal({
       )}
       {showCredentialInput && (
         <>
-          <Label htmlFor="ku-prompt-value" className="text-sm font-normal leading-relaxed">
-            {live ? t("stage.authPendingInputHint") : t("stage.pinModalHint")}
-          </Label>
-          <Input
-            id="ku-prompt-value"
-            data-initial-focus=""
-            aria-invalid={Boolean(errorMessage)}
-            aria-describedby={errorMessage ? "ku-prompt-error" : undefined}
-            type="password"
-            autoComplete="new-password"
-            spellCheck={false}
-            autoCapitalize="none"
-            disabled={submitting}
-            value={pinPromptInput}
-            onChange={(e) => {
-              if (errorMessage) onClearError?.();
-              setPinPromptInput(e.target.value);
-            }}
-            placeholder={t("stage.authDualCodePlaceholder")}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && pinPromptInput.trim() && !submitting) {
-                onConfirm(trustDevice);
-              }
-            }}
-          />
+          {!isTotpOnly && (
+            <>
+              <Label htmlFor="ku-prompt-value" className="text-sm font-normal leading-relaxed">
+                {isPasswordAndTotp
+                  ? t("hostTotp.promptPasswordLabel")
+                  : live
+                    ? t("stage.authPendingInputHint")
+                    : t("stage.pinModalHint")}
+              </Label>
+              <Input
+                id="ku-prompt-value"
+                data-initial-focus={!isPasswordAndTotp || !pinPromptInput.trim() ? "" : undefined}
+                aria-invalid={Boolean(errorMessage)}
+                aria-describedby={errorMessage ? "ku-prompt-error" : undefined}
+                type="password"
+                autoComplete="new-password"
+                spellCheck={false}
+                autoCapitalize="none"
+                disabled={submitting}
+                value={pinPromptInput}
+                onChange={(e) => {
+                  if (errorMessage) onClearError?.();
+                  setPinPromptInput(e.target.value);
+                }}
+                placeholder={
+                  isPasswordAndTotp
+                    ? t("hostTotp.promptPasswordPlaceholder")
+                    : t("stage.authDualCodePlaceholder")
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && canSubmit && !submitting) {
+                    onConfirm(trustDevice);
+                  }
+                }}
+              />
+            </>
+          )}
+          {(isTotpOnly || isPasswordAndTotp) && (
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="ku-prompt-totp" className="text-sm font-normal leading-relaxed">
+                  {pinPromptTotpUseRecovery
+                    ? t("hostTotp.promptRecoveryLabel")
+                    : t("hostTotp.promptTotpLabel")}
+                </Label>
+                {setPinPromptTotpUseRecovery && (
+                  <button
+                    type="button"
+                    className="text-xs text-primary hover:underline"
+                    onClick={() => {
+                      if (errorMessage) onClearError?.();
+                      setPinPromptTotpUseRecovery(!pinPromptTotpUseRecovery);
+                      setPinPromptTotpInput?.("");
+                    }}
+                  >
+                    {pinPromptTotpUseRecovery
+                      ? t("hostTotp.useTotp")
+                      : t("hostTotp.useRecovery")}
+                  </button>
+                )}
+              </div>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {pinPromptTotpUseRecovery
+                  ? t("hostTotp.promptRecoveryHint")
+                  : isPasswordAndTotp
+                    ? t("hostTotp.promptPasswordAndTotpHint")
+                    : t("hostTotp.promptTotpOnlyHint")}
+              </p>
+              <Input
+                id="ku-prompt-totp"
+                data-initial-focus={isTotpOnly || Boolean(pinPromptInput.trim()) ? "" : undefined}
+                aria-invalid={Boolean(errorMessage)}
+                aria-describedby={errorMessage ? "ku-prompt-error" : undefined}
+                type="text"
+                inputMode={pinPromptTotpUseRecovery ? "text" : "numeric"}
+                autoComplete="one-time-code"
+                spellCheck={false}
+                autoCapitalize="characters"
+                maxLength={pinPromptTotpUseRecovery ? 12 : 6}
+                disabled={submitting}
+                value={pinPromptTotpInput}
+                onChange={(e) => {
+                  if (errorMessage) onClearError?.();
+                  const next = pinPromptTotpUseRecovery
+                    ? e.target.value.toUpperCase().slice(0, 12)
+                    : e.target.value.replace(/\D/g, "").slice(0, 6);
+                  setPinPromptTotpInput?.(next);
+                }}
+                placeholder={
+                  pinPromptTotpUseRecovery
+                    ? t("hostTotp.recoveryPlaceholder")
+                    : t("hostTotp.codePlaceholder")
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && canSubmit && !submitting) {
+                    onConfirm(trustDevice);
+                  }
+                }}
+              />
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {t("hostTotp.promptNeverCacheNote")}
+              </p>
+            </div>
+          )}
           {live && (
-            <Label className="items-start leading-relaxed">
-              <Checkbox className="mt-0.5" checked={trustDevice}
-                onCheckedChange={checked => setTrustDevice(checked === true)} />
-              {t("stage.authTrustDeviceLabel")}
-            </Label>
+            <div className="flex flex-col gap-1.5">
+              <Label className="items-start leading-relaxed">
+                <Checkbox className="mt-0.5" checked={trustDevice}
+                  onCheckedChange={checked => setTrustDevice(checked === true)} />
+                {t("stage.authTrustDeviceLabel")}
+              </Label>
+              <p className="pl-6 text-xs leading-relaxed text-muted-foreground">
+                {t("stage.authTrustDeviceTempCodeNote")}
+              </p>
+            </div>
           )}
         </>
       )}
@@ -1632,7 +1716,9 @@ export function SelfHostedFallbackConsentModal({
       </>}
     >
       {prompt.detail && (
-        <div className="max-h-24 select-text overflow-y-auto rounded-lg bg-muted p-3 text-sm">{prompt.detail}</div>
+        <div className="max-h-24 select-text overflow-y-auto rounded-lg bg-muted p-3 text-sm">
+          {localizeSelfHostedFallbackDetail(prompt.detail, t)}
+        </div>
       )}
       <p className="text-sm leading-relaxed">{t("relayFallback.e2eeSafetyNote")}</p>
     </DecisionDialog>

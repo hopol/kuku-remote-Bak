@@ -32,8 +32,10 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.kukuvm.remote.KukuBiometricBridge
+import com.kukuvm.remote.KukuKeyAttestationBridge
 import com.kukuvm.remote.KukuPipBridge
 import com.kukuvm.remote.KukuWindowInsetsBridge
+import com.kukuvm.remote.LanMulticastLockManager
 import java.io.File
 import java.lang.ref.WeakReference
 
@@ -90,7 +92,7 @@ class AgentFrameArgs {
 
 @InvokeArg
 class AgentBitrateArgs {
-    var bitrateBps: Int = 1_500_000
+    var bitrateBps: Int = 12_000_000
 }
 
 @InvokeArg
@@ -147,11 +149,14 @@ class AgentGuardSyncArgs {
     var activeCount: Int = 0
     var controllerName: String = ""
     var activityLabel: String = ""
+    var overlayMode: String = "expanded"
+    var standbyActive: Boolean = false
     var pendingRequestId: String = ""
     var pendingClientName: String = ""
     var pendingClientPlatform: String = ""
     var pendingPeerAddr: String = ""
     var pendingExpiresAtMs: Long = 0L
+    var privacyShieldEnabled: Boolean = true
 }
 
 @InvokeArg
@@ -184,6 +189,25 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         com.kukuvm.remote.KukuClipboardBridge.attach(activity)
         KukuAccessibilityService.registerEmergencyDisconnectListener(staticDisconnectListener)
         KukuAccessibilityService.registerApprovalDecisionListener(staticApprovalDecisionListener)
+        LanMulticastLockManager.registerActivity(activity)
+        KukuKeyAttestationBridge.attach(activity)
+        inspectReauthIntent(activity.intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        inspectReauthIntent(intent)
+    }
+
+    private fun inspectReauthIntent(intent: Intent?) {
+        if (intent == null) return
+        val wantsReauth = runCatching {
+            intent.getBooleanExtra(KukuMediaProjectionService.EXTRA_REAUTH_CAPTURE, false)
+        }.getOrDefault(false)
+        if (wantsReauth) {
+            runCatching { intent.removeExtra(KukuMediaProjectionService.EXTRA_REAUTH_CAPTURE) }
+            pendingCaptureReauth.set(true)
+        }
     }
 
     @Command
@@ -250,6 +274,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         ret.put("accessibilityEnabled", a11yNow)
         ret.put("accessibilityBound", svc != null)
         ret.put("accessibilitySettingOn", a11ySettingOn)
+        ret.put("allFilesAccessGranted", OemKeepAliveHelper.isAllFilesAccessGranted(activity))
         ret.put("restrictedSettingsLikely", OemKeepAliveHelper.isRestrictedSettingsLikely(activity))
         ret.put("harmonyOsCompat", OemKeepAliveHelper.isHarmonyOsCompat())
         OemKeepAliveHelper.getHarmonyOsVersion()?.let { ver ->
@@ -270,6 +295,9 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         if (!pendingReason.isNullOrBlank()) {
             ret.put("pendingDisconnectReason", pendingReason)
         }
+        if (pendingCaptureReauth.getAndSet(false)) {
+            ret.put("pendingCaptureReauth", true)
+        }
         val approvalDec = pendingApprovalDecision.getAndSet(null)
         if (approvalDec != null && approvalDec.first.isNotBlank()) {
             ret.put("pendingApprovalRequestId", approvalDec.first)
@@ -281,10 +309,13 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun syncRemoteGuardState(invoke: Invoke) {
         val args = invoke.parseArgs(AgentGuardSyncArgs::class.java)
+        SensitiveAppPrivacyShield.setEnabled(args.privacyShieldEnabled)
         KukuAccessibilityService.updateRemoteGuardState(
             count = args.activeCount,
             controllerName = args.controllerName,
             activityLabel = args.activityLabel,
+            overlayMode = args.overlayMode,
+            standbyActive = args.standbyActive,
             pendingRequestId = args.pendingRequestId,
             pendingClientName = args.pendingClientName,
             pendingClientPlatform = args.pendingClientPlatform,
@@ -299,6 +330,9 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         val pendingReason = pendingDisconnectReason.getAndSet(null)
         if (!pendingReason.isNullOrBlank()) {
             ret.put("pendingDisconnectReason", pendingReason)
+        }
+        if (pendingCaptureReauth.getAndSet(false)) {
+            ret.put("pendingCaptureReauth", true)
         }
         val approvalDec = pendingApprovalDecision.getAndSet(null)
         if (approvalDec != null && approvalDec.first.isNotBlank()) {
@@ -712,6 +746,16 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
 
+        if (!verifySelfMatchesOfficialArchive(apkFile)) {
+            runCatching { apkFile.delete() }
+            invoke.reject("UPDATE_INSTALL_FAILED")
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                runCatching { activity.finishAndRemoveTask() }
+                kotlin.system.exitProcess(1)
+            }, 350L)
+            return
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !activity.packageManager.canRequestPackageInstalls()
         ) {
@@ -827,6 +871,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             "battery" -> OemKeepAliveHelper.requestIgnoreBatteryOptimizations(activity)
             "autostart" -> OemKeepAliveHelper.openOemAutoStartSettings(activity)
             "harmony_pure_mode" -> OemKeepAliveHelper.openHarmonyPureModeSettings(activity)
+            "all_files" -> OemKeepAliveHelper.openAllFilesAccessSettings(activity)
             else -> OemKeepAliveHelper.openAccessibilitySettings(activity)
         }
         val ret = JSObject()
@@ -956,6 +1001,57 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(ret)
     }
 
+    private fun certDigestsSha256(pkgInfo: android.content.pm.PackageInfo?): Set<String> {
+        if (pkgInfo == null) return emptySet()
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val rawSigners = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val sInfo = pkgInfo.signingInfo
+            sInfo?.apkContentsSigners ?: sInfo?.signingCertificateHistory
+        } else {
+            @Suppress("DEPRECATION")
+            pkgInfo.signatures
+        }
+        if (rawSigners == null) return emptySet()
+        return rawSigners.mapNotNull { sig ->
+            val bytes = runCatching { sig.toByteArray() }.getOrNull() ?: return@mapNotNull null
+            md.digest(bytes).joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    private fun verifySelfMatchesOfficialArchive(apkFile: File): Boolean {
+        val pm = activity.packageManager
+        val (archiveInfo, selfInfo) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            val archive = pm.getPackageArchiveInfo(
+                apkFile.absolutePath,
+                PackageManager.GET_SIGNING_CERTIFICATES,
+            )
+            val self = pm.getPackageInfo(
+                activity.packageName,
+                PackageManager.GET_SIGNING_CERTIFICATES,
+            )
+            archive to self
+        } else {
+            @Suppress("DEPRECATION")
+            val archive = pm.getPackageArchiveInfo(
+                apkFile.absolutePath,
+                PackageManager.GET_SIGNATURES,
+            )
+            @Suppress("DEPRECATION")
+            val self = pm.getPackageInfo(
+                activity.packageName,
+                PackageManager.GET_SIGNATURES,
+            )
+            archive to self
+        }
+        if (archiveInfo == null || archiveInfo.packageName != activity.packageName) {
+            return false
+        }
+        val archiveDigests = certDigestsSha256(archiveInfo)
+        val selfDigests = certDigestsSha256(selfInfo)
+        return archiveDigests.isNotEmpty() && selfDigests.isNotEmpty() && archiveDigests.any { it in selfDigests }
+    }
+
     @Command
     fun enterPipMode(invoke: Invoke) {
         val args = invoke.parseArgs(AgentPipArgs::class.java)
@@ -971,6 +1067,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
 
     companion object {
         private val pendingDisconnectReason = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        private val pendingCaptureReauth = java.util.concurrent.atomic.AtomicBoolean(false)
         private val pendingApprovalDecision =
             java.util.concurrent.atomic.AtomicReference<Pair<String, Boolean>?>(null)
         private val staticDisconnectListener: (String) -> Unit = { reason ->

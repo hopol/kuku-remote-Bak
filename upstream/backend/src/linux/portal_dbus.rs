@@ -19,7 +19,7 @@ use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::pin::Pin;
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(target_os = "linux")]
@@ -71,6 +71,8 @@ pub struct PortalStreamInfo {
     pub logical_y: i32,
     pub logical_w: u32,
     pub logical_h: u32,
+    pub position_reported: bool,
+    pub size_reported: bool,
     pub source_type: u32,
     pub mapping_id: Option<String>,
 }
@@ -86,6 +88,9 @@ pub struct PortalProbeInfo {
 }
 
 #[cfg(target_os = "linux")]
+static CONSECUTIVE_SILENT_RESTORE_FAILS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_os = "linux")]
 pub struct PortalNegotiatedSession {
     pub kind: PortalSessionKind,
     pub session_handle: String,
@@ -95,6 +100,8 @@ pub struct PortalNegotiatedSession {
     pub eis_fd: Option<OwnedFd>,
     pub eis_connected: bool,
     pub cursor_mode_used: u32,
+    /// `true` iff `Start()` returned a fresh `restore_token` that can be used to reopen silently.
+    pub has_rotated_restore_token: bool,
     pub session_alive: Arc<AtomicBool>,
     pub conn: zbus::Connection,
 }
@@ -137,15 +144,12 @@ impl PortalNegotiatedSession {
         self.session_alive.store(false, Ordering::Release);
         let conn = self.conn.clone();
         let path = self.session_handle.clone();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            drop(crate::spawn_bg(async move {
-                close_portal_session_async(&conn, &path).await;
-            }));
-        } else {
-            crate::runtime_handle().block_on(async move {
-                close_portal_session_async(&conn, &path).await;
-            });
-        }
+        // Wait (bounded at 500ms in `close_portal_session_async`) even when called from a Tokio
+        // worker so `org.freedesktop.portal.Session.Close` completes before any subsequent
+        // `open_portal_session_blocking()` races against it on GNOME/Mutter.
+        block_on_portal_safe(async move {
+            close_portal_session_async(&conn, &path).await;
+        });
     }
 }
 
@@ -232,6 +236,8 @@ pub fn build_portal_stream_info(
         logical_y,
         logical_w: u32::try_from(raw_w.max(1)).unwrap_or(1920),
         logical_h: u32::try_from(raw_h.max(1)).unwrap_or(1080),
+        position_reported: pos.is_some(),
+        size_reported: size.is_some_and(|(w, h)| w > 0 && h > 0),
         source_type: source_type.unwrap_or(PORTAL_SOURCE_MONITOR),
         mapping_id: mapping_id.filter(|s| !s.trim().is_empty()),
     }
@@ -239,8 +245,6 @@ pub fn build_portal_stream_info(
 
 #[cfg(target_os = "linux")]
 static PORTAL_PROBE_CACHE: OnceLock<Mutex<(Option<Instant>, PortalProbeInfo)>> = OnceLock::new();
-#[cfg(target_os = "linux")]
-static PORTAL_PROBE_REFRESHING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "linux")]
 pub fn invalidate_portal_probe_cache() {
@@ -309,36 +313,48 @@ async fn run_portal_probe_async() -> PortalProbeInfo {
 }
 
 #[cfg(target_os = "linux")]
+fn run_portal_probe_in_helper_thread() -> PortalProbeInfo {
+    let handle = std::thread::Builder::new()
+        .name("kuku-portal-probe".to_owned())
+        .spawn(|| {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return PortalProbeInfo::default();
+            };
+            rt.block_on(run_portal_probe_async())
+        });
+    match handle {
+        Ok(jh) => jh.join().unwrap_or_default(),
+        Err(_) => PortalProbeInfo::default(),
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub fn probe_portal_desktop_available() -> PortalProbeInfo {
     let cell = PORTAL_PROBE_CACHE.get_or_init(|| Mutex::new((None, PortalProbeInfo::default())));
     if let Ok(g) = cell.lock()
         && let Some(ts) = g.0
-        && ts.elapsed() < Duration::from_secs(5)
     {
-        return g.1.clone();
-    }
-
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let prev = cell
-            .lock()
-            .ok()
-            .map(|g| g.1.clone())
-            .unwrap_or_default();
-        if !PORTAL_PROBE_REFRESHING.swap(true, Ordering::AcqRel) {
-            drop(crate::spawn_bg(async {
-                let probed = run_portal_probe_async().await;
-                if let Some(lk) = PORTAL_PROBE_CACHE.get()
-                    && let Ok(mut g) = lk.lock()
-                {
-                    *g = (Some(Instant::now()), probed);
-                }
-                PORTAL_PROBE_REFRESHING.store(false, Ordering::Release);
-            }));
+        let ttl = if g.1.dbus_reachable && g.1.screencast_available {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(1)
+        };
+        if ts.elapsed() < ttl {
+            return g.1.clone();
         }
-        return prev;
     }
 
-    let probed = block_on_portal_safe(run_portal_probe_async());
+    // Use a dedicated helper OS thread + current_thread Tokio runtime whenever called from a
+    // Tokio thread (e.g. `spawn_blocking` or async worker) so cold/expired probes never return
+    // stale defaults and never panic with "Cannot start a runtime from within a runtime".
+    let probed = if tokio::runtime::Handle::try_current().is_ok() {
+        run_portal_probe_in_helper_thread()
+    } else {
+        block_on_portal_safe(run_portal_probe_async())
+    };
     if let Ok(mut g) = cell.lock() {
         *g = (Some(Instant::now()), probed.clone());
     }
@@ -516,6 +532,7 @@ async fn negotiate_combined_session_once(
     cursor_mode: u32,
     remote_desktop_version: u32,
     restore_token: Option<&str>,
+    interactive: bool,
 ) -> Result<(PortalNegotiatedSession, Option<String>), String> {
     let rd_proxy = build_uncached_portal_proxy(conn, PORTAL_OBJECT_PATH, IFACE_REMOTE_DESKTOP)
         .await
@@ -616,7 +633,13 @@ async fn negotiate_combined_session_once(
 
         let h4 = next_token("kuku_st");
         let start_timeout = if restore_token.is_some() {
-            Duration::from_secs(12)
+            if interactive {
+                Duration::from_secs(12)
+            } else {
+                // Silent restore completes in <500ms on compositors that honor the token;
+                // cancel any unexpected unattended modal at 4s before controller watchdog failover.
+                Duration::from_secs(4)
+            }
         } else {
             Duration::from_secs(60)
         };
@@ -682,6 +705,7 @@ async fn negotiate_combined_session_once(
                 eis_fd,
                 eis_connected,
                 cursor_mode_used: cursor_mode,
+                has_rotated_restore_token: new_token.is_some(),
                 session_alive: Arc::clone(&alive),
                 conn: conn.clone(),
             },
@@ -702,6 +726,7 @@ async fn negotiate_screencast_only_once(
     conn: &zbus::Connection,
     cursor_mode: u32,
     restore_token: Option<&str>,
+    interactive: bool,
 ) -> Result<(PortalNegotiatedSession, Option<String>), String> {
     let sc_proxy = build_uncached_portal_proxy(conn, PORTAL_OBJECT_PATH, IFACE_SCREENCAST)
         .await
@@ -777,7 +802,11 @@ async fn negotiate_screencast_only_once(
 
         let h3 = next_token("kuku_sc_st");
         let start_timeout = if restore_token.is_some() {
-            Duration::from_secs(12)
+            if interactive {
+                Duration::from_secs(12)
+            } else {
+                Duration::from_secs(4)
+            }
         } else {
             Duration::from_secs(60)
         };
@@ -823,6 +852,7 @@ async fn negotiate_screencast_only_once(
                 eis_fd: None,
                 eis_connected: false,
                 cursor_mode_used: cursor_mode,
+                has_rotated_restore_token: new_token.is_some(),
                 session_alive: Arc::clone(&alive),
                 conn: conn.clone(),
             },
@@ -884,10 +914,12 @@ pub fn open_portal_session_blocking(
                 cursor_mode,
                 probe.remote_desktop_version,
                 saved_tok.as_deref(),
+                interactive,
             )
             .await
             {
                 Ok((sess, new_tok)) => {
+                    CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
                     if let Some(nt) = new_tok {
                         let _ = portal_token_store::save_restore_token(
                             &data_dir,
@@ -903,18 +935,28 @@ pub fn open_portal_session_blocking(
                 }
                 Err(err) => {
                     if err == "PORTAL_START_DECLINED:1" {
+                        if !interactive && saved_tok.is_some() {
+                            let fails =
+                                CONSECUTIVE_SILENT_RESTORE_FAILS.fetch_add(1, Ordering::AcqRel) + 1;
+                            if fails >= 2 {
+                                let _ =
+                                    portal_token_store::clear_restore_token(&data_dir, &tok_key);
+                            }
+                        }
                         return Err(err);
                     }
                     if saved_tok.is_some() {
-                        let _ = portal_token_store::clear_restore_token(&data_dir, &tok_key);
                         if interactive {
+                            let _ = portal_token_store::clear_restore_token(&data_dir, &tok_key);
                             let (sess, new_tok) = negotiate_combined_session_once(
                                 &conn,
                                 cursor_mode,
                                 probe.remote_desktop_version,
                                 None,
+                                true,
                             )
                             .await?;
+                            CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
                             if let Some(nt) = new_tok {
                                 let _ = portal_token_store::save_restore_token(
                                     &data_dir,
@@ -925,6 +967,17 @@ pub fn open_portal_session_blocking(
                             }
                             return Ok(sess);
                         }
+                        let fails =
+                            CONSECUTIVE_SILENT_RESTORE_FAILS.fetch_add(1, Ordering::AcqRel) + 1;
+                        if fails >= 2 {
+                            let _ = portal_token_store::clear_restore_token(&data_dir, &tok_key);
+                        } else {
+                            tracing::warn!(
+                                fails,
+                                error = %err,
+                                "transient Wayland silent portal restore failure; keeping restore_token for retry"
+                            );
+                        }
                         return Err("portal_token_revoked_or_stale".to_owned());
                     }
                     return Err(err);
@@ -933,8 +986,9 @@ pub fn open_portal_session_blocking(
         }
 
         // ScreenCast-only fallback (e.g. Hyprland / Sway or saved ScreenCast-only token)
-        match negotiate_screencast_only_once(&conn, cursor_mode, saved_tok.as_deref()).await {
+        match negotiate_screencast_only_once(&conn, cursor_mode, saved_tok.as_deref(), interactive).await {
             Ok((sess, new_tok)) => {
+                CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
                 if let Some(nt) = new_tok {
                     let _ = portal_token_store::save_restore_token(
                         &data_dir,
@@ -947,13 +1001,21 @@ pub fn open_portal_session_blocking(
             }
             Err(err) => {
                 if err == "PORTAL_START_DECLINED:1" {
+                    if !interactive && saved_tok.is_some() {
+                        let fails =
+                            CONSECUTIVE_SILENT_RESTORE_FAILS.fetch_add(1, Ordering::AcqRel) + 1;
+                        if fails >= 2 {
+                            let _ = portal_token_store::clear_restore_token(&data_dir, &tok_key);
+                        }
+                    }
                     return Err(err);
                 }
                 if saved_tok.is_some() {
-                    let _ = portal_token_store::clear_restore_token(&data_dir, &tok_key);
                     if interactive {
+                        let _ = portal_token_store::clear_restore_token(&data_dir, &tok_key);
                         let (sess, new_tok) =
-                            negotiate_screencast_only_once(&conn, cursor_mode, None).await?;
+                            negotiate_screencast_only_once(&conn, cursor_mode, None, true).await?;
+                        CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
                         if let Some(nt) = new_tok {
                             let _ = portal_token_store::save_restore_token(
                                 &data_dir,
@@ -963,6 +1025,17 @@ pub fn open_portal_session_blocking(
                             );
                         }
                         return Ok(sess);
+                    }
+                    let fails =
+                        CONSECUTIVE_SILENT_RESTORE_FAILS.fetch_add(1, Ordering::AcqRel) + 1;
+                    if fails >= 2 {
+                        let _ = portal_token_store::clear_restore_token(&data_dir, &tok_key);
+                    } else {
+                        tracing::warn!(
+                            fails,
+                            error = %err,
+                            "transient Wayland silent ScreenCast restore failure; keeping restore_token for retry"
+                        );
                     }
                     return Err("portal_token_revoked_or_stale".to_owned());
                 }

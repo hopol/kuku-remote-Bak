@@ -119,6 +119,15 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/AGENT_ONLY_UNLOCK_PIN_INVALID|agent_only_unlock_pin_invalid/i.test(raw)) {
     return t("errors.agentOnlyUnlockPinInvalid");
   }
+  if (/remote_diag_export_unsupported|unknown variant.*export_diagnostic_logs/i.test(raw)) {
+    return t("stage.errHostDiagExportUnsupported");
+  }
+  if (/PERM_DIAG_EXPORT_DENIED|SCOPE_DENIED.*desktop_control|scope_denied.*desktop_control/i.test(raw)) {
+    return t("stage.errHostDiagExportDenied");
+  }
+  if (/diag_export_rate_limited/i.test(raw)) {
+    return t("stage.errHostDiagExportRateLimited");
+  }
   if (/AUTH_COOLDOWN|rate_limited|auth_brute_force_locked|rate_limit_exceeded|too many requests|\bhttp 429\b/i.test(raw)) {
     const secs = extractCooldownSeconds(raw);
     return secs != null ? t("errors.authCooldown", { sec: secs }) : t("errors.authCooldownNoSec");
@@ -161,6 +170,18 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
   if (/invalid reset code|reset code expired|invalid or expired verification code|invalid verification code|invalid_reset_code/i.test(raw)) {
     return t("errors.invalidOrExpiredCode");
+  }
+  if (/\u8bf7\u5148\u5b8c\u6210.*(?:\u4eba\u673a\u5b89\u5168\u9a8c\u8bc1|Cloudflare Turnstile)/i.test(raw)) {
+    return t("app.turnstileRequired");
+  }
+  if (/Cloudflare Turnstile|\u4eba\u673a\u5b89\u5168\u9a8c\u8bc1|\u4eba\u673a\u9a8c\u8bc1/i.test(raw)) {
+    return raw;
+  }
+  if (/\u56fe\u5f62\u9a8c\u8bc1\u7801/i.test(raw)) {
+    return raw;
+  }
+  if (/\u90ae\u7bb1\u9a8c\u8bc1\u7801/i.test(raw)) {
+    return raw;
   }
   if (/password too short|password_too_short|weak password/i.test(raw)) {
     return t("errors.weakPassword");
@@ -273,6 +294,9 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/self_connection_forbidden|SELF_CONNECTION_FORBIDDEN/i.test(raw)) {
     return t("kuku.selfConnectionForbiddenToast");
   }
+  if (/circular_control_forbidden|CIRCULAR_CONTROL_FORBIDDEN/i.test(raw)) {
+    return t("kuku.circularControlForbiddenToast");
+  }
   if (/cross_account_forbidden|CROSS_ACCOUNT_FORBIDDEN|cross-account control is disabled/i.test(raw)) {
     return t("kuku.crossAccountForbiddenToast");
   }
@@ -297,7 +321,7 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (raw.includes("PERM_TERMINAL_DISABLED")) {
     return t("terminal.errTerminalDisabled");
   }
-  if (raw.includes("PERM_MCP_DISABLED")) {
+  if (raw.includes("PERM_MCP_DISABLED") || /MCP_SCOPE_DENIED/i.test(raw)) {
     return t("errors.mcpDisabled");
   }
   if (raw.includes("PERM_PRIVILEGED_PORT_BLOCKED")) {
@@ -510,6 +534,13 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
 
   // 6. General Cloud API, Update, Network & Timeout Errors
+  if (
+    /INSUFFICIENT_STORAGE|no space left on device|os error 28\b|os error 112\b|storage full/i.test(
+      raw
+    )
+  ) {
+    return t("errors.insufficientStorageOta");
+  }
   if (/\bforbidden\b|\bhttp 403\b/i.test(raw)) {
     return t("errors.forbidden");
   }

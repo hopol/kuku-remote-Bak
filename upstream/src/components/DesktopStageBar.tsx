@@ -11,6 +11,13 @@ import {
   remoteApi,
 } from "../api/remote";
 import { KrSelect } from "./KrSelect";
+import { PluginSlotMount } from "../plugins/PluginSlotMount";
+import { isDesktopUnlockHostKind } from "../utils/desktopUnlock";
+import {
+  createSignalBarsStabilityState,
+  stabilizeSignalBars,
+  type SignalBarsStabilityState,
+} from "../utils/signalBarsStability";
 import { supportsCaptureExcludedPrivacyBlackout } from "../types/remote";
 import type {
   AccountSessionView,
@@ -34,10 +41,17 @@ import {
   shouldDetachDraggedTab,
 } from "../utils/stageTabDrag";
 import {
+  OPEN_NESTED_PORTAL_SELECTOR,
+  OVERLAY_BAR_MOUSE_LEAVE_DELAY_MS,
+  RADIX_PORTAL_SELECTOR,
+  shouldDismissStageOverlayOnPointerDown,
+} from "../utils/stageOverlayDismiss";
+import {
   formatRemoteHostOtaBytes,
   getRemoteHostOtaStageLabel,
   getRemoteHostOtaTierLabel,
   hasRemoteHostOtaUpdate,
+  isExpectedHandoffDisconnectError,
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
@@ -62,14 +76,17 @@ import {
   isDesktopTopBarEffectivelyPinned,
   loadStageShortcutPreferences,
   saveStageShortcutPreferences,
+  type DesktopMultiDisplayOpenMode,
   type MacModifierTarget,
   type MacWinKeymapMode,
   type PreferredVideoCodec,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type VideoDecoderMode,
   type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
 import { isLocalMacClient } from "../utils/hidKeyMap";
+import { formatRemoteComboForDisplay } from "../utils/customRemoteCombos";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
@@ -86,7 +103,7 @@ import {
 import {
   computeMatchedSecondDisplayResolution,
   shouldAutoEnableHiDpi,
-} from "./WirelessSecondDisplayModal";
+} from "../utils/secondDisplayEligibility";
 import type {
   DisplayResolutionRequestSpec,
   SavedDisplayResolutionPolicy,
@@ -190,6 +207,8 @@ export interface DesktopStageBarProps {
   preferredCodec?: PreferredVideoCodec;
   supportedCodecs?: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean };
   onChangePreferredCodec?: (codec: PreferredVideoCodec) => void;
+  videoDecoderMode?: VideoDecoderMode;
+  onChangeVideoDecoderMode?: (mode: VideoDecoderMode) => void;
   onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
   onChangeTargetFps?: (fps: number | null) => void;
   onApplyStreamQuality?: (preset: StreamQualityPreset, customMbps: number | null) => void;
@@ -232,6 +251,10 @@ export interface DesktopStageBarProps {
   activeKeymap: KeymapProfile | null;
   presets: BuiltinKeymapSummary[];
   onToggleKeymapMaster?: () => void;
+  touchKeymapEnabled?: boolean;
+  onToggleTouchKeymap?: () => void;
+  onOpenTouchKeymapEditor?: () => void;
+  onOpenTouchKeymapPlans?: () => void;
   stickyModifiers: number;
   onToggleStickyModifier?: (bit: number) => void;
   onTapVirtualHidKey?: (usage: number) => void;
@@ -264,6 +287,10 @@ export interface DesktopStageBarProps {
   onToggleBlackout?: () => void;
   lockHostOnExit: boolean;
   onToggleLockHostOnExit?: () => void;
+  autoUnlockEnabled?: boolean;
+  autoUnlockPassword?: string;
+  onChangeAutoUnlock?: (enabled: boolean, password: string) => void;
+  onTriggerAutoUnlockNow?: () => void;
   fitWindowResolution?: boolean;
   onChangeFitWindowResolution?: (enabled: boolean, restoreHostResolution?: boolean) => void;
   hiDpiOverride?: boolean;
@@ -289,6 +316,7 @@ export interface DesktopStageBarProps {
   endpointDefaultPort?: number;
   onReconnectWithEndpoint?: (deviceId: string, payload: EndpointSelectionPayload) => void;
   onAddCustomEndpoint?: (hostId: string, addr: string) => Promise<void> | void;
+  handoffHold?: { newVersion: string; reconnected: boolean } | null;
   remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
   onUpdateRemoteHostUpdateStatus?: (status: RemoteHostUpdateStatus) => void;
 }
@@ -491,6 +519,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     preferredCodec = "auto",
     supportedCodecs,
     onChangePreferredCodec,
+    videoDecoderMode = "auto",
+    onChangeVideoDecoderMode,
     onChangeQualityPreset,
     onChangeTargetFps,
     onApplyStreamQuality,
@@ -532,6 +562,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     gamepadConnected,
     activeKeymap,
     onToggleKeymapMaster,
+    touchKeymapEnabled = false,
+    onToggleTouchKeymap,
+    onOpenTouchKeymapEditor,
+    onOpenTouchKeymapPlans,
     stickyModifiers,
     onToggleStickyModifier,
     onTapVirtualHidKey,
@@ -562,6 +596,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onToggleBlackout,
     lockHostOnExit,
     onToggleLockHostOnExit,
+    autoUnlockEnabled = false,
+    autoUnlockPassword = "",
+    onChangeAutoUnlock,
+    onTriggerAutoUnlockNow,
     fitWindowResolution = false,
     onChangeFitWindowResolution,
     hiDpiOverride,
@@ -585,6 +623,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onRefreshHosts,
     onShowToast,
     onShowStageHudToast,
+    handoffHold = null,
     remoteHostUpdateStatus = null,
     onUpdateRemoteHostUpdateStatus,
   } = props;
@@ -637,6 +676,26 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   };
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
+  const observedHostOtaRef = useRef(false);
+  const handoffHoldRef = useRef(handoffHold);
+  handoffHoldRef.current = handoffHold;
+  const remoteHostUpdateStatusRef = useRef(remoteHostUpdateStatus);
+  remoteHostUpdateStatusRef.current = remoteHostUpdateStatus;
+  useEffect(() => {
+    if (openMenu !== "control") {
+      observedHostOtaRef.current = false;
+      return;
+    }
+    if (isRemoteHostOtaActive(remoteHostUpdateStatus) || triggeringHostOta || handoffHold) {
+      observedHostOtaRef.current = true;
+      return;
+    }
+    if (observedHostOtaRef.current && isRemoteHostOtaDone(remoteHostUpdateStatus)) {
+      observedHostOtaRef.current = false;
+      setOpenMenu("none");
+    }
+  }, [openMenu, remoteHostUpdateStatus, triggeringHostOta, handoffHold]);
+  const [exportingHostLogs, setExportingHostLogs] = useState(false);
   const [virtualDispBusy, setVirtualDispBusy] = useState(false);
   const [virtualKeysOpen, setVirtualKeysOpen] = useState(false);
   const [hoverTopOverlay, setHoverTopOverlay] = useState(false);
@@ -651,6 +710,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   }));
   const hoverDwellTimerRef = useRef<number>(0);
   const hoverLeaveTimerRef = useRef<number>(0);
+  const manualExpandGraceUntilRef = useRef<number>(0);
   const pullTabRef = useRef<HTMLButtonElement | null>(null);
   const fbAnchorRef = useRef<HTMLDivElement | null>(null);
   const pullDragRef = useRef<{
@@ -661,6 +721,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     startLeftPx: number;
   }>({ active: false, moved: false, pointerId: -1, startX: 0, startLeftPx: 0 });
   const rttHistoryRef = useRef<number[]>([]);
+  const signalBarsStabilityRef = useRef<SignalBarsStabilityState>(
+    createSignalBarsStabilityState()
+  );
   const [copiedTelem, setCopiedTelem] = useState(false);
   const [deviceRouteMode, setDeviceRouteMode] = useState<DeviceRouteModeOverride>(() =>
     activeHost?.host_id ? getDeviceRouteModeOverride(activeHost.host_id) : "inherit"
@@ -1321,6 +1384,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       window.clearTimeout(hoverLeaveTimerRef.current);
       hoverLeaveTimerRef.current = 0;
     }
+    manualExpandGraceUntilRef.current = 0;
   };
 
   const notifyStageHud = (msg: string, durationMs = 2200) => {
@@ -1425,21 +1489,29 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     const onPointerDown = (ev: PointerEvent) => {
       const target = ev.target as Node | null;
       if (!target) return;
-      const insideBar = Boolean(rootRef.current?.contains(target));
-      const insidePullTab = Boolean(pullTabRef.current?.contains(target));
-      const insideFb = Boolean(fbAnchorRef.current?.contains(target));
-      const insideSelectMenu = target instanceof Element && Boolean(target.closest(".kr-select-menu"));
-      if (!insideBar && !insidePullTab && !insideFb && !insideSelectMenu) {
+      const shouldDismiss = shouldDismissStageOverlayOnPointerDown({
+        insideBar: Boolean(rootRef.current?.contains(target)),
+        insidePullTab: Boolean(pullTabRef.current?.contains(target)),
+        insideFb: Boolean(fbAnchorRef.current?.contains(target)),
+        insideSelectMenu: target instanceof Element && Boolean(target.closest(".kr-select-menu")),
+        insideRadixPortal: target instanceof Element && Boolean(target.closest(RADIX_PORTAL_SELECTOR)),
+        hasOpenNestedPortal: Boolean(document.querySelector(OPEN_NESTED_PORTAL_SELECTOR)),
+      });
+      if (shouldDismiss) {
         if (openMenu !== "none") {
           setOpenMenu("none");
         }
         if (isOverlayMode) {
+          manualExpandGraceUntilRef.current = 0;
           setHoverTopOverlay(false);
         }
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape" && !relativeMouseLocked && openMenu !== "none") {
+        if (document.querySelector(OPEN_NESTED_PORTAL_SELECTOR)) {
+          return;
+        }
         setOpenMenu("none");
       }
     };
@@ -1528,17 +1600,20 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       : effRtt;
   const maxRtt = rttSamples.reduce((m, v) => (v > m ? v : m), effRtt);
   // Decoupled link health indicator: artificial auto-equilibrium tiers on a healthy relay no longer force red bars.
-  const signalBars: 1 | 2 | 3 =
-    !activeHost?.connected ||
-    streamStale ||
-    effRtt > 150 ||
-    (autoEquilibriumTier >= 4 && (effRtt > 90 || pipelineDiag?.sessionState === "degraded"))
-      ? 1
-      : effRtt >= 65 ||
-        (autoEquilibriumTier >= 3 && pipelineDiag?.sessionState === "degraded") ||
-        pipelineDiag?.sessionState === "degraded"
-      ? 2
-      : 3;
+  const stabilizedSignal = stabilizeSignalBars({
+    state: signalBarsStabilityRef.current,
+    input: {
+      connected: Boolean(activeHost?.connected),
+      streamStale,
+      effRttMs: effRtt,
+      autoEquilibriumTier,
+      sessionState: pipelineDiag?.sessionState,
+    },
+    nowMs: typeof performance !== "undefined" ? performance.now() : Date.now(),
+    sessionKey: activeHost?.host_id ?? "",
+  });
+  signalBarsStabilityRef.current = stabilizedSignal.nextState;
+  const signalBars = stabilizedSignal.bars;
   const signalColor =
     signalBars === 1 ? "#E63E2A" : signalBars === 2 ? "#D97706" : "#33DD36";
 
@@ -1871,7 +1946,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               if (!pullDragRef.current.active) {
                 setHoverTopOverlay(true);
               }
-            }, 250);
+            }, 850);
           }}
           onPointerLeave={() => {
             if (hoverDwellTimerRef.current) {
@@ -1930,6 +2005,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               setStagePrefs(saved);
             } else {
               clearHoverTimers();
+              manualExpandGraceUntilRef.current = Date.now() + 1800;
               setHoverTopOverlay(true);
             }
           }}
@@ -1997,10 +2073,18 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
             if (hoverLeaveTimerRef.current) {
               window.clearTimeout(hoverLeaveTimerRef.current);
             }
+            const leaveDelayMs = Math.max(
+              OVERLAY_BAR_MOUSE_LEAVE_DELAY_MS,
+              manualExpandGraceUntilRef.current - Date.now()
+            );
             hoverLeaveTimerRef.current = window.setTimeout(() => {
               hoverLeaveTimerRef.current = 0;
+              if (document.querySelector(OPEN_NESTED_PORTAL_SELECTOR)) {
+                return;
+              }
+              manualExpandGraceUntilRef.current = 0;
               setHoverTopOverlay(false);
-            }, 180);
+            }, leaveDelayMs);
           }
         }}
       >
@@ -2734,25 +2818,123 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           size="sm"
                           type="button"
                           className="kr-btn"
-                          style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginTop: 3 }}
+                          style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginTop: 3, gap: 6 }}
                           onClick={() => {
                             setOpenMenu("none");
                             onOpenAllDisplaysInTabs?.(activeHost, individualHostMonitors);
                           }}
                         >
                           <span>{t("stage.openAllDisplaysInTabsBtn")}</span>
+                          {stagePrefs.desktopMultiDisplayOpenMode === "all_tabs" && (
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 600,
+                                padding: "1px 5px",
+                                borderRadius: 999,
+                                background: "color-mix(in srgb, var(--primary) 14%, transparent)",
+                                color: "var(--foreground)",
+                              }}
+                            >
+                              ✓ {t("stage.multiDisplayDefaultSavedBadge")}
+                            </span>
+                          )}
                         </Button>
                       )}
                     {canOpenMultiDisplayWindows && (
                       <Button variant="default" size="sm"
                         type="button"
                         className="kr-btn primary"
-                        style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginTop: 3 }}
+                        style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginTop: 3, gap: 6 }}
                         onClick={handleOpenAllDisplaysInSeparateWindows}
                       >
                         <span>{t("stage.openAllDisplaysMultiWindowBtn")}</span>
+                        {stagePrefs.desktopMultiDisplayOpenMode === "separate_windows" && (
+                          <span
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 600,
+                              padding: "1px 5px",
+                              borderRadius: 999,
+                                background: "color-mix(in srgb, var(--primary-foreground) 18%, transparent)",
+                                color: "var(--primary-foreground)",
+                            }}
+                          >
+                            ✓ {t("stage.multiDisplayDefaultSavedBadge")}
+                          </span>
+                        )}
                       </Button>
                     )}
+                    {singleWindowMode &&
+                      !isDedicatedSlotWindow &&
+                      activeHost &&
+                      individualHostMonitors.length > 1 && (
+                        <div
+                          style={{
+                            marginTop: 5,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                          }}
+                        >
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--muted-foreground)",
+                              paddingInline: 2,
+                            }}
+                          >
+                            {t("stage.multiDisplayDefaultLabel")}
+                          </div>
+                          <div
+                            className="kr-pro-seg-row"
+                            role="group"
+                            aria-label={t("stage.multiDisplayDefaultLabel")}
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                              gap: 3,
+                            }}
+                          >
+                            {(
+                              [
+                                { mode: "single", label: t("stage.multiDisplayDefaultSingle") },
+                                { mode: "all_tabs", label: t("stage.multiDisplayDefaultAllTabs") },
+                                {
+                                  mode: "separate_windows",
+                                  label: t("stage.multiDisplayDefaultSeparateWindows"),
+                                },
+                              ] as Array<{ mode: DesktopMultiDisplayOpenMode; label: string }>
+                            ).map((opt) => {
+                              const active =
+                                (stagePrefs.desktopMultiDisplayOpenMode ?? "single") === opt.mode;
+                              return (
+                                <button
+                                  key={opt.mode}
+                                  type="button"
+                                  aria-pressed={active}
+                                  className={`kr-pro-seg-btn${active ? " active" : ""}`}
+                                  style={{ fontSize: 11, padding: "4px 4px", lineHeight: 1.2, whiteSpace: "normal" }}
+                                  onClick={() => {
+                                    const saved = saveStageShortcutPreferences({
+                                      desktopMultiDisplayOpenMode: opt.mode,
+                                    });
+                                    setStagePrefs(saved);
+                                    if (opt.mode === "all_tabs") {
+                                      setOpenMenu("none");
+                                      onOpenAllDisplaysInTabs?.(activeHost, individualHostMonitors);
+                                    } else if (opt.mode === "separate_windows") {
+                                      handleOpenAllDisplaysInSeparateWindows();
+                                    }
+                                  }}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     {isDesktopTarget &&
                       activeHost &&
                       activeTarget?.capabilities.desktop?.supports_virtual_display !== false && (
@@ -2998,7 +3180,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 </Button>
 
                 {openMenu === "signal" && (
-                  <div className="kr-pro-popover" style={{ left: 0, top: 34, width: 320 }}>
+                  <div
+                    className="kr-pro-popover"
+                    onWheel={(e) => e.stopPropagation()}
+                    onTouchMove={(e) => e.stopPropagation()}
+                    style={{ left: 0, top: 34, width: 320 }}
+                  >
                     <div
                       style={{
                         display: "flex",
@@ -3176,14 +3363,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 className="h-7 px-2 text-xs"
                                 aria-pressed={active}
                                 onClick={() => {
-                                  setDeviceRouteModeOverride(activeHost.host_id, opt.mode);
-                                  setDeviceRouteMode(opt.mode);
-                                  if (opt.mode === "force_relay") {
-                                    setPreferredEndpoint(null);
-                                  }
                                   if (onReconnectWithRouteMode) {
                                     onReconnectWithRouteMode(activeHost.host_id, opt.mode);
                                   } else {
+                                    setDeviceRouteModeOverride(activeHost.host_id, opt.mode);
+                                    setDeviceRouteMode(opt.mode);
+                                    if (opt.mode === "force_relay") {
+                                      setPreferredEndpoint(null);
+                                    }
                                     onShowToast?.(t("bento.routeModeSavedReconnectToast"));
                                   }
                                 }}
@@ -3221,25 +3408,26 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                   : undefined
                               }
                               onSelect={(payload) => {
-                                if (payload.forceRelay) {
-                                  setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
-                                  setDeviceRouteMode("force_relay");
-                                  setPreferredEndpoint(null);
-                                } else {
-                                  setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
-                                  setPreferredEndpoint(payload.addr);
-                                  if (deviceRouteMode === "force_relay") {
-                                    setDeviceRouteMode("inherit");
-                                  }
-                                }
                                 if (onReconnectWithEndpoint) {
                                   onReconnectWithEndpoint(activeHost.host_id, {
                                     ...payload,
                                     persist: true,
                                   });
                                 } else {
+                                  if (payload.forceRelay) {
+                                    setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
+                                    setDeviceRouteMode("force_relay");
+                                    setPreferredEndpoint(null);
+                                  } else {
+                                    setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
+                                    setPreferredEndpoint(payload.addr);
+                                    if (deviceRouteMode === "force_relay") {
+                                      setDeviceRouteMode("inherit");
+                                    }
+                                  }
                                   onShowToast?.(t("bento.routeModeSavedReconnectToast"));
                                 }
+                                setOpenMenu("none");
                               }}
                             />
                           </div>
@@ -3918,7 +4106,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               {onToggleOneToOneFullscreen && (
                 <Button variant="ghost" size="xs"
                   type="button"
-                  className={`kr-pro-badge-pill kr-pro-compact-hide${isOneToOneFullscreen ? " accent" : ""}`}
+                  className={`kr-pro-badge-pill${isOneToOneFullscreen ? " accent" : ""}`}
                   title={
                     isOneToOneFullscreen
                       ? t("stage.exitOneToOneFullscreenTitle")
@@ -3948,6 +4136,61 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 </Button>
               )}
 
+              {(() => {
+                const rotDeg = normalizeStageRotationDeg(cssRotated90);
+                const displayDeg = rotDeg === -90 ? 270 : rotDeg;
+                const supportsVmLifecycle = Boolean(
+                  activeTarget?.capabilities.android?.supports_vm_lifecycle
+                );
+                const useLocalRotate = Boolean(
+                  onToggleRotateScreen && (isDesktopTarget || !supportsVmLifecycle)
+                );
+                if (!useLocalRotate && !supportsVmLifecycle) return null;
+                const isDisabled = !useLocalRotate && (!isTargetRunning || viewOnlyMode);
+                const rotTitle =
+                  displayDeg !== 0
+                    ? t("stage.proRotateScreenAngle", { deg: displayDeg })
+                    : useLocalRotate
+                    ? t("stage.proRotateScreen")
+                    : t("stage.proRotate90");
+                return (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    type="button"
+                    disabled={isDisabled}
+                    className={`kr-pro-badge-pill kr-pro-rotate-pill${rotDeg !== 0 ? " accent" : ""}`}
+                    title={rotTitle}
+                    aria-label={rotTitle}
+                    aria-pressed={rotDeg !== 0}
+                    onClick={() => {
+                      if (useLocalRotate && onToggleRotateScreen) {
+                        onToggleRotateScreen();
+                      } else {
+                        onSendNav("rotate");
+                      }
+                    }}
+                  >
+                    <svg
+                      width="12"
+                      height="12"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.1"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M21 12a9 9 0 1 1-3-6.7" />
+                      <polyline points="21 3 21 9 15 9" />
+                    </svg>
+                    {displayDeg !== 0 && (
+                      <span className="kr-rotate-angle-badge">{displayDeg}°</span>
+                    )}
+                  </Button>
+                );
+              })()}
+
               {onOpenPortMapping && (
                 <Button variant="ghost" size="xs"
                   type="button"
@@ -3973,6 +4216,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   )}
                 </Button>
               )}
+              <PluginSlotMount
+                slotId="stage.toolbar"
+                variant="stage-bar"
+                t={t}
+                platform={isWebControllerRuntime() ? "web" : "desktop"}
+                connected={Boolean(activeHost?.connected)}
+                hostId={activeHost?.host_id ?? null}
+                deviceId={activeTarget?.id ?? null}
+                hostOs={activeHost?.host_platform ?? null}
+              />
 
               <Button variant="ghost" size="icon-xs"
                 type="button"
@@ -4321,6 +4574,43 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       );
                     })()}
+
+                    {onChangeVideoDecoderMode && (
+                      <div className="kr-pro-inline-col" style={{ gap: 4 }}>
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            color: "var(--text-muted)",
+                            lineHeight: 1.35,
+                          }}
+                        >
+                          {t("stage.videoDecoderLabel")}
+                        </span>
+                        <div className="kr-pro-seg-row" style={{ flexWrap: "wrap" }}>
+                          {(
+                            [
+                              { value: "auto", label: t("stage.videoDecoderAutoShort") },
+                              { value: "hardware", label: t("stage.videoDecoderHardwareShort") },
+                              { value: "software", label: t("stage.videoDecoderSoftwareShort") },
+                            ] as Array<{ value: VideoDecoderMode; label: string }>
+                          ).map((opt) => (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              key={opt.value}
+                              type="button"
+                              disabled={!isTargetRunning}
+                              aria-pressed={videoDecoderMode === opt.value}
+                              title={t("stage.videoDecoderHint")}
+                              className={`kr-pro-seg-btn${videoDecoderMode === opt.value ? " active" : ""}`}
+                              onClick={() => onChangeVideoDecoderMode(opt.value)}
+                            >
+                              {opt.label}
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     {isDesktopTarget &&
                       activeTarget &&
@@ -4811,6 +5101,42 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       );
                     })()}
+                    {(() => {
+                      const rotDeg = normalizeStageRotationDeg(cssRotated90);
+                      const displayDeg = rotDeg === -90 ? 270 : rotDeg;
+                      const supportsVmLifecycle = Boolean(
+                        activeTarget?.capabilities.android?.supports_vm_lifecycle
+                      );
+                      const useLocalRotate = Boolean(
+                        onToggleRotateScreen && (isDesktopTarget || !supportsVmLifecycle)
+                      );
+                      if (!useLocalRotate && !supportsVmLifecycle) return null;
+                      return (
+                        <div className="kr-pro-inline-row">
+                          <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                            {t("stage.proRotateScreen")}
+                          </span>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            type="button"
+                            disabled={!useLocalRotate && (!isTargetRunning || viewOnlyMode)}
+                            className={`kr-pro-mini-toggle${rotDeg !== 0 ? " active" : ""}`}
+                            onClick={() => {
+                              if (useLocalRotate && onToggleRotateScreen) {
+                                onToggleRotateScreen();
+                              } else {
+                                onSendNav("rotate");
+                              }
+                            }}
+                          >
+                            {useLocalRotate
+                              ? t("stage.proRotateScreenAngle", { deg: displayDeg })
+                              : t("stage.proRotate90")}
+                          </Button>
+                        </div>
+                      );
+                    })()}
                   </TabsContent>
 
                   {/* 2. Pointer & Input Mode */}
@@ -5203,6 +5529,43 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         )
                       )}
 
+                      {onToggleTouchKeymap && (
+                        <>
+                          <Button variant="ghost" size="xs"
+                            type="button"
+                            className={`kr-pro-tile-btn${touchKeymapEnabled ? " active" : ""}`}
+                            title={t("touchKeymap.titleDesc")}
+                            onClick={onToggleTouchKeymap}
+                          >
+                            {t("touchKeymap.title")}
+                          </Button>
+                          {onOpenTouchKeymapEditor && (
+                            <Button variant="ghost" size="xs"
+                              type="button"
+                              className="kr-pro-tile-btn"
+                              onClick={() => {
+                                setOpenMenu("none");
+                                onOpenTouchKeymapEditor();
+                              }}
+                            >
+                              {t("touchKeymap.editLayout")}
+                            </Button>
+                          )}
+                          {onOpenTouchKeymapPlans && (
+                            <Button variant="ghost" size="xs"
+                              type="button"
+                              className="kr-pro-tile-btn"
+                              onClick={() => {
+                                setOpenMenu("none");
+                                onOpenTouchKeymapPlans();
+                              }}
+                            >
+                              {t("touchKeymap.plansAndShare")}
+                            </Button>
+                          )}
+                        </>
+                      )}
+
                       {isDesktopTarget && onToggleCaptureSystemShortcuts && (
                         <Button variant="ghost" size="xs"
                           type="button"
@@ -5241,19 +5604,26 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       {(() => {
                         const rotDeg = normalizeStageRotationDeg(cssRotated90);
                         const displayDeg = rotDeg === -90 ? 270 : rotDeg;
+                        const supportsVmLifecycle = Boolean(
+                          activeTarget?.capabilities.android?.supports_vm_lifecycle
+                        );
+                        const useLocalRotate = Boolean(
+                          onToggleRotateScreen && (isDesktopTarget || !supportsVmLifecycle)
+                        );
                         return (
                           <Button variant="ghost" size="xs"
                             type="button"
                             className={`kr-pro-tile-btn${rotDeg !== 0 ? " active" : ""}`}
+                            disabled={!useLocalRotate && (!isTargetRunning || viewOnlyMode)}
                             onClick={() => {
-                              if (isDesktopTarget && onToggleRotateScreen) {
+                              if (useLocalRotate && onToggleRotateScreen) {
                                 onToggleRotateScreen();
                               } else {
                                 onSendNav("rotate");
                               }
                             }}
                           >
-                            {isDesktopTarget && onToggleRotateScreen
+                            {useLocalRotate
                               ? t("stage.proRotateScreenAngle", { deg: displayDeg })
                               : t("stage.proRotate90")}
                           </Button>
@@ -5408,6 +5778,39 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </Button>
                         </div>
 
+                        {stagePrefs.customRemoteCombos.length > 0 && (
+                          <div className="kr-pro-custom-combo-section">
+                            <div className="kr-pro-custom-combo-head">
+                              {t("kuku.customCombosSectionTitle")}
+                            </div>
+                            <div className="kr-pro-custom-combo-row">
+                              {stagePrefs.customRemoteCombos.map((item) => {
+                                const formattedCombo = formatRemoteComboForDisplay(
+                                  item.combo,
+                                  isMacTarget
+                                );
+                                const chipLabel = (item.label || formattedCombo).trim();
+                                return (
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    key={item.id}
+                                    type="button"
+                                    className="kr-pro-chip-btn kr-pro-custom-combo-chip"
+                                    title={formattedCombo}
+                                    onClick={() => {
+                                      onSendKeyCombo?.(item.combo);
+                                      setOpenMenu("none");
+                                    }}
+                                  >
+                                    {chipLabel}
+                                  </Button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
                         {virtualKeysOpen && (
                           <div className="kr-pro-vkeys-wrap">
                             {onToggleStickyModifier &&
@@ -5554,6 +5957,17 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           {portMappingActiveCount > 0 ? ` (${portMappingActiveCount})` : ""}
                         </Button>
                       )}
+                      <PluginSlotMount
+                        slotId="stage.toolbar"
+                        variant="stage-grid"
+                        t={t}
+                        platform={isWebControllerRuntime() ? "web" : "desktop"}
+                        connected={Boolean(activeHost?.connected)}
+                        hostId={activeHost?.host_id ?? null}
+                        deviceId={activeTarget?.id ?? null}
+                        hostOs={activeHost?.host_platform ?? null}
+                        onAfterAction={() => setOpenMenu("none")}
+                      />
                       <Button variant="outline" size="xs"
                         type="button"
                         className="kr-pro-chip-btn"
@@ -5727,9 +6141,53 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </div>
                     )}
 
+                    {!isWebRuntime &&
+                      isDesktopUnlockHostKind(activeTarget?.capabilities.node_kind) &&
+                      onChangeAutoUnlock && (
+                        <div className="mt-2 flex flex-col gap-1.5 rounded-lg border border-border/60 bg-background/40 p-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-medium text-foreground">
+                              {t("kuku.secAutoUnlockTitle")}
+                            </span>
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              type="button"
+                              className={`kr-pro-chip-btn${autoUnlockEnabled ? " active" : ""}`}
+                              onClick={() => onChangeAutoUnlock(!autoUnlockEnabled, autoUnlockPassword)}
+                            >
+                              {autoUnlockEnabled ? t("kuku.secAutoUnlockOn") : t("kuku.secAutoUnlockOff")}
+                            </Button>
+                          </div>
+                          {autoUnlockEnabled && (
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                type="password"
+                                className="h-7 flex-1 text-[11px]"
+                                value={autoUnlockPassword}
+                                onChange={(e) => onChangeAutoUnlock(true, e.target.value)}
+                                placeholder={t("kuku.secAutoUnlockPh")}
+                              />
+                              {onTriggerAutoUnlockNow && (
+                                <Button
+                                  variant="default"
+                                  size="xs"
+                                  type="button"
+                                  className="h-7 shrink-0 px-2 text-[11px]"
+                                  disabled={!autoUnlockPassword}
+                                  onClick={() => onTriggerAutoUnlockNow()}
+                                >
+                                  {t("kuku.secUnlockNowBtn")}
+                                </Button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                     {activeHost.supports_remote_ota && (() => {
                       const hostSt = remoteHostUpdateStatus;
-                      const hostCurVer = hostSt?.current_version || activeHost.host_app_version || "";
+                      const hostCurVer = activeHost.host_app_version || hostSt?.current_version || "";
                       const otaActive = isRemoteHostOtaActive(hostSt) || triggeringHostOta;
                       const otaDone = isRemoteHostOtaDone(hostSt);
                       const otaError = isRemoteHostOtaError(hostSt);
@@ -5948,6 +6406,33 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                       onUpdateRemoteHostUpdateStatus?.(st);
                                     })
                                     .catch((err) => {
+                                      const effMode =
+                                        remoteHostUpdateStatusRef.current?.update_mode ??
+                                        hostSt?.update_mode;
+                                      const isCoreRestart =
+                                        Boolean(handoffHoldRef.current) ||
+                                        remoteHostUpdateStatusRef.current?.stage === "handoff_ready" ||
+                                        ((effMode === "core_silent" ||
+                                          effMode === "full_installer") &&
+                                          isExpectedHandoffDisconnectError(err));
+                                      if (isCoreRestart) {
+                                        observedHostOtaRef.current = true;
+                                        onUpdateRemoteHostUpdateStatus?.({
+                                          host_id: activeHost.host_id,
+                                          current_version: hostCurVer,
+                                          latest_version:
+                                            handoffHoldRef.current?.newVersion ||
+                                            hostSt?.latest_version ||
+                                            null,
+                                          update_mode: effMode ?? "core_silent",
+                                          stage: "handoff_ready",
+                                          percent: 100,
+                                          file_size_bytes: hostSt?.file_size_bytes ?? 0,
+                                          changelog: hostSt?.changelog ?? null,
+                                          detail: "",
+                                        });
+                                        return;
+                                      }
                                       const msg = localizeRemoteError(err, t);
                                       onUpdateRemoteHostUpdateStatus?.({
                                         host_id: activeHost.host_id,
@@ -5972,6 +6457,54 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       );
                     })()}
+
+                    {activeHost?.connected && (
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 9,
+                          background: "rgba(255, 255, 255, 0.04)",
+                          border: "1px solid var(--border-subtle)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                        }}
+                      >
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          type="button"
+                          className="kr-btn"
+                          style={{
+                            width: "100%",
+                            height: 26,
+                            minHeight: 26,
+                            fontSize: 11,
+                            padding: "0 8px",
+                          }}
+                          disabled={exportingHostLogs}
+                          onClick={() => {
+                            if (exportingHostLogs || !activeHost?.host_id) return;
+                            setExportingHostLogs(true);
+                            void remoteApi
+                              .exportRemoteHostDiagnosticLogsZip(activeHost.host_id, true)
+                              .then((res) => {
+                                onShowToast?.(
+                                  t("stage.exportHostDiagLogsSavedToast", {
+                                    path: res.zip_path || res.file_name,
+                                  })
+                                );
+                              })
+                              .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+                              .finally(() => setExportingHostLogs(false));
+                          }}
+                        >
+                          {exportingHostLogs
+                            ? t("stage.exportHostDiagLogsBusy")
+                            : t("stage.exportHostDiagLogsBtn")}
+                        </Button>
+                      </div>
+                    )}
                   </TabsContent>
                   {onDisconnectSession && (
                     <Button variant="destructive" size="xs"

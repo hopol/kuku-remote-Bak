@@ -19,6 +19,8 @@ pub mod autostart;
 pub mod cloud_account;
 pub mod desktop_host;
 pub mod frame_ws;
+pub mod keep_awake;
+pub use keep_awake::KeepAwakeStatus;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux;
 pub mod linux_service;
@@ -29,6 +31,7 @@ pub mod ota_rollback;
 pub mod ota_updater;
 pub mod pin_vault;
 pub mod piv_auth;
+pub mod plugin_host;
 pub mod port_mapping;
 #[cfg(feature = "cloud")]
 pub mod qr_login;
@@ -67,6 +70,7 @@ pub fn set_clipboard_file_sync_enabled(enabled: bool) {
 /// Registers the host application's Tokio runtime handle (Tauri async runtime or `cpui` runtime)
 /// so synchronous or main-thread callbacks in `kuku-remote-backend` can spawn async tasks safely.
 pub fn register_runtime_handle(handle: tokio::runtime::Handle) {
+    kuku_remote::register_runtime_handle(handle.clone());
     let _ = GLOBAL_BACKEND_RT_HANDLE.set(handle);
 }
 
@@ -83,6 +87,7 @@ pub fn runtime_handle() -> tokio::runtime::Handle {
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
+                .thread_stack_size(8 * 1024 * 1024)
                 .thread_name("kuku-backend-rt")
                 .enable_all()
                 .build()
@@ -286,6 +291,8 @@ pub struct PendingControlApprovalView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveControllerSessionView {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_device_id: Option<String>,
     pub client_name: String,
     pub client_platform: String,
     pub peer_addr: String,
@@ -465,6 +472,8 @@ pub struct AgentHostStatusView {
     pub require_totp_for_trusted: bool,
     #[serde(default)]
     pub require_totp_even_with_piv: bool,
+    #[serde(default)]
+    pub require_totp_for_same_account: bool,
     #[serde(default = "ui_pref_default_true")]
     pub allow_host_hybrid_gfx: bool,
 }
@@ -477,6 +486,8 @@ pub struct HostTotpStatusView {
     pub recovery_codes_remaining: usize,
     pub require_totp_for_trusted: bool,
     pub require_totp_even_with_piv: bool,
+    #[serde(default)]
+    pub require_totp_for_same_account: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -581,6 +592,15 @@ pub struct StageTabDropProbeResult {
     pub target_window_title: Option<String>,
     pub insert_index: Option<usize>,
     pub can_detach: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct StageWindowViewportRect {
+    pub left_css: f64,
+    pub top_css: f64,
+    pub width_css: f64,
+    pub height_css: f64,
+    pub css_rot_deg: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -746,6 +766,7 @@ pub struct RemoteAppState {
     pub self_hosted_relays: RwLock<Vec<kuku_proto::SelfHostedRelayNode>>,
     pub network_proxy: RwLock<kuku_remote::system_proxy::NetworkProxySettings>,
     pub ui_preferences: RwLock<UiPreferencesView>,
+    pub stage_window_viewports: RwLock<HashMap<String, StageWindowViewportRect>>,
     pub pending_launch: Mutex<Option<RemoteAppLaunchUri>>,
     pub pending_packages: Mutex<Vec<String>>,
     pub mobile_host_antifraud_challenge: Mutex<Option<MobileHostAntiFraudChallengeState>>,
@@ -1225,6 +1246,68 @@ impl RemoteAppState {
         if let Ok(mut map) = self.handoff_grace.lock() {
             map.clear();
         }
+    }
+
+    /// Periodic 7×24h hygiene pass evicting expired transient entries, disconnecting stale
+    /// handoff clients, pruning uncontended connect locks, and capping backoff/cache maps.
+    pub fn sweep_expired_transient_maps(&self) {
+        let now_ms = now_epoch_ms();
+        let now_inst = std::time::Instant::now();
+
+        let mut evicted_clients: Vec<Arc<KrpRemoteClient>> = Vec::new();
+        if let Ok(mut map) = self.handoff_grace.lock() {
+            map.retain(|_, entry| {
+                if entry.expires_at_ms > now_ms {
+                    true
+                } else {
+                    if let Some(prev) = entry.prev_client.take() {
+                        evicted_clients.push(prev);
+                    }
+                    false
+                }
+            });
+        }
+        for prev in evicted_clients {
+            prev.disconnect();
+        }
+
+        if let Ok(mut locks) = self.connect_locks.lock() {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+
+        if let Ok(mut backoff) = self.silent_upgrade_backoff.lock() {
+            let max_age = std::time::Duration::from_secs(30 * 60);
+            backoff.retain(|_, st| {
+                let last_touch = st
+                    .last_udp_rebind_at
+                    .map(|t| t.max(st.next_allowed_at))
+                    .unwrap_or(st.next_allowed_at);
+                now_inst.saturating_duration_since(last_touch) < max_age
+                    || st.next_allowed_at > now_inst
+            });
+            const MAX_BACKOFF_ENTRIES: usize = 256;
+            if backoff.len() > MAX_BACKOFF_ENTRIES {
+                let mut by_age: Vec<(String, std::time::Instant)> = backoff
+                    .iter()
+                    .map(|(k, st)| (k.clone(), st.last_udp_rebind_at.unwrap_or(st.next_allowed_at)))
+                    .collect();
+                by_age.sort_by_key(|(_, ts)| *ts);
+                let drop_n = backoff.len() - MAX_BACKOFF_ENTRIES;
+                for (k, _) in by_age.into_iter().take(drop_n) {
+                    backoff.remove(&k);
+                }
+            }
+        }
+
+        if let Ok(mut kicked) = self.recently_kicked_hosts.lock() {
+            kicked.retain(|_, (ts, _)| now_inst.saturating_duration_since(*ts).as_millis() < 6_000);
+        }
+
+        if let Ok(mut staged) = self.pending_auth_sealed_pins.lock() {
+            staged.retain(|_, (_, expires)| *expires > now_ms);
+        }
+
+        self.port_mapping.sweep_stale_caches();
     }
 
     pub fn record_recently_kicked_host(&self, host_id: &str, reason: &str) {
@@ -2091,6 +2174,7 @@ impl RemoteAppState {
                 load_or_init_device_pubkey_hex(&data_dir),
             )
         };
+        kuku_remote::client::init_global_controller_device_id(&device_id);
         let bookmarks = if portable_mode || piv_locked_boot {
             Vec::new()
         } else {
@@ -2236,7 +2320,26 @@ impl RemoteAppState {
             #[cfg(feature = "role-agent")]
             &agent_backend,
         );
-        let clients = Arc::new(Mutex::new(HashMap::new()));
+        let clients: Arc<Mutex<HashMap<String, Arc<kuku_remote::KrpRemoteClient>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        #[cfg(feature = "role-agent")]
+        {
+            let clients_weak = Arc::downgrade(&clients);
+            agent_backend.set_active_outbound_client_checker(Arc::new(move |target_id: &str| {
+                let clean = target_id.trim();
+                if clean.is_empty() {
+                    return false;
+                }
+                let Some(clients_arc) = clients_weak.upgrade() else {
+                    return false;
+                };
+                let Ok(map) = clients_arc.lock() else {
+                    return false;
+                };
+                map.values()
+                    .any(|c| c.is_connected() && c.host_id.eq_ignore_ascii_case(clean))
+            }));
+        }
         let port_mapping = Arc::new(port_mapping::PortMappingCoordinator::load_with_clients(
             &data_dir,
             Some(Arc::clone(&clients)),
@@ -2278,6 +2381,7 @@ impl RemoteAppState {
             self_hosted_relays: RwLock::new(self_hosted_relays),
             network_proxy: RwLock::new(boot_proxy_settings),
             ui_preferences: RwLock::new(ui_prefs_boot),
+            stage_window_viewports: RwLock::new(HashMap::new()),
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
             mobile_host_antifraud_challenge: Mutex::new(None),
@@ -2495,6 +2599,15 @@ pub fn load_account(data_dir: &Path) -> AccountSessionView {
 
 pub fn save_account(data_dir: &Path, acc: &AccountSessionView) {
     cloud_account::save_persisted_account(data_dir, acc);
+    #[cfg(target_os = "windows")]
+    if acc.signed_in && !desktop_host::is_process_elevated() {
+        let dir = data_dir.to_path_buf();
+        let _ = std::thread::Builder::new()
+            .name("kuku-win-svc-sync-acct".into())
+            .spawn(move || {
+                let _ = win_service::request_sync_user_host_profile_via_service(&dir);
+            });
+    }
 }
 
 fn ui_pref_default_true() -> bool {
@@ -2589,6 +2702,34 @@ pub struct UiPreferencesView {
     pub experimental_hybrid_gfx: bool,
     #[serde(default = "ui_pref_default_hybrid_max_patch_kbps")]
     pub hybrid_gfx_max_patch_kbps: u32,
+    #[serde(default = "ui_pref_default_update_channel")]
+    pub update_channel: String,
+    #[serde(default = "ui_pref_default_update_prompt_mode")]
+    pub update_prompt_mode: String,
+    #[serde(default)]
+    pub auto_update_enabled: bool,
+}
+
+fn ui_pref_default_update_channel() -> String {
+    "stable".to_owned()
+}
+
+fn ui_pref_default_update_prompt_mode() -> String {
+    "normal".to_owned()
+}
+
+pub fn sanitize_update_channel(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dev" | "develop" | "canary" => "dev".to_owned(),
+        _ => "stable".to_owned(),
+    }
+}
+
+pub fn sanitize_update_prompt_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "quiet" | "silent" | "badge_only" => "quiet".to_owned(),
+        _ => "normal".to_owned(),
+    }
 }
 
 impl Default for UiPreferencesView {
@@ -2618,6 +2759,9 @@ impl Default for UiPreferencesView {
             clipboard_file_sync_enabled: false,
             experimental_hybrid_gfx: false,
             hybrid_gfx_max_patch_kbps: DEFAULT_HYBRID_GFX_MAX_PATCH_KBPS,
+            update_channel: ui_pref_default_update_channel(),
+            update_prompt_mode: ui_pref_default_update_prompt_mode(),
+            auto_update_enabled: false,
         }
     }
 }
@@ -2648,6 +2792,9 @@ pub struct UiPreferencesPatch<'a> {
     pub clipboard_file_sync_enabled: Option<bool>,
     pub experimental_hybrid_gfx: Option<bool>,
     pub hybrid_gfx_max_patch_kbps: Option<u32>,
+    pub update_channel: Option<&'a str>,
+    pub update_prompt_mode: Option<&'a str>,
+    pub auto_update_enabled: Option<bool>,
 }
 
 pub fn sanitize_pref_token(raw: &str) -> Option<String> {
@@ -2868,6 +3015,12 @@ pub fn apply_prefs_v2_to_ui_prefs(
     {
         prefs.hybrid_gfx_max_patch_kbps = sanitize_hybrid_max_patch_kbps(v.min(u32::MAX as u64) as u32);
     }
+    if let Some(v) = f
+        .get("auto_update_enabled")
+        .and_then(|x| x.value.as_bool())
+    {
+        prefs.auto_update_enabled = v;
+    }
     apply_ui_preferences_runtime(prefs);
 }
 
@@ -2966,6 +3119,15 @@ pub fn apply_ui_preferences_patch(
     }
     if let Some(max_kbps) = patch.hybrid_gfx_max_patch_kbps {
         prefs.hybrid_gfx_max_patch_kbps = sanitize_hybrid_max_patch_kbps(max_kbps);
+    }
+    if let Some(ch) = patch.update_channel {
+        prefs.update_channel = sanitize_update_channel(ch);
+    }
+    if let Some(pm) = patch.update_prompt_mode {
+        prefs.update_prompt_mode = sanitize_update_prompt_mode(pm);
+    }
+    if let Some(auto_upd) = patch.auto_update_enabled {
+        prefs.auto_update_enabled = auto_upd;
     }
     apply_ui_preferences_runtime(prefs);
 }

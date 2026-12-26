@@ -1,8 +1,11 @@
 package com.kukuvm.remote
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.ContentObserver
 import android.graphics.Color
@@ -10,16 +13,22 @@ import android.graphics.Rect
 import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.util.DisplayMetrics
 import android.view.HapticFeedbackConstants
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsAnimationCompat
@@ -225,6 +234,9 @@ object KukuWindowInsetsBridge {
     private var lastObservedDisplayRotation: Int = -1
 
     @Volatile
+    private var lastIsNaturalLandscape: Boolean = false
+
+    @Volatile
     private var orientationGeneration: Int = 0
 
     private var orientationEventListener: OrientationEventListener? = null
@@ -254,20 +266,75 @@ object KukuWindowInsetsBridge {
         }.getOrDefault(false)
     }
 
+    private fun isNaturalLandscape(activity: Activity): Boolean {
+        val rot = getDisplayRotationCompat(activity)
+        var width = 0
+        var height = 0
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = activity.windowManager.maximumWindowMetrics.bounds
+                width = bounds.width()
+                height = bounds.height()
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                activity.windowManager.defaultDisplay?.getRealMetrics(dm)
+                width = dm.widthPixels
+                height = dm.heightPixels
+            }
+        }
+        if (width <= 0 || height <= 0) {
+            val dm = activity.resources.displayMetrics
+            width = dm.widthPixels
+            height = dm.heightPixels
+        }
+        if (width <= 0 || height <= 0 || width == height) return false
+        return if (rot == Surface.ROTATION_0 || rot == Surface.ROTATION_180) {
+            width > height
+        } else {
+            height > width
+        }
+    }
+
     /**
-     * Maps `OrientationEventListener` clockwise degrees `[0..359]` from natural portrait into
-     * hysteresis-stabilized physical buckets:
-     * - `0°` (`332..359` / `0..28`) -> `PORTRAIT_0` (`Surface.ROTATION_0`)
-     * - `270°` (`242..298`, phone rotated 90° CCW, top on left) -> `LANDSCAPE_90` (`Surface.ROTATION_90`, +90°)
-     * - `90°` (`62..118`, phone rotated 90° CW, top on right) -> `LANDSCAPE_NEG_90` (`Surface.ROTATION_270`, -90°)
+     * Maps `OrientationEventListener` clockwise degrees `[0..359]` from the device's natural
+     * orientation into hysteresis-stabilized physical buckets:
+     * - Portrait-natural devices (phones):
+     *   - `0°` -> `PORTRAIT_0` (`Surface.ROTATION_0`)
+     *   - `270°` (rotated 90° CCW, top on left) -> `LANDSCAPE_90` (`Surface.ROTATION_90`)
+     *   - `90°` (rotated 90° CW, top on right) -> `LANDSCAPE_NEG_90` (`Surface.ROTATION_270`)
+     * - Landscape-natural devices (tablets, e.g. `1040x650`):
+     *   - `0°` -> `LANDSCAPE_90` (`Surface.ROTATION_0`)
+     *   - `180°` -> `LANDSCAPE_NEG_90` (`Surface.ROTATION_180`)
+     *   - `90°` / `270°` -> `PORTRAIT_0` (follow OS auto-rotate without fighting `ROTATION_90`/`270`)
      */
-    private fun classifyPhysicalBucket(degrees: Int, prev: PhysicalBucket): PhysicalBucket {
+    private fun classifyPhysicalBucket(
+        degrees: Int,
+        prev: PhysicalBucket,
+        naturalLandscape: Boolean = false,
+    ): PhysicalBucket {
         if (degrees == OrientationEventListener.ORIENTATION_UNKNOWN || degrees !in 0..359) {
             return PhysicalBucket.UNKNOWN
         }
         val distTo0 = minOf(degrees, 360 - degrees)
         val distTo90 = kotlin.math.abs(degrees - 90)
+        val distTo180 = kotlin.math.abs(degrees - 180)
         val distTo270 = kotlin.math.abs(degrees - 270)
+
+        if (naturalLandscape) {
+            when (prev) {
+                PhysicalBucket.LANDSCAPE_90 -> if (distTo0 <= 38) return PhysicalBucket.LANDSCAPE_90
+                PhysicalBucket.LANDSCAPE_NEG_90 -> if (distTo180 <= 38) return PhysicalBucket.LANDSCAPE_NEG_90
+                PhysicalBucket.PORTRAIT_0 -> if (distTo90 <= 38 || distTo270 <= 38) return PhysicalBucket.PORTRAIT_0
+                PhysicalBucket.UNKNOWN -> Unit
+            }
+            return when {
+                distTo0 <= 28 -> PhysicalBucket.LANDSCAPE_90
+                distTo180 <= 28 -> PhysicalBucket.LANDSCAPE_NEG_90
+                distTo90 <= 28 || distTo270 <= 28 -> PhysicalBucket.PORTRAIT_0
+                else -> prev
+            }
+        }
 
         when (prev) {
             PhysicalBucket.PORTRAIT_0 -> if (distTo0 <= 38) return PhysicalBucket.PORTRAIT_0
@@ -284,7 +351,18 @@ object KukuWindowInsetsBridge {
         }
     }
 
-    private fun expectedSurfaceRotation(bucket: PhysicalBucket): Int? {
+    private fun expectedSurfaceRotation(
+        bucket: PhysicalBucket,
+        naturalLandscape: Boolean = false,
+    ): Int? {
+        if (naturalLandscape) {
+            return when (bucket) {
+                PhysicalBucket.LANDSCAPE_90 -> Surface.ROTATION_0
+                PhysicalBucket.LANDSCAPE_NEG_90 -> Surface.ROTATION_180
+                PhysicalBucket.PORTRAIT_0 -> null
+                PhysicalBucket.UNKNOWN -> null
+            }
+        }
         return when (bucket) {
             PhysicalBucket.PORTRAIT_0 -> Surface.ROTATION_0
             PhysicalBucket.LANDSCAPE_90 -> Surface.ROTATION_90
@@ -293,9 +371,16 @@ object KukuWindowInsetsBridge {
         }
     }
 
-    private fun requestedConstantForBucket(bucket: PhysicalBucket): Int? {
+    private fun requestedConstantForBucket(
+        bucket: PhysicalBucket,
+        naturalLandscape: Boolean = false,
+    ): Int? {
         return when (bucket) {
-            PhysicalBucket.PORTRAIT_0 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            PhysicalBucket.PORTRAIT_0 -> if (naturalLandscape) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
             PhysicalBucket.LANDSCAPE_90 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
             PhysicalBucket.LANDSCAPE_NEG_90 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
             PhysicalBucket.UNKNOWN -> null
@@ -331,10 +416,12 @@ object KukuWindowInsetsBridge {
                 -> false
             }
             if (!allowAssist) return@Runnable
-            val expectedRot = expectedSurfaceRotation(targetBucket) ?: return@Runnable
+            val naturalLandscape = isNaturalLandscape(activity)
+            lastIsNaturalLandscape = naturalLandscape
+            val expectedRot = expectedSurfaceRotation(targetBucket, naturalLandscape) ?: return@Runnable
             val actualRot = getDisplayRotationCompat(activity)
             if (actualRot != expectedRot) {
-                val explicitReq = requestedConstantForBucket(targetBucket) ?: return@Runnable
+                val explicitReq = requestedConstantForBucket(targetBucket, naturalLandscape) ?: return@Runnable
                 runCatching {
                     if (activity.requestedOrientation != explicitReq) {
                         activity.requestedOrientation = explicitReq
@@ -446,6 +533,7 @@ object KukuWindowInsetsBridge {
     private fun startOrientationMonitorsOnUiThread(activity: Activity) {
         attachedActivityRef = WeakReference(activity)
         lastObservedDisplayRotation = getDisplayRotationCompat(activity)
+        lastIsNaturalLandscape = isNaturalLandscape(activity)
         val appCtx = activity.applicationContext
 
         if (orientationEventListener == null || orientationListenerContextRef?.get() !== appCtx) {
@@ -454,7 +542,11 @@ object KukuWindowInsetsBridge {
             orientationEventListener =
                 object : OrientationEventListener(appCtx, SensorManager.SENSOR_DELAY_UI) {
                     override fun onOrientationChanged(orientation: Int) {
-                        val next = classifyPhysicalBucket(orientation, currentPhysicalBucket)
+                        val next = classifyPhysicalBucket(
+                            orientation,
+                            currentPhysicalBucket,
+                            lastIsNaturalLandscape,
+                        )
                         if (next != currentPhysicalBucket) {
                             currentPhysicalBucket = next
                             val act = attachedActivityRef?.get() ?: return
@@ -484,6 +576,7 @@ object KukuWindowInsetsBridge {
                     val rot = getDisplayRotationCompat(act)
                     if (rot != lastObservedDisplayRotation) {
                         lastObservedDisplayRotation = rot
+                        lastIsNaturalLandscape = isNaturalLandscape(act)
                         if (immersiveActive) {
                             applyImmersiveStateOnUiThread(act, true)
                         }
@@ -635,6 +728,128 @@ object KukuWindowInsetsBridge {
                 PhysicalDisplayMetrics(0, 0, 0, 0, 1f)
             }
             return "{\"width\":${m.width},\"height\":${m.height},\"webViewWidth\":${m.webViewWidth},\"webViewHeight\":${m.webViewHeight},\"density\":${m.density}}"
+        }
+
+        private var speechRecognizer: SpeechRecognizer? = null
+
+        private fun dispatchSpeechEvent(wv: WebView, text: String, isFinal: Boolean, error: String?) {
+            val escapedText = org.json.JSONObject.quote(text)
+            val errJson = if (error != null) org.json.JSONObject.quote(error) else "null"
+            val js = "window.dispatchEvent(new CustomEvent('kuku-speech-result',{detail:{text:$escapedText,isFinal:$isFinal,error:$errJson}}));"
+            wv.post { runCatching { wv.evaluateJavascript(js, null) } }
+        }
+
+        @JavascriptInterface
+        fun showSoftKeyboard(): Boolean {
+            val wv = webViewRef.get() ?: return false
+            wv.post {
+                runCatching {
+                    val act = attachedActivityRef?.get()
+                    wv.requestFocus()
+                    if (act != null) {
+                        WindowCompat.getInsetsController(act.window, wv)
+                            .show(WindowInsetsCompat.Type.ime())
+                    }
+                    val imm = wv.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.showSoftInput(wv, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun hideSoftKeyboard(): Boolean {
+            val wv = webViewRef.get() ?: return false
+            wv.post {
+                runCatching {
+                    val act = attachedActivityRef?.get()
+                    if (act != null) {
+                        WindowCompat.getInsetsController(act.window, wv)
+                            .hide(WindowInsetsCompat.Type.ime())
+                    }
+                    val imm = wv.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.hideSoftInputFromWindow(wv.windowToken, 0)
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun isSpeechRecognitionAvailable(): Boolean {
+            val wv = webViewRef.get() ?: return false
+            return runCatching {
+                SpeechRecognizer.isRecognitionAvailable(wv.context)
+            }.getOrDefault(false)
+        }
+
+        @JavascriptInterface
+        fun startSpeechRecognition(locale: String?, partialResults: Boolean): Boolean {
+            val wv = webViewRef.get() ?: return false
+            val ctx = wv.context
+            if (!runCatching { SpeechRecognizer.isRecognitionAvailable(ctx) }.getOrDefault(false)) {
+                dispatchSpeechEvent(wv, "", true, "unavailable")
+                return false
+            }
+            val granted = ContextCompat.checkSelfPermission(
+                ctx,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                dispatchSpeechEvent(wv, "", true, "permission_denied")
+                return false
+            }
+            wv.post {
+                runCatching {
+                    speechRecognizer?.destroy()
+                    val rec = SpeechRecognizer.createSpeechRecognizer(ctx)
+                    speechRecognizer = rec
+                    rec.setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) {}
+                        override fun onBeginningOfSpeech() {}
+                        override fun onRmsChanged(rmsdB: Float) {}
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+                        override fun onEndOfSpeech() {}
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                        override fun onError(error: Int) {
+                            dispatchSpeechEvent(wv, "", true, "error_$error")
+                        }
+                        override fun onResults(results: Bundle?) {
+                            val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            dispatchSpeechEvent(wv, list?.firstOrNull().orEmpty(), true, null)
+                        }
+                        override fun onPartialResults(partialResultsBundle: Bundle?) {
+                            val list = partialResultsBundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            val txt = list?.firstOrNull().orEmpty()
+                            if (txt.isNotEmpty()) {
+                                dispatchSpeechEvent(wv, txt, false, null)
+                            }
+                        }
+                    })
+                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, partialResults)
+                        if (!locale.isNullOrBlank()) {
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale.trim())
+                        }
+                    }
+                    rec.startListening(intent)
+                }.onFailure {
+                    dispatchSpeechEvent(wv, "", true, "start_failed")
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun stopSpeechRecognition() {
+            val wv = webViewRef.get() ?: return
+            wv.post {
+                runCatching {
+                    speechRecognizer?.stopListening()
+                    speechRecognizer?.destroy()
+                    speechRecognizer = null
+                }
+            }
         }
     }
 
@@ -911,10 +1126,15 @@ object KukuWindowInsetsBridge {
                 val autoRotateOn = isSystemAutoRotateEnabled(activity)
                 val bucket = currentPhysicalBucket
                 val displayRot = getDisplayRotationCompat(activity)
+                val naturalLandscape = isNaturalLandscape(activity)
+                lastIsNaturalLandscape = naturalLandscape
                 val currentlyLandscape =
                     cfg.orientation == Configuration.ORIENTATION_LANDSCAPE ||
-                        displayRot == Surface.ROTATION_90 ||
-                        displayRot == Surface.ROTATION_270 ||
+                        (if (naturalLandscape) {
+                            displayRot == Surface.ROTATION_0 || displayRot == Surface.ROTATION_180
+                        } else {
+                            displayRot == Surface.ROTATION_90 || displayRot == Surface.ROTATION_270
+                        }) ||
                         activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE ||
                         activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE ||
                         activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE

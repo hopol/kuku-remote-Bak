@@ -1,4 +1,16 @@
+import {
+  buildRemoteComboString,
+  CUSTOM_REMOTE_COMBO_KEY_OPTIONS,
+  deleteCustomRemoteCombo,
+  formatRemoteComboForDisplay,
+  MAX_CUSTOM_REMOTE_COMBO_LABEL_LEN,
+  MAX_CUSTOM_REMOTE_COMBOS,
+  upsertCustomRemoteCombo,
+  type RemoteComboModifiers,
+} from "../utils/customRemoteCombos";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { SessionPrefsCloudSyncCard } from "./SessionPrefsCloudSyncCard";
+import type { SessionPrefsSyncAuthMode } from "../utils/sessionPrefsCloudSync";
 import { Slider } from "@/components/ui/slider";
 import {
   Activity,
@@ -19,6 +31,7 @@ import {
   Network,
   Palette,
   Power,
+  Puzzle,
   RefreshCw,
   Route,
   Search,
@@ -32,7 +45,7 @@ import {
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Switch } from "@/components/ui/switch";
 import type { ReactNode } from "react";
-import { ArrowLeft, ChevronRight, CircleUser, Copy, Info, MessageSquare, Plus, ScanLine, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, ChevronRight, Copy, Info, MessageSquare, Plus, ScanLine, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -63,8 +76,14 @@ import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { TotpTwoFactorPanel, type TotpStatusData } from "./TotpTwoFactorPanel";
 import { HostConnectionTotpPanel } from "./HostConnectionTotpPanel";
 import { ThemePaletteControls } from "../theme/ThemePaletteControls";
+import {
+  PluginIframeSandbox,
+  type PluginIframeSandboxHostContext,
+} from "../plugins/PluginIframeSandbox";
+import { PluginSlotMount } from "../plugins/PluginSlotMount";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import { isLocalMacClient } from "../utils/hidKeyMap";
+import { normalizeLocaleCode } from "../i18n/localeUtils";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
 import { CLOUD_COMPILED_IN, isCloudEnabled } from "../config/cloudFeature";
@@ -82,6 +101,10 @@ import {
   type DynamicNetworkProfile,
   type EntitlementPolicy,
   type HostTotpStatusView,
+  type HostVideoAdapterInfo,
+  type HostVideoEncoderBackendPref,
+  type HostVideoEncoderPreference,
+  type KeepAwakeStatus,
   type LinuxPreloginStatus,
   type LocalNetworkProfileOverride,
   type MacosPreloginStatus,
@@ -106,6 +129,7 @@ import {
   type VirtualDisplayHostStatus,
 } from "../types/remote";
 import type { AppLockConfig } from "./MobileAppLockOverlay";
+import { APP_LOCK_IDLE_OPTIONS } from "../utils/appLock";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import { WebLocalStateCard } from "./WebLocalStateCard";
 import { HostWolConfigCard } from "./HostWolConfigCard";
@@ -134,11 +158,14 @@ import {
   savePreferredCodec,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
+  loadVideoDecoderMode,
+  saveVideoDecoderMode,
   STAGE_DISPLAY_PREFS_STORAGE_KEY,
   STAGE_DISPLAY_PREFS_SYNC_EVENT,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
   WIN_TO_MAC_MODIFIER_PRESETS,
+  type DesktopMultiDisplayOpenMode,
   type DesktopStageWindowMode,
   type FitWindowDisplayTarget,
   type MacModifierTarget,
@@ -148,18 +175,28 @@ import {
   type SmartClipboardWindowMinutes,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type VideoDecoderMode,
   type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
 import {
   buildDesktopSettingsOutline,
   getPrivateNetDisclosureIds,
+  normalizeCleanSettingsMenu,
   resolveActiveOutlineSection,
   searchSettingsCatalog,
+  type CleanSettingsMenuSection,
   type SettingsOutlineFlags,
   type SettingsOutlineIcon,
   type SettingsOutlineItem,
   type SettingsSearchResult,
 } from "../utils/settingsOutline";
+import {
+  isStorePluginChannel,
+  useEnabledPlugins,
+  usePluginsSnapshot,
+} from "../plugins/pluginRegistry";
+import { PluginSettingsSchemaForm } from "../plugins/PluginSettingsSchemaForm";
+import { PluginSlotErrorBoundary } from "../plugins/PluginSlotHost";
 import {
   captureCustomShortcutFromEvent,
   CUSTOM_STAGE_SHORTCUT_ACTIONS,
@@ -179,12 +216,10 @@ import {
 } from "../utils/hostGuardPreferences";
 
 export type SettingsMenuSection =
-  | "account"
+  | CleanSettingsMenuSection
   | "private_net"
-  | "security"
   | "permissions"
   | "shortcuts"
-  | "general"
   | "about";
 
 interface SettingsCenterViewProps {
@@ -195,6 +230,8 @@ interface SettingsCenterViewProps {
   initialMenuSection?: SettingsMenuSection;
   initialMenuSeq?: number;
   onCloseSettings?: () => void;
+  onOpenPlugins?: () => void;
+  sandboxHostContext?: PluginIframeSandboxHostContext;
   account: AccountSessionView | null;
   policy: EntitlementPolicy | undefined;
   flavorInfo: BuildFlavorInfo | null;
@@ -234,6 +271,7 @@ interface SettingsCenterViewProps {
   setSelectedSelfHostedId: (val: string) => void;
   appLockConfig: AppLockConfig;
   onOpenAppLockSetup: () => void;
+  onUpdateAppLockConfig?: (patch: Partial<AppLockConfig>) => void;
   onLockNow: () => void;
   onOpenQrScanner: () => void;
   onOpenAuthModal: (mode: "qr" | "login" | "register") => void;
@@ -289,6 +327,9 @@ interface SettingsCenterViewProps {
   onRotateDynamicToken: () => void;
   onCopyDynamicToken: (token: string) => void;
   onRefreshAgentStatus: () => void;
+  onRefreshAgentHostStatus?: () => void;
+  onResetMacosTcc?: () => void;
+  onRelaunchApp?: () => void;
   onRemoveSelfHostedRelay: (id: string) => void;
   onUpdateSelfHostedRelayLinkMode?: (id: string, linkMode: RelayLinkMode) => void;
   onUpdateSelfHostedRelay?: (params: {
@@ -329,9 +370,38 @@ interface SettingsCenterViewProps {
     wipeCloudCopy?: boolean;
   }) => Promise<void> | void;
   onUnlockCloudRelaySync?: (passphrase: string) => Promise<boolean>;
+  sessionPrefsSyncEnabled?: boolean;
+  sessionPrefsSyncAuthMode?: SessionPrefsSyncAuthMode;
+  sessionPrefsSyncNeedsUnlock?: boolean;
+  hasCloudSessionPrefsEnvelope?: boolean;
+  hasSessionPrefsSyncPassphrase?: boolean;
+  onEnableSessionPrefsSyncWithTotp?: (opts: {
+    code?: string;
+    recoveryCode?: string;
+  }) => Promise<boolean>;
+  onUpdateSessionPrefsSyncWithPassphrase?: (opts: {
+    enabled: boolean;
+    passphrase?: string | null;
+    wipeCloudCopy?: boolean;
+    rekey?: boolean;
+  }) => Promise<boolean>;
+  onUnlockSessionPrefsSync?: (passphrase: string) => Promise<boolean>;
+  onDisableSessionPrefsSync?: (opts?: { wipeCloudCopy?: boolean }) => Promise<void>;
+  powerWebhookSyncEnabled?: boolean;
+  powerWebhookSyncNeedsUnlock?: boolean;
+  hasCloudPowerWebhookEnvelope?: boolean;
+  onUpdatePowerWebhookCloudSync?: (opts: {
+    enabled: boolean;
+    passphrase?: string | null;
+    wipeCloudCopy?: boolean;
+  }) => Promise<boolean>;
+  onUnlockPowerWebhookCloudSync?: (passphrase: string) => Promise<boolean>;
   onShowToast?: (msg: string) => void;
   onOpenAddModal: () => void;
-  onOpenAboutFeedback?: (tab: "about" | "feedback" | "history") => void;
+  onOpenAboutFeedback?: (
+    tab: "about" | "feedback" | "history",
+    options?: { focusChangelog?: boolean }
+  ) => void;
   settingsBackHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
   settingsResetRootRef?: React.MutableRefObject<(() => void) | null>;
   localAvatar?: string;
@@ -585,6 +655,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     flavorInfo,
     privateCloud,
     onCopyPeerId,
+    onClearPrivateCloud,
     onOpenAddPeerModal,
     agentHostStatus,
     desktopPermissions,
@@ -610,6 +681,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     setSelectedSelfHostedId,
     appLockConfig,
     onOpenAppLockSetup,
+    onUpdateAppLockConfig,
     onLockNow,
     onOpenQrScanner,
     onOpenAuthModal,
@@ -632,6 +704,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRotateDynamicToken,
     onCopyDynamicToken,
     onRefreshAgentStatus,
+    onRefreshAgentHostStatus,
+    onResetMacosTcc,
+    onRelaunchApp,
     onRemoveSelfHostedRelay,
     onUpdateSelfHostedRelayLinkMode,
     onUpdateSelfHostedRelay,
@@ -645,6 +720,20 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     hasCloudRelaySyncEnvelope = false,
     onUpdateRelaySyncSettings,
     onUnlockCloudRelaySync,
+    sessionPrefsSyncEnabled = false,
+    sessionPrefsSyncAuthMode = "passphrase",
+    sessionPrefsSyncNeedsUnlock = false,
+    hasCloudSessionPrefsEnvelope = false,
+    hasSessionPrefsSyncPassphrase = false,
+    onEnableSessionPrefsSyncWithTotp,
+    onUpdateSessionPrefsSyncWithPassphrase,
+    onUnlockSessionPrefsSync,
+    onDisableSessionPrefsSync,
+    powerWebhookSyncEnabled = false,
+    powerWebhookSyncNeedsUnlock = false,
+    hasCloudPowerWebhookEnvelope = false,
+    onUpdatePowerWebhookCloudSync,
+    onUnlockPowerWebhookCloudSync,
     onShowToast,
     onOpenAddModal,
     onOpenAboutFeedback,
@@ -662,12 +751,34 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
   const cloudEnabled = CLOUD_COMPILED_IN && isCloudEnabled(flavorInfo);
   const isNativeMobilePlatform = isMobileClientPlatform(flavorInfo);
-  const safeInitialMenu =
-    initialMenuSection === "account" && !cloudEnabled
-      ? "private_net"
-      : initialMenuSection === "shortcuts" && isNativeMobilePlatform
-      ? "general"
-      : initialMenuSection;
+  const isStoreChannel = isStorePluginChannel();
+  const pluginSnapshot = usePluginsSnapshot();
+  const enabledPlugins = useEnabledPlugins({
+    isWebRuntime: isWebControllerRuntime(),
+    isNativeMobilePlatform,
+    isStoreChannel,
+  });
+  const customSettingsPluginCount = useMemo(() => {
+    if (isStoreChannel || !pluginSnapshot.customManifests) return 0;
+    let count = 0;
+    for (const [pid, st] of Object.entries(pluginSnapshot.plugins)) {
+      if (!st.installed || !st.enabled || st.quarantined) continue;
+      if (pluginSnapshot.customManifests[pid]?.slots.some((s) => s.id === "settings.section")) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [isStoreChannel, pluginSnapshot]);
+  const hasEnabledPlugins = enabledPlugins.length > 0 || customSettingsPluginCount > 0;
+  const safeInitialMenu: SettingsMenuSection =
+    isMobile && initialMenuSection === "about"
+      ? "about"
+      : !isMobile && initialMenuSection === "shortcuts"
+        ? "shortcuts"
+        : normalizeCleanSettingsMenu(
+            initialMenuSection === "account" && !cloudEnabled ? "display" : initialMenuSection,
+            hasEnabledPlugins
+          );
   const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(safeInitialMenu);
   const [addSelfHostedModalOpen, setAddSelfHostedModalOpen] = useState(false);
   const [importRelayModalOpen, setImportRelayModalOpen] = useState(false);
@@ -694,11 +805,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [agentOnlyUnlockError, setAgentOnlyUnlockError] = useState<string | null>(null);
   const [mobileSubpage, setMobileSubpage] = useState<SettingsMenuSection | null>(() =>
     isMobile && props.initialMenuSection
-      ? props.initialMenuSection === "account" && !cloudEnabled
-        ? "private_net"
-        : props.initialMenuSection === "shortcuts" && isNativeMobilePlatform
-        ? "general"
-        : props.initialMenuSection
+      ? props.initialMenuSection === "about"
+        ? "about"
+        : normalizeCleanSettingsMenu(
+            props.initialMenuSection === "account" && !cloudEnabled
+              ? "display"
+              : props.initialMenuSection,
+            hasEnabledPlugins
+          )
       : null
   );
   const discoveredById = useMemo(() => {
@@ -782,15 +896,29 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   };
 
   useEffect(() => {
-    setActiveMenu(initialMenuSection === "account" && !cloudEnabled ? "private_net" : initialMenuSection);
+    const resolved: SettingsMenuSection =
+      isMobile && initialMenuSection === "about"
+        ? "about"
+        : !isMobile && initialMenuSection === "shortcuts"
+          ? "shortcuts"
+          : normalizeCleanSettingsMenu(
+              initialMenuSection === "account" && !cloudEnabled ? "display" : initialMenuSection,
+              hasEnabledPlugins
+            );
+    setActiveMenu(resolved);
     setMobileSubpage(
-      isMobile
-        ? props.initialMenuSection === "account" && !cloudEnabled
-          ? "private_net"
-          : (props.initialMenuSection ?? null)
+      isMobile && props.initialMenuSection
+        ? props.initialMenuSection === "about"
+          ? "about"
+          : normalizeCleanSettingsMenu(
+              props.initialMenuSection === "account" && !cloudEnabled
+                ? "display"
+                : props.initialMenuSection,
+              hasEnabledPlugins
+            )
         : null
     );
-  }, [initialMenuSection, initialMenuSeq, isMobile, props.initialMenuSection, cloudEnabled]);
+  }, [initialMenuSection, initialMenuSeq, isMobile, props.initialMenuSection, cloudEnabled, hasEnabledPlugins]);
 
   useEffect(() => {
     if (isMobile || !onCloseSettings) return;
@@ -843,9 +971,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       lastMobilePage.current = mobileSubpage;
       mobileBackRef.current?.focus({ preventScroll: true });
     } else if (lastMobilePage.current) {
-      mobileHubRef.current?.querySelector<HTMLButtonElement>(
-        '[data-mobile-setting="' + lastMobilePage.current + '"]'
-      )?.focus();
+      const targetBtn =
+        mobileHubRef.current?.querySelector<HTMLButtonElement>(
+          '[data-mobile-setting="' + lastMobilePage.current + '"]'
+        ) ??
+        (lastMobilePage.current === "account"
+          ? mobileHubRef.current?.querySelector<HTMLButtonElement>("[data-mobile-profile]")
+          : null);
+      targetBtn?.focus();
       lastMobilePage.current = null;
     }
   }, [isMobile, mobileSubpage]);
@@ -1591,6 +1724,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [vddMsg, setVddMsg] = useState<string | null>(null);
   const [vddPresetKey, setVddPresetKey] = useState<"1080p" | "1440p" | "2160p">("1080p");
   const [vddHiDpi, setVddHiDpi] = useState(false);
+  const [keepAwakeStatus, setKeepAwakeStatus] = useState<KeepAwakeStatus | null>(null);
+  const [keepAwakeBusy, setKeepAwakeBusy] = useState(false);
+  const [keepAwakeMsg, setKeepAwakeMsg] = useState<string | null>(null);
 
   const isMacDesktop =
     !isNativeMobilePlatform &&
@@ -1602,6 +1738,58 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     !isNativeMobilePlatform &&
     (desktopPermissions?.platform === "linux" || flavorInfo?.os_platform === "linux");
   const isIosMobile = isNativeMobilePlatform && (flavorInfo?.os_platform === "ios" || isIosClient());
+
+  const [winEncoderPref, setWinEncoderPref] = useState<HostVideoEncoderPreference>({
+    backend: "auto",
+    adapter_key: null,
+    fallback_on_failure: true,
+  });
+  const [winVideoAdapters, setWinVideoAdapters] = useState<HostVideoAdapterInfo[]>([]);
+  const [winAdaptersLoading, setWinAdaptersLoading] = useState(false);
+  const [winEncoderSaving, setWinEncoderSaving] = useState(false);
+
+  const refreshWinVideoAdapters = useCallback(async () => {
+    if (!isWinDesktop || !agentHostStatus?.supported) return;
+    setWinAdaptersLoading(true);
+    try {
+      const [pref, adapters] = await Promise.all([
+        remoteApi.getHostVideoEncoderPreference(),
+        remoteApi.listHostVideoAdapters(),
+      ]);
+      if (pref) setWinEncoderPref(pref);
+      if (Array.isArray(adapters)) setWinVideoAdapters(adapters);
+    } catch {
+      // Ignore transient IPC errors on non-Windows or unsupported runtimes.
+    } finally {
+      setWinAdaptersLoading(false);
+    }
+  }, [agentHostStatus?.supported, isWinDesktop]);
+
+  useEffect(() => {
+    if (!isWinDesktop || !agentHostStatus?.supported) return;
+    void refreshWinVideoAdapters();
+  }, [agentHostStatus?.supported, isWinDesktop, refreshWinVideoAdapters]);
+
+  const updateWinEncoderPref = useCallback(
+    async (patch: Partial<HostVideoEncoderPreference>) => {
+      const next: HostVideoEncoderPreference = {
+        ...winEncoderPref,
+        ...patch,
+      };
+      setWinEncoderPref(next);
+      setWinEncoderSaving(true);
+      try {
+        const saved = await remoteApi.setHostVideoEncoderPreference(next);
+        setWinEncoderPref(saved);
+        props.onShowToast?.(t("stage.winEncoderSavedToast"));
+      } catch (err) {
+        props.onShowToast?.(localizeRemoteError(err, t));
+      } finally {
+        setWinEncoderSaving(false);
+      }
+    },
+    [props, t, winEncoderPref]
+  );
 
   const renderFilesystemScopePicker = () => {
     if (!agentHostStatus || !props.onUpdateTerminalAndMcpOptions) return null;
@@ -1714,31 +1902,58 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         .then((states) => setMcpEmergencyPaused(states.some((s) => s.paused)))
         .catch(() => {});
     }
-    if (isMacDesktop && (activeMenu === "security" || activeMenu === "general")) {
+    if (!isNativeMobilePlatform && !isWebControllerRuntime() && (activeMenu === "general" || !keepAwakeStatus)) {
+      void remoteApi
+        .getKeepAwakeStatus()
+        .then((st) => setKeepAwakeStatus(st))
+        .catch(() => {});
+    }
+    if (isMacDesktop && (activeMenu === "general" || !macPrelogin)) {
       void remoteApi
         .getMacosPreloginStatus()
         .then((st) => setMacPrelogin(st))
         .catch(() => {});
     }
-    if (isWinDesktop && (activeMenu === "security" || activeMenu === "general")) {
+    if (
+      isWinDesktop &&
+      (activeMenu === "general" ||
+        activeMenu === "security" ||
+        activeMenu === "permissions" ||
+        !winPrelogin)
+    ) {
       void remoteApi
         .getWindowsPreloginStatus()
         .then((st) => setWinPrelogin(st))
         .catch(() => {});
     }
-    if (isLinuxDesktop && (activeMenu === "security" || activeMenu === "general")) {
+    if (isLinuxDesktop && (activeMenu === "general" || !linuxPrelogin)) {
       void remoteApi
         .getLinuxPreloginStatus()
         .then((st) => setLinuxPrelogin(st))
         .catch(() => {});
     }
-    if ((isWinDesktop || isMacDesktop) && (activeMenu === "security" || activeMenu === "general")) {
+    if ((isWinDesktop || isMacDesktop) && (activeMenu === "display" || !vddStatus)) {
       void remoteApi
         .getVirtualDisplayHostStatus()
         .then((st) => setVddStatus(st))
         .catch(() => {});
     }
   }, [activeMenu, isNativeMobilePlatform, isMacDesktop, isWinDesktop, isLinuxDesktop, Boolean(agentHostStatus), refreshHostTotpStatus]);
+
+  useEffect(() => {
+    if (isNativeMobilePlatform || isWebControllerRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    void listenHostEvent<KeepAwakeStatus>("keep-awake-updated", (ev) => {
+      if (ev.payload && typeof ev.payload.enabled === "boolean") {
+        setKeepAwakeStatus(ev.payload);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [isNativeMobilePlatform]);
 
   const handleSyncDynamicNetworkProfile = async () => {
     if (syncingNetProfile) return;
@@ -1846,7 +2061,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   ]);
 
   const menuItems: Array<{
-    key: SettingsMenuSection;
+    key: CleanSettingsMenuSection;
     label: string;
     badge?: boolean;
   }> = [
@@ -1854,51 +2069,42 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       key: "general",
       label: t("mobile.settingsMenuGeneral"),
     },
-    ...(!isNativeMobilePlatform
-      ? [
-          {
-            key: "shortcuts" as const,
-            label: t("mobile.settingsMenuShortcuts"),
-          },
-        ]
-      : []),
     {
-      key: "private_net",
-      label: t("mobile.settingsMenuPrivateNet"),
+      key: "display",
+      label: t("plugins.coreTabDisplayNet"),
       badge: Boolean(privateCloud?.enabled),
     },
     {
       key: "security",
-      label: t("mobile.settingsMenuSecurity"),
+      label: t("plugins.coreTabSecurityPerm"),
       badge: Boolean(agentHostStatus?.listening),
     },
     {
-      key: "permissions",
-      label: t("mobile.settingsMenuPermissions"),
+      key: "account",
+      label: t("plugins.coreTabAccountAbout"),
+      badge: Boolean(cloudEnabled && account?.signed_in && account?.cloud_online),
     },
-    {
-      key: "about",
-      label: t("mobile.settingsMenuAbout"),
-    },
-    ...(cloudEnabled
+    ...(hasEnabledPlugins
       ? [
           {
-            key: "account" as const,
-            label: t("mobile.settingsMenuAccount"),
-            badge: Boolean(account?.signed_in && account?.cloud_online),
+            key: "extensions" as const,
+            label: t("plugins.coreTabExtensions"),
+            badge: true,
           },
         ]
       : []),
   ];
 
   const navLabels: Record<SettingsMenuSection, string> = {
-    account: t("desk.acct"),
-    private_net: t("desk.net"),
-    security: t("desk.sec"),
-    permissions: t("desk.perm"),
-    shortcuts: t("desk.shortcuts"),
+    account: t("plugins.coreTabAccountAbout"),
+    private_net: t("plugins.coreTabDisplayNet"),
+    security: t("plugins.coreTabSecurityPerm"),
+    permissions: t("plugins.coreTabSecurityPerm"),
+    shortcuts: t("plugins.coreTabExtensions"),
+    display: t("plugins.coreTabDisplayNet"),
     general: t("desk.gen"),
-    about: t("desk.about"),
+    about: t("plugins.coreTabAccountAbout"),
+    extensions: t("plugins.coreTabExtensions"),
   };
 
   const handleCopyLocalPeer = (code: string) => {
@@ -1916,11 +2122,22 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [stagePrefs, setStagePrefs] = useState<StageShortcutPreferences>(() =>
     loadStageShortcutPreferences()
   );
+  const [draftComboMods, setDraftComboMods] = useState<RemoteComboModifiers>({
+    ctrl: true,
+    alt: false,
+    shift: false,
+    meta: false,
+  });
+  const [draftComboKey, setDraftComboKey] = useState<string>("escape");
+  const [draftComboLabel, setDraftComboLabel] = useState<string>("");
   const [globalDataSaver, setGlobalDataSaver] = useState<boolean>(
     () => loadStageDisplayPreferencesStore().globalDefault.dataSaver
   );
   const [globalPreferredCodec, setGlobalPreferredCodec] = useState<PreferredVideoCodec>(
     () => loadPreferredCodec(null)
+  );
+  const [globalDecoderMode, setGlobalDecoderMode] = useState<VideoDecoderMode>(
+    () => loadVideoDecoderMode(null)
   );
   const isZhLocale = language.toLowerCase().startsWith("zh");
 
@@ -1929,6 +2146,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     const syncDisplayPrefs = () => {
       setGlobalDataSaver(loadStageDisplayPreferencesStore().globalDefault.dataSaver);
       setGlobalPreferredCodec(loadPreferredCodec(null));
+      setGlobalDecoderMode(loadVideoDecoderMode(null));
     };
     const onStorage = (ev: StorageEvent) => {
       if (!ev.key || ev.key === STAGE_PREFS_STORAGE_KEY) {
@@ -2121,6 +2339,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     setDisclosureOpenMap((prev) => ({ ...prev, [id]: next }));
   }, []);
 
+  const hasPreloginService =
+    (isMacDesktop && (macPrelogin === null || Boolean(macPrelogin.supported))) ||
+    (isWinDesktop && (winPrelogin === null || Boolean(winPrelogin.supported))) ||
+    (isLinuxDesktop && (linuxPrelogin === null || Boolean(linuxPrelogin.supported)));
+  const hasVirtualDisplay =
+    (isWinDesktop || isMacDesktop) &&
+    Boolean(agentHostStatus?.supported) &&
+    (vddStatus === null || Boolean(vddStatus.supported));
   const outlineFlags = useMemo<SettingsOutlineFlags>(
     () => ({
       isNativeMobilePlatform,
@@ -2130,7 +2356,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       hostListening: Boolean(agentHostStatus?.listening),
       hasTerminalAndMcp: Boolean(
         props.onUpdateTerminalAndMcpOptions ||
-          props.onUpdatePortMappingOptions
+          (!isNativeMobilePlatform && props.onUpdatePortMappingOptions)
       ),
       hasMcpGateway: Boolean(mcpGateway),
       mcpGatewayRunning: Boolean(mcpGateway?.running),
@@ -2139,6 +2365,20 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       signedIn: Boolean(account?.signed_in),
       cloudEnabled,
       isMobileUi: isMobile,
+      hasVirtualDisplay,
+      virtualDisplayActive: Boolean(vddStatus && vddStatus.virtual_display_count > 0),
+      hasPreloginService,
+      keepAwakeSupported:
+        !isNativeMobilePlatform &&
+        !isWebControllerRuntime() &&
+        (keepAwakeStatus === null || Boolean(keepAwakeStatus.supported)),
+      keepAwakeActive: Boolean(keepAwakeStatus?.active || keepAwakeStatus?.prevent_lid_sleep),
+      appLockEnabled: Boolean(appLockConfig.enabled),
+      hostTotpEnabled: Boolean(hostTotpStatus?.enabled || agentHostStatus?.host_totp_enabled),
+      agentOnlyEnabled: Boolean(agentHostStatus?.agent_only_mode_enabled),
+      dataSaverEnabled: Boolean(globalDataSaver),
+      isStoreChannel,
+      enabledPlugins,
     }),
     [
       isNativeMobilePlatform,
@@ -2146,6 +2386,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       agentHostStatus?.supported,
       agentHostStatus?.listening,
       agentHostStatus?.wol_enabled,
+      agentHostStatus?.host_totp_enabled,
+      agentHostStatus?.agent_only_mode_enabled,
       props.onUpdateTerminalAndMcpOptions,
       props.onUpdatePortMappingOptions,
       mcpGateway,
@@ -2153,6 +2395,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       account?.signed_in,
       cloudEnabled,
       isMobile,
+      hasVirtualDisplay,
+      vddStatus,
+      hasPreloginService,
+      keepAwakeStatus,
+      appLockConfig.enabled,
+      hostTotpStatus?.enabled,
+      globalDataSaver,
+      isStoreChannel,
+      enabledPlugins,
     ]
   );
 
@@ -2369,41 +2620,48 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     [setDisclosureOpen]
   );
 
-  const handleSelectSearchResult = useCallback(
-    (res: SettingsSearchResult) => {
-      if (res.disclosureId) {
-        setDisclosureOpen(res.disclosureId, true);
+  const jumpToSection = useCallback(
+    (menu: SettingsMenuSection, id: string, disclosureId?: string) => {
+      if (disclosureId) {
+        setDisclosureOpen(disclosureId, true);
       }
-      setActiveOutlineId(res.id);
+      setActiveOutlineId(id);
       scrollLockUntilRef.current = Date.now() + 650;
-      setFlashingAnchor(res.id);
+      setFlashingAnchor(id);
       if (flashTimerRef.current !== null) {
         window.clearTimeout(flashTimerRef.current);
       }
       flashTimerRef.current = window.setTimeout(() => {
-        setFlashingAnchor((prev) => (prev === res.id ? null : prev));
+        setFlashingAnchor((prev) => (prev === id ? null : prev));
         flashTimerRef.current = null;
       }, 1400);
 
-      pendingSearchJumpRef.current = {
-        id: res.id,
-        menu: res.menu,
-        disclosureId: res.disclosureId,
-      };
+      const targetMenu: SettingsMenuSection =
+        isMobile && (id === "sec-about-app" || id === "sec-about-update" || id === "sec-about-changelog")
+          ? "about"
+          : menu;
+      pendingSearchJumpRef.current = { id, menu: targetMenu, disclosureId };
+
+      if (isMobile) {
+        triggerHapticSafe("light");
+        setActiveMenu(targetMenu);
+        setMobileSubpage(targetMenu);
+      } else {
+        setActiveMenu(targetMenu);
+      }
+    },
+    [isMobile, setDisclosureOpen]
+  );
+
+  const handleSelectSearchResult = useCallback(
+    (res: SettingsSearchResult) => {
       setSearchQuery("");
       setSearchOpen(false);
       setActiveSearchIndex(0);
       searchInputRef.current?.blur();
-
-      if (isMobile) {
-        triggerHapticSafe("light");
-        setActiveMenu(res.menu);
-        setMobileSubpage(res.menu);
-      } else {
-        setActiveMenu(res.menu);
-      }
+      jumpToSection(res.menu, res.id, res.disclosureId);
     },
-    [isMobile, setDisclosureOpen]
+    [jumpToSection]
   );
 
   const handleSearchKeyDown = useCallback(
@@ -2771,32 +3029,67 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       onOpenQrScanner();
     };
     const entries: Array<{
-      key: SettingsMenuSection | "feedback";
+      key: CleanSettingsMenuSection | "about" | "plugins" | "feedback";
       icon: LucideIcon;
       title: string;
       detail: ReactNode;
     }> = [
-      { key: "general", icon: SlidersHorizontal, title: t("mobile.settingsMenuGeneral"),
-        detail: <>{theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}</> },
-      { key: "private_net", icon: Network, title: t("mobile.settingsMenuPrivateNet"),
-        detail: privateCloud?.enabled ? t("me.privateNetOn") : selfHostedNodes.length > 0
-          ? t("me.relayCount", { count: selfHostedNodes.length }) : t("me.officialNet") },
-      { key: "security", icon: ShieldCheck, title: t("mobile.settingsMenuSecurity"),
-        detail: appLockConfig.enabled ? t("me.appLockEnabled") :
-          agentHostStatus?.listening ? t("me.hostingOn") : t("me.tapToConfigure") },
-      { key: "permissions", icon: FolderOpen, title: t("mobile.settingsMenuPermissions"),
-        detail: clipboardFileSyncEnabled ? t("permCenter.clipFilesOnShort") : t("permCenter.clipFilesOffShort") },
-      { key: "about", icon: Info, title: t("mobile.settingsMenuAbout"),
-        detail: <>v{flavorInfo?.app_version ?? "0.1.8"}</> },
+      ...(props.onOpenPlugins
+        ? [
+            {
+              key: "plugins" as const,
+              icon: Puzzle,
+              title: isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle"),
+              detail: <>{t("plugins.mobileEnabledBadge", { count: enabledPlugins.length })}</>,
+            },
+          ]
+        : []),
+      {
+        key: "general",
+        icon: SlidersHorizontal,
+        title: t("mobile.settingsMenuGeneral"),
+        detail: <>{theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}</>,
+      },
+      {
+        key: "display",
+        icon: Monitor,
+        title: t("plugins.coreTabDisplayNet"),
+        detail: <>{globalDataSaver ? t("stage.dataSaverIdleZeroBadge") : privateCloud?.enabled ? t("me.privateNetOn") : t("me.officialNet")}</>,
+      },
+      {
+        key: "security",
+        icon: ShieldCheck,
+        title: t("plugins.coreTabSecurityPerm"),
+        detail: appLockConfig.enabled
+          ? t("me.appLockEnabled")
+          : agentHostStatus?.listening
+            ? t("me.hostingOn")
+            : t("me.tapToConfigure"),
+      },
+      {
+        key: "about",
+        icon: Info,
+        title: isStoreChannel ? t("desk.secAboutApp") : t("mobile.settingsMenuAboutUpdates"),
+        detail: <>v{flavorInfo?.app_version ?? "0.1.9"}</>,
+      },
+      ...(hasEnabledPlugins
+        ? [
+            {
+              key: "extensions" as const,
+              icon: Puzzle,
+              title: t("plugins.coreTabExtensions"),
+              detail: <>{enabledPlugins.length}</>,
+            },
+          ]
+        : []),
       ...(cloudEnabled
         ? [
-            { key: "account" as const, icon: CircleUser, title: t("mobile.settingsMenuAccount"), detail: (
-              <>
-                {account?.signed_in && account.cloud_online && <span className="mr-1.5 inline-block size-1.5 rounded-full bg-emerald-600 align-middle" />}
-                {account?.signed_in ? account.email || account.display_name || "" : t("me.notSignedIn")}
-              </>
-            ) },
-            { key: "feedback" as const, icon: MessageSquare, title: t("me.menuFeedback"), detail: t("me.feedbackSub") },
+            {
+              key: "feedback" as const,
+              icon: MessageSquare,
+              title: t("me.menuFeedback"),
+              detail: t("me.feedbackSub"),
+            },
           ]
         : []),
     ];
@@ -2940,6 +3233,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             <Button type="button" variant="ghost" key={key} data-mobile-setting={key}
               className="h-auto min-h-[54px] min-w-0 justify-start gap-3 rounded-none px-1 py-2 text-left"
               onClick={() => {
+                if (key === "plugins") {
+                  triggerHapticSafe("light");
+                  props.onOpenPlugins?.();
+                  return;
+                }
                 if (key !== "feedback") return openMobileSubpage(key);
                 triggerHapticSafe("light");
                 onOpenAboutFeedback?.("feedback");
@@ -2955,9 +3253,126 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     );
   }
 
+  const currentMobileSection = mobileSubpage ?? activeMenu;
   const activeMobileTitle =
-    menuItems.find((m) => m.key === (mobileSubpage ?? activeMenu))?.label ??
-    t("mobile.tabMe");
+    currentMobileSection === "account"
+      ? t("mobile.meAccountSection")
+      : currentMobileSection === "about"
+        ? isStoreChannel
+          ? t("desk.secAboutApp")
+          : t("mobile.settingsMenuAboutUpdates")
+        : menuItems.find((m) => m.key === currentMobileSection)?.label ??
+          t("mobile.tabMe");
+
+  const renderWindowsServiceBridgeRow = (withDivider = false) => {
+    if (!isWinDesktop || !winPrelogin?.supported) return null;
+    const installed = Boolean(winPrelogin.service_installed);
+    const running = Boolean(winPrelogin.service_running);
+    const statusLabel = installed
+      ? running
+        ? t("kuku.winServiceBridgeRunning")
+        : t("kuku.winServiceBridgeStopped")
+      : t("kuku.winServiceBridgeNotInstalled");
+    return (
+      <div
+        data-win-service-bridge-row=""
+        style={{
+          ...(withDivider
+            ? {
+                borderTop: "1px solid var(--border-subtle)",
+                paddingTop: 8,
+              }
+            : {
+                padding: "10px 12px",
+                borderRadius: 9,
+                background: "var(--bg-elevated)",
+                border: "1px solid var(--border-subtle)",
+              }),
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                flexWrap: "wrap",
+              }}
+            >
+              <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                {t("kuku.winServiceBridgeTitle")}
+              </span>
+              <span
+                className={`kr-status-pill ${installed && running ? "online" : ""}`}
+                style={{ fontSize: 10.5 }}
+              >
+                {statusLabel}
+              </span>
+            </div>
+            <div
+              style={{
+                fontSize: withDivider ? 11.5 : 11,
+                color: "var(--text-muted)",
+                marginTop: withDivider ? 0 : 2,
+                lineHeight: withDivider ? 1.4 : 1.45,
+              }}
+            >
+              {t("kuku.winServiceBridgeDesc")}
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant={installed && running ? "outline" : "default"}
+            size="sm"
+            disabled={winPreloginBusy}
+            style={{ flexShrink: 0 }}
+            onClick={() => {
+              setWinPreloginBusy(true);
+              setWinPreloginMsg(null);
+              void remoteApi
+                .installWindowsPreloginService()
+                .then((st) => {
+                  setWinPrelogin(st);
+                  setWinPreloginMsg(t("kuku.winPreLoginSuccessToast"));
+                  onRefreshAgentStatus();
+                })
+                .catch((err: unknown) => {
+                  setWinPreloginMsg(String(err));
+                })
+                .finally(() => setWinPreloginBusy(false));
+            }}
+          >
+            {installed
+              ? t("kuku.winServiceBridgeRepairBtn")
+              : t("kuku.winServiceBridgeInstallBtn")}
+          </Button>
+        </div>
+        {winPreloginMsg && (
+          <div
+            style={{
+              fontSize: 11.5,
+              color: "var(--accent-primary, #6366f1)",
+              fontWeight: 500,
+            }}
+          >
+            {winPreloginMsg}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const desktopToggleGridStyle: CSSProperties = {
     display: "grid",
@@ -3020,6 +3435,125 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         );
       })}
     </div>
+  );
+
+  const renderMacosTccRecoveryBlock = (screenGranted: boolean, inputGranted: boolean) => {
+    if (!isMacDesktop || !desktopPermissions?.supported || (screenGranted && inputGranted)) {
+      return null;
+    }
+    const macPerm = desktopPermissions as typeof desktopPermissions & {
+      macos_bundle_path?: string | null;
+      macos_app_translocated?: boolean;
+      macos_outside_applications?: boolean;
+    };
+    const macOutsideApps = Boolean(
+      macPerm.macos_app_translocated || macPerm.macos_outside_applications
+    );
+    const resetCmd =
+      "tccutil reset ScreenCapture com.kukuvm.remote && tccutil reset Accessibility com.kukuvm.remote";
+    return (
+      <div
+        role="alert"
+        className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5"
+        style={{ display: "flex", flexDirection: "column", gap: 6 }}
+      >
+        <div style={{ fontSize: 12, fontWeight: 600 }}>
+          {t(macOutsideApps ? "macosPerm.outsideAppsWarnTitle" : "macosPerm.staleTccTitle")}
+        </div>
+        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+          {macOutsideApps
+            ? t("macosPerm.outsideAppsWarnDesc", { path: macPerm.macos_bundle_path || "" })
+            : t("macosPerm.staleTccDesc")}
+        </div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          {onResetMacosTcc && (
+            <Button type="button" variant="outline" size="sm" onClick={onResetMacosTcc}>
+              {t("macosPerm.resetTccBtn")}
+            </Button>
+          )}
+          {onRelaunchApp && (
+            <Button type="button" variant="outline" size="sm" onClick={onRelaunchApp}>
+              {t("macosPerm.relaunchBtn")}
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              void copyTextSafe(resetCmd).then((ok) =>
+                onShowToast?.(ok ? t("macosPerm.copyResetCmdToast") : t("desk.copyFailed"))
+              );
+            }}
+          >
+            {t("macosPerm.copyResetCmdBtn")}
+          </Button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderSecurityPrivacyDefaultsCard = () => (
+    <Card
+      id="sec-sec-privacy"
+      data-settings-anchor="sec-sec-privacy"
+      data-flash={flashingAnchor === "sec-sec-privacy" ? "true" : undefined}
+      className="overflow-visible p-5 shadow-none"
+      style={{ gap: 15 }}
+    >
+      <h3 className="text-sm font-semibold">{t("stage.privacyDefaultsTitle")}</h3>
+      <label
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          cursor: "pointer",
+        }}
+      >
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+            {t("stage.prefDefaultBlackoutTitle")}
+          </div>
+          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+            {t("stage.prefDefaultBlackoutDesc")}
+          </div>
+        </div>
+        <Switch
+          checked={stagePrefs.defaultPrivacyBlackoutOnConnect}
+          onCheckedChange={(checked) => {
+            triggerHapticSafe("light");
+            updateStagePrefs({ defaultPrivacyBlackoutOnConnect: checked });
+          }}
+        />
+      </label>
+
+      <label
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          cursor: "pointer",
+        }}
+      >
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+            {t("stage.prefDefaultLockOnExitTitle")}
+          </div>
+          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+            {t("stage.prefDefaultLockOnExitDesc")}
+          </div>
+        </div>
+        <Switch
+          checked={stagePrefs.defaultLockHostOnDisconnect}
+          onCheckedChange={(checked) => {
+            triggerHapticSafe("light");
+            updateStagePrefs({ defaultLockHostOnDisconnect: checked });
+          }}
+        />
+      </label>
+    </Card>
   );
 
   const renderDirectEncryptionCard = (anchorId?: string) => {
@@ -3331,6 +3865,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
               )}
             </div>
+            {props.onOpenPlugins && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                title={isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                aria-label={isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                onClick={props.onOpenPlugins}
+              >
+                <Puzzle />
+              </Button>
+            )}
             {cloudEnabled && !onCloseSettings && props.announcementsButton}
             {cloudEnabled && (
               <Button type="button" variant="ghost" size="icon-sm"
@@ -3400,9 +3946,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               : undefined
           }
         >
-          {/* ================= 1. ACCOUNT & MY DEVICES ================= */}
-          {cloudEnabled && activeMenu === "account" && (
+          {/* ================= 1. ACCOUNT & ABOUT (Clean Core) ================= */}
+          {activeMenu === "account" && (
             <>
+            {cloudEnabled && (
+              <>
               <Card
                 id="sec-account-profile"
                 data-settings-anchor="sec-account-profile"
@@ -3575,11 +4123,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     )}
                     {cloudEnabled && account.cloud_url && (
-                      <div style={{ marginTop: 12 }}>
+                      <div
+                        id="sec-account-totp"
+                        data-flash={flashingAnchor === "sec-account-totp" ? "true" : undefined}
+                        style={{ marginTop: 12 }}
+                      >
                         <TotpTwoFactorPanel
                           status={totpStatus}
                           loading={totpLoading}
-                          locale={language.startsWith("en") ? "en" : "zh"}
+                          locale={language.startsWith("zh") ? "zh" : "en"}
                           onRefresh={refreshTotpStatus}
                           onSetup={(password) => remoteApi.totp2faSetup(password)}
                           onConfirm={(code) => remoteApi.totp2faConfirm(code)}
@@ -3597,6 +4149,32 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         />
                       </div>
                     )}
+                    {cloudEnabled &&
+                      account.cloud_url &&
+                      account.trust_mode !== "temporary" &&
+                      onEnableSessionPrefsSyncWithTotp &&
+                      onUpdateSessionPrefsSyncWithPassphrase &&
+                      onUnlockSessionPrefsSync &&
+                      onDisableSessionPrefsSync && (
+                        <div
+                          id="sec-account-cloud-sync"
+                          data-flash={flashingAnchor === "sec-account-cloud-sync" ? "true" : undefined}
+                        >
+                        <SessionPrefsCloudSyncCard
+                          t={t}
+                          totpEnabled={Boolean(totpStatus?.totp_enabled)}
+                          enabled={sessionPrefsSyncEnabled}
+                          authMode={sessionPrefsSyncAuthMode}
+                          needsUnlock={sessionPrefsSyncNeedsUnlock}
+                          hasCloudEnvelope={hasCloudSessionPrefsEnvelope}
+                          hasLocalPassphrase={hasSessionPrefsSyncPassphrase}
+                          onEnableWithTotp={onEnableSessionPrefsSyncWithTotp}
+                          onUpdateWithPassphrase={onUpdateSessionPrefsSyncWithPassphrase}
+                          onUnlockWithPassphrase={onUnlockSessionPrefsSync}
+                          onDisable={onDisableSessionPrefsSync}
+                        />
+                        </div>
+                      )}
                   </>
                 ) : (
                   <>
@@ -3644,6 +4222,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 )}
 
                 <div
+                  id="sec-account-oauth"
+                  data-flash={flashingAnchor === "sec-account-oauth" ? "true" : undefined}
                   style={{
                     marginTop: 4,
                     paddingTop: 10,
@@ -3940,7 +4520,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   return (
                     <Card
                       id="sec-account-devices"
-                      data-settings-anchor="sec-account-devices"
                       data-flash={flashingAnchor === "sec-account-devices" ? "true" : undefined}
                       className="ku-signed-devices overflow-visible p-5 shadow-none"
                       style={{ display: "flex", flexDirection: "column", gap: 10 }}
@@ -4114,11 +4693,77 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               {isWebControllerRuntime() && (
                 <div
                   id="sec-account-web-state"
-                  data-settings-anchor="sec-account-web-state"
                   data-flash={flashingAnchor === "sec-account-web-state" ? "true" : undefined}
                 >
                   <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
                 </div>
+              )}
+              </>
+            )}
+
+              {!isMobile && (
+              <Card
+                id="sec-about-app"
+                data-settings-anchor="sec-about-app"
+                data-flash={flashingAnchor === "sec-about-app" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 16, fontWeight: 700 }}>{t("app.brand")}</div>
+                    <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
+                      {t("app.aboutCurrentVersion", {
+                        version: flavorInfo?.app_version ?? "0.1.9",
+                      })}{" "}
+                      · {t("app.aboutPlatformBadge", { platform: flavorInfo?.os_platform ?? "native" })}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {cloudEnabled && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => onOpenAboutFeedback?.("feedback")}
+                      >
+                        {t("app.aboutFeedbackEntryBtn")}
+                      </Button>
+                    )}
+                    {!isStoreChannel && cloudEnabled && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => onOpenAboutFeedback?.("about", { focusChangelog: true })}
+                      >
+                        {t("app.aboutChangelogHeading")}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                {!isStoreChannel && cloudEnabled && (
+                  <div
+                    id="sec-about-update"
+                    className="border-t border-border/60 pt-3"
+                  >
+                    <AppUpdateCard
+                      currentVersion={flavorInfo?.app_version ?? "0.1.9"}
+                      language={language}
+                      t={t}
+                      onShowToast={onShowToast}
+                      hasActiveRemoteSession={Boolean(hosts?.some((h) => h.connected))}
+                    />
+                  </div>
+                )}
+              </Card>
               )}
             </>
           )}
@@ -4299,6 +4944,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               onClick={onOpenAddPeerModal}
                             >
                               {t("hosts.openAddPeerBtn")}
+                            </Button>
+                          )}
+                          {privateCloud?.enabled && onClearPrivateCloud && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="text-destructive hover:text-destructive"
+                              style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                              onClick={onClearPrivateCloud}
+                            >
+                              {t("hosts.selfHostedDisconnectOfficialBtn")}
                             </Button>
                           )}
                         </div>
@@ -6001,108 +6658,209 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             </>
           )}
 
-          {/* ================= 3. HOST & SECURITY PROTECTION ================= */}
+          {/* ================= 3. SECURITY & PERMISSIONS (Clean Core) ================= */}
           {activeMenu === "security" && (
             <>
-              {isMobile && (
-                <Card
-                  id="sec-sec-app-lock"
-                  data-settings-anchor="sec-sec-app-lock"
-                  data-flash={flashingAnchor === "sec-sec-app-lock" ? "true" : undefined}
-                  className="overflow-visible p-5 shadow-none"
-                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              <Card
+                id="sec-perm-system"
+                data-settings-anchor="sec-perm-system"
+                data-flash={flashingAnchor === "sec-perm-system" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div>
+                    <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("permCenter.systemTitle")}</div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                      {t("permCenter.systemDesc")}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <Button type="button" variant="outline" size="sm" onClick={onRequestCapturePerm}>
+                      {t("agentShield.capturePermBtn")}
+                    </Button>
+                    <Button type="button" variant="outline" size="sm" onClick={onOpenA11yWizard}>
+                      {t("agentShield.a11yPermBtn")}
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+
+              <Card
+                id="sec-sec-host-access"
+                data-settings-anchor="sec-sec-host-access"
+                data-flash={flashingAnchor === "sec-sec-host-access" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div>
+                    <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("plugins.coreHostAccessCardTitle")}</div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                      {t("plugins.coreHostAccessCardDesc")}
+                    </div>
+                  </div>
+                  {agentHostStatus?.supported && (
+                    <Switch
+                      checked={Boolean(agentHostStatus.listening)}
+                      onCheckedChange={(checked) => {
+                        if (checked) onResumeAgentHost();
+                        else onEmergencyStopAgent();
+                      }}
+                    />
+                  )}
+                </div>
+                {agentHostStatus?.supported && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <Input
+                        type="password"
+                        value={agentPinDraft}
+                        onChange={(ev) => setAgentPinDraft(ev.target.value)}
+                        placeholder={t("agentShield.pinSetPlaceholderActive")}
+                        className="h-8 max-w-xs text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => onSaveAgentPin(agentPinDraft.trim() || null)}
+                      >
+                        {t("agentShield.pinSetBtn")}
+                      </Button>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={onRotateDynamicToken}
+                    >
+                      {t("kuku.secDynamicTokenRotate")}
+                    </Button>
+                  </div>
+                )}
+              </Card>
+
+              <Card
+                id="sec-sec-app-lock"
+                data-settings-anchor="sec-sec-app-lock"
+                data-flash={flashingAnchor === "sec-sec-app-lock" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("kuku.appLockCardTitle")}</span>
+                  {appLockConfig.enabled && <span className="kr-status-pill online">ON</span>}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                  {!appLockConfig.enabled
+                    ? t(isMobile ? "kuku.appLockStatusOff" : "kuku.appLockCardDescDesktop")
+                    : `${
+                        appLockConfig.mode === "gesture"
+                          ? t("kuku.appLockStatusGesture")
+                          : appLockConfig.mode === "password"
+                            ? t("kuku.appLockStatusPassword")
+                            : t("kuku.appLockStatusPin")
+                      }${appLockConfig.biometricEnabled ? t("kuku.appLockBioSuffix") : ""}`}
+                </div>
+                {appLockConfig.enabled && onUpdateAppLockConfig && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, cursor: "pointer" }}>
+                      <span style={{ fontSize: 12, fontWeight: 600 }}>{t("kuku.appLockOnStartupLabel")}</span>
+                      <Switch
+                        checked={appLockConfig.lockOnStartup}
+                        onCheckedChange={(checked) => onUpdateAppLockConfig({ lockOnStartup: checked })}
+                      />
+                    </label>
+                    {!isMobile && (
+                      <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, cursor: "pointer" }}>
+                        <span style={{ fontSize: 12, fontWeight: 600 }}>{t("kuku.appLockOnMinimizeLabel")}</span>
+                        <Switch
+                          checked={appLockConfig.lockOnMinimize}
+                          onCheckedChange={(checked) => onUpdateAppLockConfig({ lockOnMinimize: checked })}
+                        />
+                      </label>
+                    )}
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                      <span style={{ fontSize: 12, fontWeight: 600 }}>{t("kuku.appLockIdleLabel")}</span>
+                      <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                        {APP_LOCK_IDLE_OPTIONS.map((mins) => (
+                          <Button
+                            key={mins}
+                            type="button"
+                            size="xs"
+                            variant={appLockConfig.idleLockMinutes === mins ? "default" : "outline"}
+                            aria-pressed={appLockConfig.idleLockMinutes === mins}
+                            onClick={() => onUpdateAppLockConfig({ idleLockMinutes: mins })}
+                          >
+                            {mins === 0 ? t("kuku.appLockIdleOff") : t("kuku.appLockIdleMins", { mins })}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <Button type="button" variant={appLockConfig.enabled ? "outline" : "default"}
+                    className={isMobile ? "h-10 flex-1" : ""} size={isMobile ? undefined : "sm"} onClick={onOpenAppLockSetup}>
+                    {appLockConfig.enabled ? t("kuku.appLockManageBtn") : t("kuku.appLockSetupBtn")}
+                  </Button>
+                  {appLockConfig.enabled && (
+                    <Button type="button" variant="outline" className={isMobile ? "h-10 flex-1" : ""} size="sm" onClick={onLockNow}>
+                      <Lock className="size-3.5" />
+                      <span>{t("kuku.appLockNowBtn")}</span>
+                    </Button>
+                  )}
+                </div>
+              </Card>
+
+              {/* Core Host Shield & Auth Policy (always visible in Security) */}
+                <>
+                  {!isWebControllerRuntime() && !agentHostStatus && (
+                    <Card
+                      id="sec-sec-host-shield"
+                      data-settings-anchor="sec-sec-host-shield"
+                      data-flash={flashingAnchor === "sec-sec-host-shield" ? "true" : undefined}
+                      className="overflow-visible p-5 shadow-none"
+                      style={{ display: "flex", flexDirection: "column", gap: 10 }}
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("kuku.appLockCardTitle")}</span>
-                    {appLockConfig.enabled && <span className="kr-status-pill online">ON</span>}
+                    <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.meShieldSection")}</span>
                   </div>
-                  <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                    {!appLockConfig.enabled
-                      ? t("kuku.appLockStatusOff")
-                      : `${
-                          appLockConfig.mode === "gesture"
-                            ? t("kuku.appLockStatusGesture")
-                            : t("kuku.appLockStatusPin")
-                        }${appLockConfig.biometricEnabled ? t("kuku.appLockBioSuffix") : ""}`}
+                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    {t("desk.railHostLoading")}
                   </div>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <Button type="button" variant={appLockConfig.enabled ? "outline" : "default"}
-                      className="h-10 flex-1" onClick={onOpenAppLockSetup}>
-                      {appLockConfig.enabled ? t("kuku.appLockManageBtn") : t("kuku.appLockSetupBtn")}
+                  <div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => (onRefreshAgentHostStatus ?? onRefreshAgentStatus)()}
+                    >
+                      {t("desk.railHostRetry")}
                     </Button>
-                    {appLockConfig.enabled && (
-                      <Button type="button" variant="outline" size="sm" style={{ flex: 1 }} onClick={onLockNow}>
-                        {t("kuku.appLockNowBtn")}
-                      </Button>
-                    )}
                   </div>
                 </Card>
               )}
 
-              {/* Controller-side privacy defaults applied to remote hosts this client controls */}
-              <Card
-                id="sec-sec-privacy"
-                data-settings-anchor="sec-sec-privacy"
-                data-flash={flashingAnchor === "sec-sec-privacy" ? "true" : undefined}
-                className="overflow-visible p-5 shadow-none"
-                style={{ gap: 15 }}
-              >
-                <h3 className="text-sm font-semibold">{t("stage.privacyDefaultsTitle")}</h3>
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {t("stage.prefDefaultBlackoutTitle")}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                      {t("stage.prefDefaultBlackoutDesc")}
-                    </div>
-                  </div>
-                  <Switch
-                    checked={stagePrefs.defaultPrivacyBlackoutOnConnect}
-                    onCheckedChange={(checked) => {
-                      triggerHapticSafe("light");
-                      updateStagePrefs({ defaultPrivacyBlackoutOnConnect: checked });
-                    }}
-                  />
-                </label>
+              {!agentHostStatus?.supported && (
+                <>
+                  {/* Controller-side privacy defaults applied to remote hosts this client controls */}
+                  {renderSecurityPrivacyDefaultsCard()}
 
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {t("stage.prefDefaultLockOnExitTitle")}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                      {t("stage.prefDefaultLockOnExitDesc")}
-                    </div>
-                  </div>
-                  <Switch
-                    checked={stagePrefs.defaultLockHostOnDisconnect}
-                    onCheckedChange={(checked) => {
-                      triggerHapticSafe("light");
-                      updateStagePrefs({ defaultLockHostOnDisconnect: checked });
-                    }}
-                  />
-                </label>
-              </Card>
-
-              {/* Direct LAN & P2P Encryption Tiers (always visible in Security too) */}
-              {renderDirectEncryptionCard("sec-sec-encryption")}
+                  {/* Direct LAN & P2P Encryption Tiers (always visible in Security too) */}
+                  {renderDirectEncryptionCard("sec-sec-encryption")}
+                </>
+              )}
 
               {agentHostStatus?.supported &&
                 (() => {
@@ -6127,11 +6885,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     : t("agentShield.a11yPermBtn");
                   const missingPerms: string[] = [];
                   if (!screenGranted) missingPerms.push(screenPermLabel);
-                  if (!inputGranted) missingPerms.push(inputPermLabel);
+                  if (!isIosMobile && !inputGranted) missingPerms.push(inputPermLabel);
                   const desktopTerminalReady =
                     !isNativeMobilePlatform && agentHostStatus.allow_remote_terminal !== false;
-                  const permissionsReady = missingPerms.length === 0 || desktopTerminalReady;
-                  const missingSeparator = language.startsWith("zh") ? "\u3001" : ", ";
+                  const normMissingLang = normalizeLocaleCode(language);
+                  const missingSeparator =
+                    normMissingLang === "zh-CN" ||
+                    normMissingLang === "zh-TW" ||
+                    normMissingLang === "ja"
+                      ? "\u3001"
+                      : ", ";
 
                   return (
                     <>
@@ -6326,7 +7089,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       ) : (
                         <Button
                           size="sm"
-                          disabled={!permissionsReady}
+                          disabled={isNativeMobilePlatform && !isIosMobile ? !inputGranted : false}
                           onClick={onResumeAgentHost}
                         >
                           {t("agentShield.resumeHostBtn")}
@@ -6394,6 +7157,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {t("agentShield.iosFilesAppTip")}
                         </div>
                       )}
+
+                      {renderMacosTccRecoveryBlock(screenGranted, inputGranted)}
 
                       {desktopPermissions?.platform === "linux" &&
                         (!screenGranted ||
@@ -6641,12 +7406,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 {t("kuku.winAdminTitle")}
                               </div>
                               <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.4 }}>
-                                {t("kuku.winAdminDesc")}
+                                {!desktopPermissions.is_elevated && desktopPermissions.service_bridge_ready
+                                  ? t("kuku.winAdminServiceElevateDesc")
+                                  : t("kuku.winAdminDesc")}
                               </div>
                             </div>
                             <Button
                               type="button"
-                              variant={desktopPermissions.is_elevated ? "outline" : "default"} size="sm"
+                              variant={
+                                desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                                  ? "outline"
+                                  : "default"
+                              }
+                              size="sm"
                               disabled={Boolean(desktopPermissions.is_elevated)}
                               style={{
                                 flexShrink: 0,
@@ -6656,7 +7428,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 color: desktopPermissions.is_elevated
                                   ? "var(--online-text)"
                                   : undefined,
-                                cursor: desktopPermissions.is_elevated ? "default" : "pointer",
+                                cursor: desktopPermissions.is_elevated
+                                  ? "default"
+                                  : "pointer",
                               }}
                               onClick={() => {
                                 if (!desktopPermissions.is_elevated) {
@@ -6666,9 +7440,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             >
                               {desktopPermissions.is_elevated
                                 ? t("kuku.winAdminReady")
-                                : t("kuku.winAdminBtn")}
+                                : desktopPermissions.service_bridge_ready
+                                  ? t("kuku.winAdminServiceReadyElevate")
+                                  : t("kuku.winAdminBtn")}
                             </Button>
                           </div>
+
+                          {renderWindowsServiceBridgeRow(true)}
                         </div>
                       )}
 
@@ -6730,6 +7508,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       )}
                     </Card>
 
+                    {/* Controller-side privacy defaults applied to remote hosts this client controls */}
+                    {renderSecurityPrivacyDefaultsCard()}
+
+                    {/* Direct LAN & P2P Encryption Tiers (always visible in Security too) */}
+                    {renderDirectEncryptionCard("sec-sec-encryption")}
+
                     <Card
                       id="sec-sec-auth-policy"
                       data-settings-anchor="sec-sec-auth-policy"
@@ -6742,7 +7526,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
 
                       {/* Unified Coexisting Auth Policy Banner + Independent Dynamic Code & Custom Password Cards */}
-                      {agentHostStatus.mobile_self_account_only ? (
+                      {agentHostStatus.mobile_self_account_only && account?.signed_in ? (
                         <Alert
                           style={{
                             background: "rgba(245, 158, 11, 0.10)",
@@ -6759,6 +7543,22 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </Alert>
                       ) : (
                         <>
+                      {agentHostStatus.mobile_self_account_only && !account?.signed_in && (
+                        <Alert
+                          style={{
+                            background: "rgba(245, 158, 11, 0.10)",
+                            borderColor: "rgba(245, 158, 11, 0.36)",
+                          }}
+                        >
+                          <ShieldCheck className="size-4" />
+                          <AlertTitle style={{ fontSize: 12.5, fontWeight: 700 }}>
+                            {t("agentShield.mobileUnsignedLanSettingsTitle")}
+                          </AlertTitle>
+                          <AlertDescription style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                            {t("agentShield.mobileUnsignedLanSettingsDesc")}
+                          </AlertDescription>
+                        </Alert>
+                      )}
                       <div
                         style={{
                           padding: "9px 11px",
@@ -7014,6 +7814,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
 
                       {!isWebControllerRuntime() && agentHostStatus && (
+                        <div
+                          id="sec-sec-host-totp"
+                          data-settings-anchor="sec-sec-host-totp"
+                          data-flash={flashingAnchor === "sec-sec-host-totp" ? "true" : undefined}
+                        >
                         <HostConnectionTotpPanel
                           status={hostTotpStatus}
                           hasStaticPin={Boolean(
@@ -7035,6 +7840,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             await copyTextSafe(secret);
                           }}
                         />
+                        </div>
                       )}
 
                       {!agentHostStatus.dynamic_token_enabled &&
@@ -7084,6 +7890,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         };
                         return (
                           <div
+                            id="sec-sec-agent-only"
+                            data-settings-anchor="sec-sec-agent-only"
+                            data-flash={flashingAnchor === "sec-sec-agent-only" ? "true" : undefined}
                             style={{
                               borderTop: "1px solid var(--border-subtle)",
                               paddingTop: 10,
@@ -7219,6 +8028,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       })()}
 
                       <div
+                        id="sec-sec-trusted-audit"
+                        data-settings-anchor="sec-sec-trusted-audit"
+                        data-flash={flashingAnchor === "sec-sec-trusted-audit" ? "true" : undefined}
                         style={{
                           borderTop: "1px solid var(--border-subtle)",
                           paddingTop: 9,
@@ -7408,9 +8220,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     </Card>
 
-                      {!isNativeMobilePlatform &&
-                        (props.onUpdateTerminalAndMcpOptions ||
-                          props.onUpdatePortMappingOptions) && (
+                      {(props.onUpdateTerminalAndMcpOptions ||
+                        (!isNativeMobilePlatform &&
+                          props.onUpdatePortMappingOptions)) && (
                         <Card
                           id="sec-sec-terminal-mcp"
                           data-settings-anchor="sec-sec-terminal-mcp"
@@ -7419,50 +8231,54 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           style={{ display: "flex", flexDirection: "column", gap: 12 }}
                         >
                           <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                            {t("mcpHost.sectionTitle")}
+                            {t(isNativeMobilePlatform ? "mcpHost.allowMcpTitle" : "mcpHost.sectionTitle")}
                           </div>
 
                           {props.onUpdateTerminalAndMcpOptions && (
                           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
 
                           <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
-                            <label style={desktopToggleTileStyle}>
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("mcpHost.allowRemoteTerminalTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("mcpHost.allowRemoteTerminalDesc")}
-                                </div>
-                              </div>
-                              <Switch
-                                checked={agentHostStatus.allow_remote_terminal !== false}
-                                onCheckedChange={(checked) =>
-                                  props.onUpdateTerminalAndMcpOptions?.({
-                                    allowRemoteTerminal: checked,
-                                  })
-                                }
-                              />
-                            </label>
+                            {!isNativeMobilePlatform && (
+                              <>
+                                <label style={desktopToggleTileStyle}>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                      {t("mcpHost.allowRemoteTerminalTitle")}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                      {t("mcpHost.allowRemoteTerminalDesc")}
+                                    </div>
+                                  </div>
+                                  <Switch
+                                    checked={agentHostStatus.allow_remote_terminal !== false}
+                                    onCheckedChange={(checked) =>
+                                      props.onUpdateTerminalAndMcpOptions?.({
+                                        allowRemoteTerminal: checked,
+                                      })
+                                    }
+                                  />
+                                </label>
 
-                            <label style={desktopToggleTileStyle}>
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("bento.allowGuestPowerTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("bento.allowGuestPowerDesc")}
-                                </div>
-                              </div>
-                              <Switch
-                                checked={Boolean(agentHostStatus.allow_guest_power_control)}
-                                onCheckedChange={(checked) =>
-                                  props.onUpdateTerminalAndMcpOptions?.({
-                                    allowGuestPowerControl: checked,
-                                  })
-                                }
-                              />
-                            </label>
+                                <label style={desktopToggleTileStyle}>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                      {t("bento.allowGuestPowerTitle")}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                      {t("bento.allowGuestPowerDesc")}
+                                    </div>
+                                  </div>
+                                  <Switch
+                                    checked={Boolean(agentHostStatus.allow_guest_power_control)}
+                                    onCheckedChange={(checked) =>
+                                      props.onUpdateTerminalAndMcpOptions?.({
+                                        allowGuestPowerControl: checked,
+                                      })
+                                    }
+                                  />
+                                </label>
+                              </>
+                            )}
 
                             <label style={desktopToggleTileStyle}>
                               <div style={{ minWidth: 0 }}>
@@ -7483,26 +8299,75 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               />
                             </label>
 
-                            <label style={desktopToggleTileStyle}>
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("micUplink.allowHostTitle")}
+                            {!isNativeMobilePlatform && (
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("micUplink.allowHostTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("micUplink.allowHostDesc")}
+                                  </div>
                                 </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("micUplink.allowHostDesc")}
-                                </div>
-                              </div>
-                              <Switch
-                                checked={Boolean(agentHostStatus.allow_mic_uplink)}
-                                onCheckedChange={(checked) => {
-                                  void remoteApi
-                                    .setHostAllowMicUplink(checked)
-                                    .then(() => onRefreshAgentStatus())
-                                    .catch((err) => onShowToast?.(localizeRemoteError(err, t)));
-                                }}
-                              />
-                            </label>
+                                <Switch
+                                  checked={Boolean(agentHostStatus.allow_mic_uplink)}
+                                  onCheckedChange={(checked) => {
+                                    void remoteApi
+                                      .setHostAllowMicUplink(checked)
+                                      .then(() => onRefreshAgentStatus())
+                                      .catch((err) => onShowToast?.(localizeRemoteError(err, t)));
+                                  }}
+                                />
+                              </label>
+                            )}
                           </div>
+
+                          {agentHostStatus.mcp_allowed && !agentHostStatus.listening && (
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 10,
+                                flexWrap: "wrap",
+                                padding: "8px 10px",
+                                borderRadius: 8,
+                                background: "rgba(245, 158, 11, 0.1)",
+                                border: "1px solid rgba(245, 158, 11, 0.35)",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  flex: "1 1 200px",
+                                  minWidth: 0,
+                                  fontSize: 11.5,
+                                  color: "var(--status-warning, #f59e0b)",
+                                  lineHeight: 1.45,
+                                }}
+                              >
+                                {t("mcpHost.hostPausedHint")}
+                              </div>
+                              {isNativeMobilePlatform && !isIosMobile && !inputGranted ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={onOpenA11yWizard}
+                                >
+                                  {t("agentShield.a11yPermBtn")}
+                                </Button>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={onResumeAgentHost}
+                                >
+                                  {t("agentShield.resumeHostBtn")}
+                                </Button>
+                              )}
+                            </div>
+                          )}
 
                           {agentHostStatus.mcp_allowed && (
                             <div
@@ -7518,17 +8383,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 fontSize: 11.5,
                               }}
                             >
-                              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                                <Switch
-                                  checked={agentHostStatus.mcp_allow_terminal_exec !== false}
-                                  onCheckedChange={(checked) =>
-                                    props.onUpdateTerminalAndMcpOptions?.({
-                                      mcpAllowTerminalExec: checked,
-                                    })
-                                  }
-                                />
-                                <span>{t("mcpHost.scopeTerminal")}</span>
-                              </label>
+                              {!isNativeMobilePlatform && (
+                                <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                                  <Switch
+                                    checked={agentHostStatus.mcp_allow_terminal_exec !== false}
+                                    onCheckedChange={(checked) =>
+                                      props.onUpdateTerminalAndMcpOptions?.({
+                                        mcpAllowTerminalExec: checked,
+                                      })
+                                    }
+                                  />
+                                  <span>{t("mcpHost.scopeTerminal")}</span>
+                                </label>
+                              )}
                               <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
                                 <Switch
                                   checked={agentHostStatus.mcp_allow_file_read !== false}
@@ -7579,7 +8446,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           </div>
                           )}
 
-                      {props.onUpdatePortMappingOptions && (
+                      {!isNativeMobilePlatform && props.onUpdatePortMappingOptions && (
                         <div
                           style={{
                             borderTop: "1px solid var(--border-subtle)",
@@ -7700,14 +8567,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       )}
 
                       <Card
-                        id="sec-sec-persistence"
-                        data-settings-anchor="sec-sec-persistence"
-                        data-flash={flashingAnchor === "sec-sec-persistence" ? "true" : undefined}
+                        id="sec-sec-guard-lan"
+                        data-settings-anchor="sec-sec-guard-lan"
+                        data-flash={flashingAnchor === "sec-sec-guard-lan" ? "true" : undefined}
                         className="overflow-visible p-5 shadow-none"
                         style={{ display: "flex", flexDirection: "column", gap: 12 }}
                       >
                         <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                          {t("kuku.hostPersistenceSection")}
+                          {t("desk.secSecGuardLan")}
                         </div>
 
                         {(agentHostStatus.active_controllers?.length ?? 0) > 0 &&
@@ -7757,25 +8624,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         {!isNativeMobilePlatform ? (
                           <>
                             <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
-                              <label style={desktopToggleTileStyle}>
-                                <div style={{ minWidth: 0 }}>
-                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                    {t("kuku.rememberHostStateTitle")}
-                                  </div>
-                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                    {t("kuku.rememberHostStateDesc")}
-                                  </div>
-                                </div>
-                                <Switch
-                                  checked={agentHostStatus.remember_hosting_state ?? true}
-                                  onCheckedChange={(checked) =>
-                                    onUpdateHostPreferences?.({
-                                      rememberHostingState: checked,
-                                    })
-                                  }
-                                />
-                              </label>
-
                               <label style={desktopToggleTileStyle}>
                                 <div style={{ minWidth: 0 }}>
                                   <div style={{ fontSize: 12.5, fontWeight: 600 }}>
@@ -7850,6 +8698,1081 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 </div>
                                 {renderHostMinDirectEncryptionButtons(true)}
                               </div>
+                            </div>
+
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 6,
+                                padding: "8px 10px",
+                                borderRadius: 9,
+                                background: "var(--bg-elevated)",
+                                border: "1px solid var(--border-subtle)",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.guardBannerModeTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                                  {t("kuku.guardBannerModeDesc")}
+                                </div>
+                              </div>
+                              <KrSelect
+                                className="kr-input"
+                                ariaLabel={t("kuku.guardBannerModeTitle")}
+                                style={{ height: 32, fontSize: 12.5 }}
+                                value={agentHostStatus.guard_banner_mode || "lan_silent"}
+                                onChange={(nextMode) => {
+                                  if (onUpdateHostPreferences) {
+                                    onUpdateHostPreferences({ guardBannerMode: nextMode });
+                                  } else {
+                                    void remoteApi
+                                      .setAgentHostPreferences({ guardBannerMode: nextMode })
+                                      .then(() => onRefreshAgentStatus());
+                                  }
+                                }}
+                                options={[
+                                  { value: "lan_silent", label: t("kuku.guardBannerModeLanSilent") },
+                                  { value: "always_show", label: t("kuku.guardBannerModeAlwaysShow") },
+                                  { value: "always_silent", label: t("kuku.guardBannerModeAlwaysSilent") },
+                                ]}
+                              />
+                            </div>
+
+                            <label style={desktopToggleTileStyle}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.guardHidePauseHostBtnTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.guardHidePauseHostBtnDesc")}
+                                </div>
+                              </div>
+                              <Switch
+                                checked={hideGuardPauseHostBtn}
+                                onCheckedChange={(checked) =>
+                                  handleToggleHideGuardPauseHostBtn(checked)
+                                }
+                              />
+                            </label>
+
+                          </>
+                        ) : (
+                          <>
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.rememberHostStateTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.rememberHostStateDesc")}
+                                </div>
+                              </div>
+                              <Switch
+                                checked={agentHostStatus.remember_hosting_state ?? true}
+                                onCheckedChange={(checked) =>
+                                  onUpdateHostPreferences?.({
+                                    rememberHostingState: checked,
+                                  })
+                                }
+                              />
+                            </label>
+
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.lanOnlyModeTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.lanOnlyModeDesc")}
+                                </div>
+                              </div>
+                              <Switch
+                                checked={Boolean(agentHostStatus.lan_only_mode)}
+                                onCheckedChange={(checked) => {
+                                  const next = checked;
+                                  if (onUpdateHostPreferences) {
+                                    onUpdateHostPreferences({ lanOnlyMode: next });
+                                  } else {
+                                    void remoteApi
+                                      .setAgentHostPreferences({ lanOnlyMode: next })
+                                      .then(() => onRefreshAgentStatus());
+                                  }
+                                }}
+                              />
+                            </label>
+
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                                paddingLeft: 12,
+                                borderLeft: "2px solid var(--border-subtle)",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12, fontWeight: 600 }}>
+                                  {t("kuku.lanAllowOverlayMeshTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.lanAllowOverlayMeshDesc")}
+                                </div>
+                              </div>
+                              <Switch
+                                checked={agentHostStatus.lan_allow_overlay_mesh ?? true}
+                                onCheckedChange={(checked) => {
+                                  const next = checked;
+                                  if (onUpdateHostPreferences) {
+                                    onUpdateHostPreferences({ lanAllowOverlayMesh: next });
+                                  } else {
+                                    void remoteApi
+                                      .setAgentHostPreferences({ lanAllowOverlayMesh: next })
+                                      .then(() => onRefreshAgentStatus());
+                                  }
+                                }}
+                              />
+                            </label>
+
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.hostMinDirectEncTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.hostMinDirectEncDesc")}
+                                </div>
+                              </div>
+                              {renderHostMinDirectEncryptionButtons(true)}
+                            </div>
+
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.guardHidePauseHostBtnTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.guardHidePauseHostBtnDesc")}
+                                </div>
+                              </div>
+                              <Switch
+                                checked={hideGuardPauseHostBtn}
+                                onCheckedChange={(checked) =>
+                                  handleToggleHideGuardPauseHostBtn(checked)
+                                }
+                              />
+                            </label>
+
+                            {!isDesktopPerms && !isIosMobile && (
+                              <div
+                                style={{
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 6,
+                                  padding: "8px 10px",
+                                  borderRadius: 9,
+                                  background: "var(--bg-elevated)",
+                                  border: "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.mobileGuardOverlayModeTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                                    {t("kuku.mobileGuardOverlayModeDesc")}
+                                  </div>
+                                </div>
+                                <KrSelect
+                                  className="kr-input"
+                                  ariaLabel={t("kuku.mobileGuardOverlayModeTitle")}
+                                  style={{ height: 32, fontSize: 12.5 }}
+                                  value={agentHostStatus.mobile_guard_overlay_mode || "expanded"}
+                                  onChange={(nextMode) => {
+                                    if (onUpdateHostPreferences) {
+                                      onUpdateHostPreferences({ mobileGuardOverlayMode: nextMode });
+                                    } else {
+                                      void remoteApi
+                                        .setAgentHostPreferences({ mobileGuardOverlayMode: nextMode })
+                                        .then(() => onRefreshAgentStatus());
+                                    }
+                                  }}
+                                  options={[
+                                    {
+                                      value: "expanded",
+                                      label: t("kuku.mobileGuardOverlayModeExpanded"),
+                                    },
+                                    {
+                                      value: "collapsed",
+                                      label: t("kuku.mobileGuardOverlayModeCollapsed"),
+                                    },
+                                    {
+                                      value: "keep_alive_mini",
+                                      label: t("kuku.mobileGuardOverlayModeKeepAliveMini"),
+                                    },
+                                  ]}
+                                />
+                              </div>
+                            )}
+
+                            {!isDesktopPerms &&
+                              !isIosMobile &&
+                              onOpenMobileAutostartWizard && (
+                                <Button
+                                  type="button"
+                                  variant="outline" size="sm"
+                                  onClick={onOpenMobileAutostartWizard}
+                                >
+                                  {t("kuku.mobileAutostartBtn")}
+                                </Button>
+                              )}
+                          </>
+                        )}
+                    </Card>
+                    </>
+                  );
+                })()}
+                </>
+
+              {Boolean(pluginSnapshot.plugins["kuku.power-control"]?.enabled) && !isWebControllerRuntime() && (
+                <Card
+                  id="sec-sec-remote-power"
+                  data-settings-anchor="sec-sec-remote-power"
+                  data-flash={flashingAnchor === "sec-sec-remote-power" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 14 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Power className="size-4 text-primary" aria-hidden="true" />
+                    <span style={{ fontSize: 14.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("desk.secRemotePower")}
+                    </span>
+                  </div>
+                  {!isNativeMobilePlatform && agentHostStatus?.supported && (
+                    <HostWolConfigCard
+                      agentHostStatus={agentHostStatus}
+                      onRefreshAgentStatus={onRefreshAgentStatus}
+                      onShowToast={onShowToast}
+                      t={t}
+                      standalone
+                    />
+                  )}
+                  <RemotePowerWebhookSettings
+                    t={t}
+                    cloudNodes={cloudNodes}
+                    hosts={hosts}
+                    selfDeviceId={selfDeviceId}
+                    onShowToast={onShowToast}
+                    hasHostWolAbove={!isNativeMobilePlatform && Boolean(agentHostStatus?.supported)}
+                    accountSignedIn={Boolean(account?.signed_in)}
+                    isTemporaryAccount={account?.trust_mode === "temporary"}
+                    powerWebhookSyncEnabled={powerWebhookSyncEnabled}
+                    powerWebhookSyncNeedsUnlock={powerWebhookSyncNeedsUnlock}
+                    hasCloudPowerWebhookEnvelope={hasCloudPowerWebhookEnvelope}
+                    hasSyncPassphrase={hasSessionPrefsSyncPassphrase}
+                    onUpdatePowerWebhookCloudSync={onUpdatePowerWebhookCloudSync}
+                    onUnlockPowerWebhookCloudSync={onUnlockPowerWebhookCloudSync}
+                  />
+                </Card>
+              )}
+
+              {Boolean(pluginSnapshot.plugins["kuku.mcp-gateway"]?.enabled) && !isNativeMobilePlatform && mcpGateway && (
+                <Card
+                  id="sec-sec-mcp-gateway"
+                  data-settings-anchor="sec-sec-mcp-gateway"
+                  data-flash={flashingAnchor === "sec-sec-mcp-gateway" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ fontSize: 14.5, fontWeight: 700 }}>
+                      {t("mcpHost.gatewayCardTitle")}
+                    </span>
+                    {mcpGateway.running && (
+                      <span className="kr-status-pill online">
+                        {t("mcpHost.gatewayOnlineBadge", { count: mcpGateway.tool_count })}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    {t("mcpHost.gatewayDesc")}
+                  </div>
+                  <div
+                    style={{
+                      padding: "6px 9px",
+                      borderRadius: 7,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                      fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                      fontSize: 11.5,
+                      color: "var(--text-secondary)",
+                      wordBreak: "break-all",
+                    }}
+                  >
+                    {mcpGateway.http_url}
+                  </div>
+                  <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                    <label style={desktopToggleTileStyle}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("mcpHost.gatewayEnableTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("mcpHost.gatewayEnableDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={mcpGateway.running}
+                        onCheckedChange={(checked) => {
+                          void remoteApi
+                            .setMcpGatewayEnabled(checked)
+                            .then((next) => {
+                              setMcpGateway(next);
+                              window.dispatchEvent(new CustomEvent("kuku-mcp-pause-changed"));
+                            })
+                            .catch(() => {});
+                        }}
+                      />
+                    </label>
+                    <label style={desktopToggleTileStyle}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("mcpHost.gatewayAllowOperateTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("mcpHost.gatewayAllowOperateDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={mcpGateway.allow_agent_operate}
+                        onCheckedChange={(checked) => {
+                          void remoteApi
+                            .setMcpAllowOperate(checked)
+                            .then((next) => setMcpGateway(next))
+                            .catch(() => {});
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      border: mcpEmergencyPaused
+                        ? "1px solid rgba(248, 113, 113, 0.55)"
+                        : "1px solid var(--border-subtle)",
+                      background: mcpEmergencyPaused
+                        ? "rgba(239, 68, 68, 0.14)"
+                        : "var(--bg-elevated)",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("mcpHost.humanPauseTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("mcpHost.humanPauseDesc")} (Ctrl+Alt+Shift+P)
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant={mcpEmergencyPaused ? "destructive" : "outline"} size="sm"
+                      style={
+                        mcpEmergencyPaused
+                          ? { background: "#dc2626", borderColor: "#ef4444", color: "#fff" }
+                          : undefined
+                      }
+                      onClick={() => void handleToggleMcpHumanPause()}
+                    >
+                      {mcpEmergencyPaused
+                        ? t("mcpHost.humanPauseResumeBtn")
+                        : t("mcpHost.humanPauseBtn")}
+                    </Button>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <Button
+                      type="button"
+                      size="sm"
+                      style={{ flex: 1 }}
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.writeText(mcpGateway.stdio_config_json)
+                          .then(() => {
+                            setMcpCopiedNotice(true);
+                            window.setTimeout(() => setMcpCopiedNotice(false), 2200);
+                          })
+                          .catch(() => {});
+                      }}
+                    >
+                      {t("mcpHost.gatewayCopyStdio")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline" size="sm"
+                      style={{ flex: 1 }}
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.writeText(mcpGateway.http_config_json)
+                          .then(() => {
+                            setMcpCopiedNotice(true);
+                            window.setTimeout(() => setMcpCopiedNotice(false), 2200);
+                          })
+                          .catch(() => {});
+                      }}
+                    >
+                      {t("mcpHost.gatewayCopyHttp")}
+                    </Button>
+                  </div>
+                  {mcpCopiedNotice && (
+                    <div style={{ fontSize: 11.5, color: "var(--online-text)" }}>
+                      {t("mcpHost.gatewayCopiedToast")}
+                    </div>
+                  )}
+                  <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <Button
+                        type="button"
+                        variant="outline" size="sm"
+                        style={{ fontSize: 12 }}
+                        onClick={() => {
+                          const next = !mcpAuditExpanded;
+                          setMcpAuditExpanded(next);
+                          if (next) void loadMcpAuditLogs();
+                        }}
+                      >
+                        {mcpAuditExpanded
+                          ? t("mcpHost.auditHideBtn")
+                          : t("mcpHost.auditShowBtn")}
+                      </Button>
+                      {mcpAuditExpanded && (
+                        <Button
+                          type="button"
+                          variant="outline" size="sm"
+                          style={{ fontSize: 11.5 }}
+                          disabled={mcpAuditLoading}
+                          onClick={() => void loadMcpAuditLogs()}
+                        >
+                          {t("mcpHost.auditRefreshBtn")}
+                        </Button>
+                      )}
+                    </div>
+                    {mcpAuditExpanded && (
+                      <div
+                        style={{
+                          marginTop: 8,
+                          maxHeight: 220,
+                          overflowY: "auto",
+                          padding: "8px 10px",
+                          borderRadius: 8,
+                          background: "var(--bg-elevated)",
+                          border: "1px solid var(--border-subtle)",
+                          fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                          fontSize: 11,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 5,
+                        }}
+                      >
+                        {mcpAuditEntries.length === 0 ? (
+                          <div style={{ color: "var(--text-muted)" }}>
+                            {t("mcpHost.auditEmpty")}
+                          </div>
+                        ) : (
+                          mcpAuditEntries.map((entry, idx) => (
+                            <div
+                              key={idx}
+                              style={{
+                                borderBottom: "1px solid var(--border-subtle)",
+                                paddingBottom: 4,
+                                wordBreak: "break-all",
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              {JSON.stringify(entry)}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </Card>
+              )}
+            </>
+          )}
+
+          {/* ================= 3b. PERMISSIONS MANAGEMENT ================= */}
+          {activeMenu === "permissions" && (
+            <>
+              <Alert>
+                <ShieldCheck />
+                <AlertTitle>{t("permCenter.leastPrivTitle")}</AlertTitle>
+                <AlertDescription>{t("permCenter.leastPrivDesc")}</AlertDescription>
+              </Alert>
+
+              <Card
+                id="sec-perm-system"
+                data-settings-anchor="sec-perm-system"
+                data-flash={flashingAnchor === "sec-perm-system" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div>
+                  <h3 className="text-sm font-semibold">{t("permCenter.systemTitle")}</h3>
+                  <p className="mt-1 text-xs text-muted-foreground" style={{ lineHeight: 1.5 }}>
+                    {t("permCenter.systemDesc")}
+                  </p>
+                </div>
+
+                {agentHostStatus?.supported && (() => {
+                  const isDesktopPerms = Boolean(desktopPermissions?.supported);
+                  const screenGranted = isDesktopPerms
+                    ? Boolean(
+                        desktopPermissions?.screen_capture_granted ||
+                          agentHostStatus.screen_capture_granted
+                      )
+                    : Boolean(agentHostStatus.screen_capture_granted);
+                  const inputGranted = isDesktopPerms
+                    ? Boolean(
+                        desktopPermissions?.input_control_granted ||
+                          agentHostStatus.input_control_granted
+                      )
+                    : Boolean(agentHostStatus.input_control_granted);
+                  const screenPermLabel = isDesktopPerms
+                    ? t("agentShield.desktopScreenPermBtn")
+                    : t("agentShield.capturePermBtn");
+                  const inputPermLabel = isDesktopPerms
+                    ? t("agentShield.desktopInputPermBtn")
+                    : t("agentShield.a11yPermBtn");
+                  return (
+                    <>
+                    <div className="ku-permission-actions">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={screenGranted}
+                        style={{
+                          flex: 1,
+                          borderColor: screenGranted ? "var(--online-border)" : undefined,
+                          color: screenGranted ? "var(--online-text)" : undefined,
+                          opacity: screenGranted ? 0.92 : undefined,
+                          cursor: screenGranted ? "default" : "pointer",
+                        }}
+                        onClick={() => {
+                          if (!screenGranted) onRequestCapturePerm();
+                        }}
+                      >
+                        {`${screenPermLabel} · ${t(
+                          screenGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
+                        )}`}
+                      </Button>
+                      {!isIosMobile && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={inputGranted}
+                          style={{
+                            flex: 1,
+                            borderColor: inputGranted ? "var(--online-border)" : undefined,
+                            color: inputGranted ? "var(--online-text)" : undefined,
+                            opacity: inputGranted ? 0.92 : undefined,
+                            cursor: inputGranted ? "default" : "pointer",
+                          }}
+                          onClick={() => {
+                            if (!inputGranted) onOpenA11yWizard();
+                          }}
+                        >
+                          {`${inputPermLabel} · ${t(
+                            inputGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
+                          )}`}
+                        </Button>
+                      )}
+                    </div>
+                    {renderMacosTccRecoveryBlock(screenGranted, inputGranted)}
+                    </>
+                  );
+                })()}
+
+                {!isNativeMobilePlatform &&
+                  (isMacDesktop ||
+                    (typeof navigator !== "undefined" &&
+                      /mac/i.test(navigator.platform || navigator.userAgent))) && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("permCenter.macosFilesTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("permCenter.macosFilesGuide")}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      style={{ flexShrink: 0 }}
+                      onClick={() => {
+                        void remoteApi.openMacosFilesPrivacySettings().then((opened) => {
+                          onShowToast?.(
+                            t(
+                              opened
+                                ? "permCenter.macosFilesOpenedToast"
+                                : "permCenter.macosFilesUnavailableToast"
+                            )
+                          );
+                        });
+                      }}
+                    >
+                      <FolderOpen className="size-3.5" aria-hidden="true" />
+                      {t("permCenter.macosFilesOpenBtn")}
+                    </Button>
+                  </div>
+                )}
+
+                {desktopPermissions?.platform === "windows" && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background:
+                        desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                          ? "var(--bg-elevated)"
+                          : "rgba(245, 158, 11, 0.11)",
+                      border:
+                        desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                          ? "1px solid var(--border-subtle)"
+                          : "1px solid rgba(245, 158, 11, 0.38)",
+                    }}
+                  >
+                    <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("kuku.winAdminTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {!desktopPermissions.is_elevated && desktopPermissions.service_bridge_ready
+                          ? t("kuku.winAdminServiceElevateDesc")
+                          : t("kuku.winAdminDesc")}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant={
+                        desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                          ? "outline"
+                          : "default"
+                      }
+                      size="sm"
+                      disabled={Boolean(desktopPermissions.is_elevated)}
+                      style={{
+                        flexShrink: 0,
+                        borderColor: desktopPermissions.is_elevated
+                          ? "var(--online-border)"
+                          : undefined,
+                        color: desktopPermissions.is_elevated
+                          ? "var(--online-text)"
+                          : undefined,
+                        cursor: desktopPermissions.is_elevated ? "default" : "pointer",
+                      }}
+                      onClick={() => {
+                        if (!desktopPermissions.is_elevated) {
+                          onRequestWindowsAdmin?.();
+                        }
+                      }}
+                    >
+                      {desktopPermissions.is_elevated
+                        ? t("kuku.winAdminReady")
+                        : desktopPermissions.service_bridge_ready
+                          ? t("kuku.winAdminServiceReadyElevate")
+                          : t("kuku.winAdminBtn")}
+                    </Button>
+                  </div>
+                )}
+
+                {renderWindowsServiceBridgeRow(false)}
+
+                {agentHostStatus?.supported && !Boolean(desktopPermissions?.supported) && !isIosMobile && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("permCenter.androidAllFilesTitle")}
+                        </span>
+                        <span
+                          className={`kr-status-pill ${
+                            agentHostStatus.all_files_access_granted ? "online" : ""
+                          }`}
+                        >
+                          {t(
+                            agentHostStatus.all_files_access_granted
+                              ? "agentShield.permGrantedTag"
+                              : "agentShield.permMissingTag"
+                          )}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("permCenter.androidAllFilesDesc")}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant={agentHostStatus.all_files_access_granted ? "outline" : "default"}
+                      size="sm"
+                      style={{ flexShrink: 0 }}
+                      onClick={() => {
+                        void remoteApi
+                          .openAndroidPermissionWizard("all_files")
+                          .then(() => onRefreshAgentStatus())
+                          .catch((e) => onShowToast?.(localizeRemoteError(e, t)));
+                      }}
+                    >
+                      <FolderOpen className="size-3.5" aria-hidden="true" />
+                      {t("permCenter.androidAllFilesBtn")}
+                    </Button>
+                  </div>
+                )}
+              </Card>
+
+              <Card
+                id="sec-perm-clipboard-files"
+                data-settings-anchor="sec-perm-clipboard-files"
+                data-flash={flashingAnchor === "sec-perm-clipboard-files" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <h3 className="text-sm font-semibold">{t("permCenter.clipFilesSectionTitle")}</h3>
+                  <span className={`kr-status-pill ${clipboardFileSyncEnabled ? "online" : ""}`}>
+                    {t(clipboardFileSyncEnabled ? "permCenter.clipFilesOnShort" : "permCenter.clipFilesOffShort")}
+                  </span>
+                </div>
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      {t("permCenter.clipFilesTitle")}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                      {t("permCenter.clipFilesDesc")}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={Boolean(clipboardFileSyncEnabled)}
+                    onCheckedChange={(checked) => {
+                      triggerHapticSafe("light");
+                      onChangeClipboardFileSyncEnabled?.(checked);
+                    }}
+                  />
+                </label>
+                <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                  {t("permCenter.clipFilesPrivacyNote")}
+                </div>
+              </Card>
+
+              {agentHostStatus?.supported && (
+                <Card
+                  id="sec-perm-file-scope"
+                  data-settings-anchor="sec-perm-file-scope"
+                  data-flash={flashingAnchor === "sec-perm-file-scope" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
+                      <h3 className="text-sm font-semibold">{t("permCenter.fileScopeTitle")}</h3>
+                      <p className="mt-1 text-xs text-muted-foreground" style={{ lineHeight: 1.5 }}>
+                        {t("permCenter.fileScopeDesc")}
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => jumpToSection("security", "sec-sec-terminal-mcp")}
+                    >
+                      {t("permCenter.openSecurityBtn")}
+                    </Button>
+                  </div>
+                  {renderFilesystemScopePicker()}
+                  {props.onUpdateTerminalAndMcpOptions && (
+                    <>
+                      {!agentHostStatus.mcp_allowed && (
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            flexWrap: "wrap",
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            background: "rgba(245, 158, 11, 0.1)",
+                            border: "1px solid rgba(245, 158, 11, 0.35)",
+                          }}
+                        >
+                          <div
+                            style={{
+                              flex: "1 1 200px",
+                              minWidth: 0,
+                              fontSize: 11.5,
+                              color: "var(--status-warning, #f59e0b)",
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("permCenter.mcpDisabledHint")}
+                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              triggerHapticSafe("light");
+                              props.onUpdateTerminalAndMcpOptions?.({
+                                mcpAllowed: true,
+                              });
+                            }}
+                          >
+                            {t("permCenter.enableMcpBtn")}
+                          </Button>
+                        </div>
+                      )}
+                      <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                      <label style={desktopToggleTileStyle}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("mcpHost.scopeFileRead")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("permCenter.mcpFileReadDesc")}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={agentHostStatus.mcp_allow_file_read !== false}
+                          disabled={!agentHostStatus.mcp_allowed}
+                          onCheckedChange={(checked) => {
+                            triggerHapticSafe("light");
+                            props.onUpdateTerminalAndMcpOptions?.({
+                              mcpAllowFileRead: checked,
+                            });
+                          }}
+                        />
+                      </label>
+
+                      <label style={desktopToggleTileStyle}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("mcpHost.scopeFileWrite")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("permCenter.mcpFileWriteDesc")}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={Boolean(agentHostStatus.mcp_allow_file_write)}
+                          disabled={!agentHostStatus.mcp_allowed}
+                          onCheckedChange={(checked) => {
+                            triggerHapticSafe("light");
+                            props.onUpdateTerminalAndMcpOptions?.({
+                              mcpAllowFileWrite: checked,
+                            });
+                          }}
+                        />
+                      </label>
+                    </div>
+                    </>
+                  )}
+                </Card>
+              )}
+            </>
+          )}
+
+          {/* ================= 4. GENERAL & APPEARANCE ================= */}
+          {activeMenu === "general" && (
+            <>
+            <Card
+              id="sec-general-appearance"
+              data-settings-anchor="sec-general-appearance"
+              data-flash={flashingAnchor === "sec-general-appearance" ? "true" : undefined}
+              className="overflow-visible p-5 shadow-none"
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+            >
+              <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.mePrefsSection")}</div>
+              {onSaveDeviceName && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                  <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    {t("kuku.deviceNameLabel")}
+                  </span>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <Input
+                      style={{ flex: 1, minWidth: 0 }}
+                      value={deviceNameDraft}
+                      onChange={(e) => setDeviceNameDraft(e.target.value)}
+                      placeholder={agentHostStatus?.host_name || t("kuku.deviceNamePlaceholder")}
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => onSaveDeviceName(deviceNameDraft.trim() || null)}
+                    >
+                      {t("kuku.deviceNameSaveBtn")}
+                    </Button>
+                  </div>
+                </div>
+              )}
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                  {t("mobile.meLanguageLabel")}
+                </span>
+                <KrSelect
+                  className="kr-input"
+                  ariaLabel={t("mobile.meLanguageLabel")}
+                  value={language}
+                  onChange={(val) => setLanguage(val)}
+                  style={{ width: "min(170px, 100%)" }}
+                  options={locales.map((loc) => ({
+                    value: loc.code,
+                    label: loc.nativeName,
+                  }))}
+                />
+              </div>
+              {props.themePrefs && props.onChangeThemePrefs ? (
+                <div
+                  style={{
+                    marginTop: 4,
+                    paddingTop: 12,
+                    borderTop: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <ThemePaletteControls
+                    t={t}
+                    prefs={props.themePrefs}
+                    onChangePrefs={props.onChangeThemePrefs}
+                    showLayoutSwitch={!isMobile}
+                  />
+                </div>
+              ) : (
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                  <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                    {t("mobile.meThemeLabel")}
+                  </span>
+                  <Button
+                    variant="outline" size="sm"
+                    style={{ minWidth: 110 }}
+                    onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+                  >
+                    {theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
+                  </Button>
+                </div>
+              )}
+            </Card>
+
+            {!isNativeMobilePlatform && agentHostStatus?.supported && (
+              <Card
+                id="sec-host-startup"
+                data-settings-anchor="sec-host-startup"
+                data-flash={flashingAnchor === "sec-host-startup" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                  {t("desk.secHostStartup")}
+                </div>
+                <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.rememberHostStateTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("kuku.rememberHostStateDesc")}
+                                  </div>
+                                </div>
+                                <Switch
+                                  checked={agentHostStatus.remember_hosting_state ?? true}
+                                  onCheckedChange={(checked) =>
+                                    onUpdateHostPreferences?.({
+                                      rememberHostingState: checked,
+                                    })
+                                  }
+                                />
+                              </label>
+
+
 
                               <label style={desktopToggleTileStyle}>
                                 <div style={{ minWidth: 0 }}>
@@ -7931,66 +9854,143 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   }
                                 />
                               </label>
-                            </div>
 
-                            <div
-                              style={{
-                                display: "flex",
-                                flexDirection: "column",
-                                gap: 6,
-                                padding: "8px 10px",
-                                borderRadius: 9,
-                                background: "var(--bg-elevated)",
-                                border: "1px solid var(--border-subtle)",
-                              }}
-                            >
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("kuku.guardBannerModeTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
-                                  {t("kuku.guardBannerModeDesc")}
-                                </div>
-                              </div>
-                              <KrSelect
-                                className="kr-input"
-                                ariaLabel={t("kuku.guardBannerModeTitle")}
-                                style={{ height: 32, fontSize: 12.5 }}
-                                value={agentHostStatus.guard_banner_mode || "lan_silent"}
-                                onChange={(nextMode) => {
-                                  if (onUpdateHostPreferences) {
-                                    onUpdateHostPreferences({ guardBannerMode: nextMode });
-                                  } else {
-                                    void remoteApi
-                                      .setAgentHostPreferences({ guardBannerMode: nextMode })
-                                      .then(() => onRefreshAgentStatus());
-                                  }
-                                }}
-                                options={[
-                                  { value: "lan_silent", label: t("kuku.guardBannerModeLanSilent") },
-                                  { value: "always_show", label: t("kuku.guardBannerModeAlwaysShow") },
-                                  { value: "always_silent", label: t("kuku.guardBannerModeAlwaysSilent") },
-                                ]}
-                              />
-                            </div>
+                </div>
+              </Card>
+            )}
+            {!isNativeMobilePlatform && !isWebControllerRuntime() && (keepAwakeStatus === null || keepAwakeStatus.supported) && (
+              <Card
+                id="sec-host-keepawake"
+                data-settings-anchor="sec-host-keepawake"
+                data-flash={flashingAnchor === "sec-host-keepawake" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("keepAwake.title")}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                      {t("keepAwake.subtitle")}
+                    </div>
+                  </div>
+                  <span
+                    className={`kr-status-pill ${
+                      keepAwakeStatus?.prevent_lid_sleep || keepAwakeStatus?.active ? "online" : ""
+                    }`}
+                    style={{ fontSize: 10.5 }}
+                  >
+                    {keepAwakeStatus?.prevent_lid_sleep
+                      ? t("keepAwake.statusLidActive")
+                      : keepAwakeStatus?.active
+                        ? t("keepAwake.statusActive")
+                        : t("keepAwake.statusOff")}
+                  </span>
+                </div>
 
-                            <label style={desktopToggleTileStyle}>
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("kuku.guardHidePauseHostBtnTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("kuku.guardHidePauseHostBtnDesc")}
-                                </div>
-                              </div>
-                              <Switch
-                                checked={hideGuardPauseHostBtn}
-                                onCheckedChange={(checked) =>
-                                  handleToggleHideGuardPauseHostBtn(checked)
-                                }
-                              />
-                            </label>
+                <label style={desktopToggleTileStyle}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      {t("keepAwake.enableTitle")}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                      {t("keepAwake.enableDesc")}
+                    </div>
+                  </div>
+                  <Switch
+                    disabled={keepAwakeBusy || !keepAwakeStatus}
+                    checked={Boolean(keepAwakeStatus?.enabled)}
+                    onCheckedChange={(checked) => {
+                      setKeepAwakeBusy(true);
+                      setKeepAwakeMsg(null);
+                      void remoteApi
+                        .setKeepAwakePreferences({ enabled: checked })
+                        .then((st) => {
+                          setKeepAwakeStatus(st);
+                          onShowToast?.(
+                            t(checked ? "keepAwake.toggledOnToast" : "keepAwake.toggledOffToast")
+                          );
+                        })
+                        .catch((err: unknown) => {
+                          setKeepAwakeMsg(localizeRemoteError(err, t));
+                        })
+                        .finally(() => setKeepAwakeBusy(false));
+                    }}
+                  />
+                </label>
 
+                {keepAwakeStatus?.lid_sleep_supported && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, cursor: "pointer" }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("keepAwake.lidTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("keepAwake.lidDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        disabled={keepAwakeBusy}
+                        checked={Boolean(keepAwakeStatus.prevent_lid_sleep)}
+                        onCheckedChange={(checked) => {
+                          setKeepAwakeBusy(true);
+                          setKeepAwakeMsg(null);
+                          void remoteApi
+                            .setKeepAwakePreferences({ preventLidSleep: checked })
+                            .then((st) => {
+                              setKeepAwakeStatus(st);
+                              onShowToast?.(
+                                t(checked ? "keepAwake.lidOnToast" : "keepAwake.lidOffToast")
+                              );
+                            })
+                            .catch((err: unknown) => {
+                              setKeepAwakeMsg(localizeRemoteError(err, t));
+                            })
+                            .finally(() => setKeepAwakeBusy(false));
+                        }}
+                      />
+                    </label>
+                    <div style={{ fontSize: 11, color: "var(--warning, #d97706)", lineHeight: 1.45 }}>
+                      {t("keepAwake.lidSafetyNote")}
+                    </div>
+                  </div>
+                )}
+
+                {keepAwakeStatus && (
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {t("keepAwake.methodLabel", { method: keepAwakeStatus.method })}
+                  </div>
+                )}
+                {keepAwakeMsg && (
+                  <div style={{ fontSize: 11.5, color: "var(--destructive, #ef4444)", lineHeight: 1.45 }}>
+                    {keepAwakeMsg}
+                  </div>
+                )}
+              </Card>
+            )}
+            {!isNativeMobilePlatform && agentHostStatus?.supported && hasPreloginService && (
+              <Card
+                id="sec-host-prelogin"
+                data-settings-anchor="sec-host-prelogin"
+                data-flash={flashingAnchor === "sec-host-prelogin" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              >
+                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                  {t("desk.secHostPrelogin")}
+                </div>
                             {isMacDesktop && macPrelogin?.supported && (
                               <div
                                 style={{
@@ -8466,7 +10466,40 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               </div>
                             )}
 
-                            {(isWinDesktop || isMacDesktop) && vddStatus?.supported && (
+
+              </Card>
+            )}
+              {isWebControllerRuntime() && (
+                <div
+                  id="sec-general-web-state"
+                  data-settings-anchor="sec-general-web-state"
+                  data-flash={flashingAnchor === "sec-general-web-state" ? "true" : undefined}
+                >
+                  <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
+                </div>
+              )}
+            </>
+          )}
+
+          {/* ================= 4B. DISPLAY & NETWORK (Clean Core) ================= */}
+          {activeMenu === "display" && (
+            <>
+              {(isWinDesktop || isMacDesktop) && agentHostStatus?.supported && (vddStatus === null || vddStatus.supported) && (
+                <Card
+                  id="sec-display-virtual"
+                  data-settings-anchor="sec-display-virtual"
+                  data-flash={flashingAnchor === "sec-display-virtual" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                >
+                  {vddStatus === null ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <span style={{ fontSize: 14, fontWeight: 700 }}>{t("kuku.headlessVddTitle")}</span>
+                      <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("hostTotp.loading")}</span>
+                    </div>
+                  ) : (
+                    <>
+                            {true && (
                               <div
                                 style={{
                                   marginTop: 6,
@@ -8699,999 +10732,21 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 )}
                               </div>
                             )}
-                          </>
-                        ) : (
-                          <>
-                            <label
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                cursor: "pointer",
-                              }}
-                            >
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("kuku.rememberHostStateTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("kuku.rememberHostStateDesc")}
-                                </div>
-                              </div>
-                              <Switch
-                                checked={agentHostStatus.remember_hosting_state ?? true}
-                                onCheckedChange={(checked) =>
-                                  onUpdateHostPreferences?.({
-                                    rememberHostingState: checked,
-                                  })
-                                }
-                              />
-                            </label>
 
-                            <label
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                cursor: "pointer",
-                              }}
-                            >
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("kuku.lanOnlyModeTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("kuku.lanOnlyModeDesc")}
-                                </div>
-                              </div>
-                              <Switch
-                                checked={Boolean(agentHostStatus.lan_only_mode)}
-                                onCheckedChange={(checked) => {
-                                  const next = checked;
-                                  if (onUpdateHostPreferences) {
-                                    onUpdateHostPreferences({ lanOnlyMode: next });
-                                  } else {
-                                    void remoteApi
-                                      .setAgentHostPreferences({ lanOnlyMode: next })
-                                      .then(() => onRefreshAgentStatus());
-                                  }
-                                }}
-                              />
-                            </label>
-
-                            <label
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                cursor: "pointer",
-                                paddingLeft: 12,
-                                borderLeft: "2px solid var(--border-subtle)",
-                              }}
-                            >
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12, fontWeight: 600 }}>
-                                  {t("kuku.lanAllowOverlayMeshTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("kuku.lanAllowOverlayMeshDesc")}
-                                </div>
-                              </div>
-                              <Switch
-                                checked={agentHostStatus.lan_allow_overlay_mesh ?? true}
-                                onCheckedChange={(checked) => {
-                                  const next = checked;
-                                  if (onUpdateHostPreferences) {
-                                    onUpdateHostPreferences({ lanAllowOverlayMesh: next });
-                                  } else {
-                                    void remoteApi
-                                      .setAgentHostPreferences({ lanAllowOverlayMesh: next })
-                                      .then(() => onRefreshAgentStatus());
-                                  }
-                                }}
-                              />
-                            </label>
-
-                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("kuku.hostMinDirectEncTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("kuku.hostMinDirectEncDesc")}
-                                </div>
-                              </div>
-                              {renderHostMinDirectEncryptionButtons(true)}
-                            </div>
-
-                            <label
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                cursor: "pointer",
-                              }}
-                            >
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("kuku.guardHidePauseHostBtnTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("kuku.guardHidePauseHostBtnDesc")}
-                                </div>
-                              </div>
-                              <Switch
-                                checked={hideGuardPauseHostBtn}
-                                onCheckedChange={(checked) =>
-                                  handleToggleHideGuardPauseHostBtn(checked)
-                                }
-                              />
-                            </label>
-
-                            {!isDesktopPerms && !isIosMobile && (
-                              <div
-                                style={{
-                                  display: "flex",
-                                  flexDirection: "column",
-                                  gap: 6,
-                                  padding: "8px 10px",
-                                  borderRadius: 9,
-                                  background: "var(--bg-elevated)",
-                                  border: "1px solid var(--border-subtle)",
-                                }}
-                              >
-                                <div style={{ minWidth: 0 }}>
-                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                    {t("kuku.mobileGuardOverlayModeTitle")}
-                                  </div>
-                                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
-                                    {t("kuku.mobileGuardOverlayModeDesc")}
-                                  </div>
-                                </div>
-                                <KrSelect
-                                  className="kr-input"
-                                  ariaLabel={t("kuku.mobileGuardOverlayModeTitle")}
-                                  style={{ height: 32, fontSize: 12.5 }}
-                                  value={agentHostStatus.mobile_guard_overlay_mode || "expanded"}
-                                  onChange={(nextMode) => {
-                                    if (onUpdateHostPreferences) {
-                                      onUpdateHostPreferences({ mobileGuardOverlayMode: nextMode });
-                                    } else {
-                                      void remoteApi
-                                        .setAgentHostPreferences({ mobileGuardOverlayMode: nextMode })
-                                        .then(() => onRefreshAgentStatus());
-                                    }
-                                  }}
-                                  options={[
-                                    {
-                                      value: "expanded",
-                                      label: t("kuku.mobileGuardOverlayModeExpanded"),
-                                    },
-                                    {
-                                      value: "collapsed",
-                                      label: t("kuku.mobileGuardOverlayModeCollapsed"),
-                                    },
-                                    {
-                                      value: "keep_alive_mini",
-                                      label: t("kuku.mobileGuardOverlayModeKeepAliveMini"),
-                                    },
-                                  ]}
-                                />
-                              </div>
-                            )}
-
-                            {!isDesktopPerms &&
-                              !isIosMobile &&
-                              onOpenMobileAutostartWizard && (
-                                <Button
-                                  type="button"
-                                  variant="outline" size="sm"
-                                  onClick={onOpenMobileAutostartWizard}
-                                >
-                                  {t("kuku.mobileAutostartBtn")}
-                                </Button>
-                              )}
-                          </>
-                        )}
-                    </Card>
                     </>
-                  );
-                })()}
-
-              {!isWebControllerRuntime() && (
-                <Card
-                  id="sec-sec-remote-power"
-                  data-settings-anchor="sec-sec-remote-power"
-                  data-flash={flashingAnchor === "sec-sec-remote-power" ? "true" : undefined}
-                  className="overflow-visible p-5 shadow-none"
-                  style={{ display: "flex", flexDirection: "column", gap: 14 }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <Power className="size-4 text-primary" aria-hidden="true" />
-                    <span style={{ fontSize: 14.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                      {t("desk.secRemotePower")}
-                    </span>
-                  </div>
-                  {!isNativeMobilePlatform && agentHostStatus?.supported && (
-                    <HostWolConfigCard
-                      agentHostStatus={agentHostStatus}
-                      onRefreshAgentStatus={onRefreshAgentStatus}
-                      onShowToast={onShowToast}
-                      t={t}
-                      standalone
-                    />
-                  )}
-                  <RemotePowerWebhookSettings
-                    t={t}
-                    cloudNodes={cloudNodes}
-                    hosts={hosts}
-                    selfDeviceId={selfDeviceId}
-                    onShowToast={onShowToast}
-                    hasHostWolAbove={!isNativeMobilePlatform && Boolean(agentHostStatus?.supported)}
-                  />
-                </Card>
-              )}
-
-              {!isNativeMobilePlatform && mcpGateway && (
-                <Card
-                  id="sec-sec-mcp-gateway"
-                  data-settings-anchor="sec-sec-mcp-gateway"
-                  data-flash={flashingAnchor === "sec-sec-mcp-gateway" ? "true" : undefined}
-                  className="overflow-visible p-5 shadow-none"
-                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ fontSize: 14.5, fontWeight: 700 }}>
-                      {t("mcpHost.gatewayCardTitle")}
-                    </span>
-                    {mcpGateway.running && (
-                      <span className="kr-status-pill online">
-                        {t("mcpHost.gatewayOnlineBadge", { count: mcpGateway.tool_count })}
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                    {t("mcpHost.gatewayDesc")}
-                  </div>
-                  <div
-                    style={{
-                      padding: "6px 9px",
-                      borderRadius: 7,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                      fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                      fontSize: 11.5,
-                      color: "var(--text-secondary)",
-                      wordBreak: "break-all",
-                    }}
-                  >
-                    {mcpGateway.http_url}
-                  </div>
-                  <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
-                    <label style={desktopToggleTileStyle}>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("mcpHost.gatewayEnableTitle")}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {t("mcpHost.gatewayEnableDesc")}
-                        </div>
-                      </div>
-                      <Switch
-                        checked={mcpGateway.running}
-                        onCheckedChange={(checked) => {
-                          void remoteApi
-                            .setMcpGatewayEnabled(checked)
-                            .then((next) => setMcpGateway(next))
-                            .catch(() => {});
-                        }}
-                      />
-                    </label>
-                    <label style={desktopToggleTileStyle}>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("mcpHost.gatewayAllowOperateTitle")}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {t("mcpHost.gatewayAllowOperateDesc")}
-                        </div>
-                      </div>
-                      <Switch
-                        checked={mcpGateway.allow_agent_operate}
-                        onCheckedChange={(checked) => {
-                          void remoteApi
-                            .setMcpAllowOperate(checked)
-                            .then((next) => setMcpGateway(next))
-                            .catch(() => {});
-                        }}
-                      />
-                    </label>
-                  </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      padding: "8px 10px",
-                      borderRadius: 8,
-                      border: mcpEmergencyPaused
-                        ? "1px solid rgba(248, 113, 113, 0.55)"
-                        : "1px solid var(--border-subtle)",
-                      background: mcpEmergencyPaused
-                        ? "rgba(239, 68, 68, 0.14)"
-                        : "var(--bg-elevated)",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("mcpHost.humanPauseTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("mcpHost.humanPauseDesc")} (Ctrl+Alt+Shift+P)
-                      </div>
-                    </div>
-                    <Button
-                      type="button"
-                      variant={mcpEmergencyPaused ? "destructive" : "outline"} size="sm"
-                      style={
-                        mcpEmergencyPaused
-                          ? { background: "#dc2626", borderColor: "#ef4444", color: "#fff" }
-                          : undefined
-                      }
-                      onClick={() => void handleToggleMcpHumanPause()}
-                    >
-                      {mcpEmergencyPaused
-                        ? t("mcpHost.humanPauseResumeBtn")
-                        : t("mcpHost.humanPauseBtn")}
-                    </Button>
-                  </div>
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    <Button
-                      type="button"
-                      size="sm"
-                      style={{ flex: 1 }}
-                      onClick={() => {
-                        void navigator.clipboard
-                          ?.writeText(mcpGateway.stdio_config_json)
-                          .then(() => {
-                            setMcpCopiedNotice(true);
-                            window.setTimeout(() => setMcpCopiedNotice(false), 2200);
-                          })
-                          .catch(() => {});
-                      }}
-                    >
-                      {t("mcpHost.gatewayCopyStdio")}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline" size="sm"
-                      style={{ flex: 1 }}
-                      onClick={() => {
-                        void navigator.clipboard
-                          ?.writeText(mcpGateway.http_config_json)
-                          .then(() => {
-                            setMcpCopiedNotice(true);
-                            window.setTimeout(() => setMcpCopiedNotice(false), 2200);
-                          })
-                          .catch(() => {});
-                      }}
-                    >
-                      {t("mcpHost.gatewayCopyHttp")}
-                    </Button>
-                  </div>
-                  {mcpCopiedNotice && (
-                    <div style={{ fontSize: 11.5, color: "var(--online-text)" }}>
-                      {t("mcpHost.gatewayCopiedToast")}
-                    </div>
-                  )}
-                  <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                      }}
-                    >
-                      <Button
-                        type="button"
-                        variant="outline" size="sm"
-                        style={{ fontSize: 12 }}
-                        onClick={() => {
-                          const next = !mcpAuditExpanded;
-                          setMcpAuditExpanded(next);
-                          if (next) void loadMcpAuditLogs();
-                        }}
-                      >
-                        {mcpAuditExpanded
-                          ? t("mcpHost.auditHideBtn")
-                          : t("mcpHost.auditShowBtn")}
-                      </Button>
-                      {mcpAuditExpanded && (
-                        <Button
-                          type="button"
-                          variant="outline" size="sm"
-                          style={{ fontSize: 11.5 }}
-                          disabled={mcpAuditLoading}
-                          onClick={() => void loadMcpAuditLogs()}
-                        >
-                          {t("mcpHost.auditRefreshBtn")}
-                        </Button>
-                      )}
-                    </div>
-                    {mcpAuditExpanded && (
-                      <div
-                        style={{
-                          marginTop: 8,
-                          maxHeight: 220,
-                          overflowY: "auto",
-                          padding: "8px 10px",
-                          borderRadius: 8,
-                          background: "var(--bg-elevated)",
-                          border: "1px solid var(--border-subtle)",
-                          fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                          fontSize: 11,
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 5,
-                        }}
-                      >
-                        {mcpAuditEntries.length === 0 ? (
-                          <div style={{ color: "var(--text-muted)" }}>
-                            {t("mcpHost.auditEmpty")}
-                          </div>
-                        ) : (
-                          mcpAuditEntries.map((entry, idx) => (
-                            <div
-                              key={idx}
-                              style={{
-                                borderBottom: "1px solid var(--border-subtle)",
-                                paddingBottom: 4,
-                                wordBreak: "break-all",
-                                color: "var(--text-secondary)",
-                              }}
-                            >
-                              {JSON.stringify(entry)}
-                            </div>
-                          ))
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </Card>
-              )}
-            </>
-          )}
-
-          {/* ================= 3b. PERMISSIONS MANAGEMENT ================= */}
-          {activeMenu === "permissions" && (
-            <>
-              <Alert>
-                <ShieldCheck />
-                <AlertTitle>{t("permCenter.leastPrivTitle")}</AlertTitle>
-                <AlertDescription>{t("permCenter.leastPrivDesc")}</AlertDescription>
-              </Alert>
-
-              <Card
-                id="sec-perm-system"
-                data-settings-anchor="sec-perm-system"
-                data-flash={flashingAnchor === "sec-perm-system" ? "true" : undefined}
-                className="overflow-visible p-5 shadow-none"
-                style={{ display: "flex", flexDirection: "column", gap: 12 }}
-              >
-                <div>
-                  <h3 className="text-sm font-semibold">{t("permCenter.systemTitle")}</h3>
-                  <p className="mt-1 text-xs text-muted-foreground" style={{ lineHeight: 1.5 }}>
-                    {t("permCenter.systemDesc")}
-                  </p>
-                </div>
-
-                {agentHostStatus?.supported && (() => {
-                  const isDesktopPerms = Boolean(desktopPermissions?.supported);
-                  const screenGranted = isDesktopPerms
-                    ? Boolean(
-                        desktopPermissions?.screen_capture_granted ||
-                          agentHostStatus.screen_capture_granted
-                      )
-                    : Boolean(agentHostStatus.screen_capture_granted);
-                  const inputGranted = isDesktopPerms
-                    ? Boolean(
-                        desktopPermissions?.input_control_granted ||
-                          agentHostStatus.input_control_granted
-                      )
-                    : Boolean(agentHostStatus.input_control_granted);
-                  const screenPermLabel = isDesktopPerms
-                    ? t("agentShield.desktopScreenPermBtn")
-                    : t("agentShield.capturePermBtn");
-                  const inputPermLabel = isDesktopPerms
-                    ? t("agentShield.desktopInputPermBtn")
-                    : t("agentShield.a11yPermBtn");
-                  return (
-                    <div className="ku-permission-actions">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={screenGranted}
-                        style={{
-                          flex: 1,
-                          borderColor: screenGranted ? "var(--online-border)" : undefined,
-                          color: screenGranted ? "var(--online-text)" : undefined,
-                          opacity: screenGranted ? 0.92 : undefined,
-                          cursor: screenGranted ? "default" : "pointer",
-                        }}
-                        onClick={() => {
-                          if (!screenGranted) onRequestCapturePerm();
-                        }}
-                      >
-                        {`${screenPermLabel} · ${t(
-                          screenGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
-                        )}`}
-                      </Button>
-                      {!isIosMobile && (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={inputGranted}
-                          style={{
-                            flex: 1,
-                            borderColor: inputGranted ? "var(--online-border)" : undefined,
-                            color: inputGranted ? "var(--online-text)" : undefined,
-                            opacity: inputGranted ? 0.92 : undefined,
-                            cursor: inputGranted ? "default" : "pointer",
-                          }}
-                          onClick={() => {
-                            if (!inputGranted) onOpenA11yWizard();
-                          }}
-                        >
-                          {`${inputPermLabel} · ${t(
-                            inputGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
-                          )}`}
-                        </Button>
-                      )}
-                    </div>
-                  );
-                })()}
-
-                {!isNativeMobilePlatform &&
-                  (isMacDesktop ||
-                    (typeof navigator !== "undefined" &&
-                      /mac/i.test(navigator.platform || navigator.userAgent))) && (
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      flexWrap: "wrap",
-                      padding: "10px 12px",
-                      borderRadius: 9,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("permCenter.macosFilesTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("permCenter.macosFilesGuide")}
-                      </div>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      style={{ flexShrink: 0 }}
-                      onClick={() => {
-                        void remoteApi.openMacosFilesPrivacySettings().then((opened) => {
-                          onShowToast?.(
-                            t(
-                              opened
-                                ? "permCenter.macosFilesOpenedToast"
-                                : "permCenter.macosFilesUnavailableToast"
-                            )
-                          );
-                        });
-                      }}
-                    >
-                      <FolderOpen className="size-3.5" aria-hidden="true" />
-                      {t("permCenter.macosFilesOpenBtn")}
-                    </Button>
-                  </div>
-                )}
-
-                {desktopPermissions?.platform === "windows" && (
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      flexWrap: "wrap",
-                      padding: "10px 12px",
-                      borderRadius: 9,
-                      background: desktopPermissions.is_elevated
-                        ? "var(--bg-elevated)"
-                        : "rgba(245, 158, 11, 0.11)",
-                      border: desktopPermissions.is_elevated
-                        ? "1px solid var(--border-subtle)"
-                        : "1px solid rgba(245, 158, 11, 0.38)",
-                    }}
-                  >
-                    <div style={{ flex: "1 1 220px", minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("kuku.winAdminTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("kuku.winAdminDesc")}
-                      </div>
-                    </div>
-                    <Button
-                      type="button"
-                      variant={desktopPermissions.is_elevated ? "outline" : "default"}
-                      size="sm"
-                      disabled={Boolean(desktopPermissions.is_elevated)}
-                      style={{
-                        flexShrink: 0,
-                        borderColor: desktopPermissions.is_elevated
-                          ? "var(--online-border)"
-                          : undefined,
-                        color: desktopPermissions.is_elevated
-                          ? "var(--online-text)"
-                          : undefined,
-                        cursor: desktopPermissions.is_elevated ? "default" : "pointer",
-                      }}
-                      onClick={() => {
-                        if (!desktopPermissions.is_elevated) {
-                          onRequestWindowsAdmin?.();
-                        }
-                      }}
-                    >
-                      {desktopPermissions.is_elevated
-                        ? t("kuku.winAdminReady")
-                        : t("kuku.winAdminBtn")}
-                    </Button>
-                  </div>
-                )}
-
-                {agentHostStatus?.supported && !Boolean(desktopPermissions?.supported) && !isIosMobile && (
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      flexWrap: "wrap",
-                      padding: "10px 12px",
-                      borderRadius: 9,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("permCenter.androidAllFilesTitle")}
-                        </span>
-                        <span
-                          className={`kr-status-pill ${
-                            agentHostStatus.all_files_access_granted ? "online" : ""
-                          }`}
-                        >
-                          {t(
-                            agentHostStatus.all_files_access_granted
-                              ? "agentShield.permGrantedTag"
-                              : "agentShield.permMissingTag"
-                          )}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("permCenter.androidAllFilesDesc")}
-                      </div>
-                    </div>
-                    <Button
-                      type="button"
-                      variant={agentHostStatus.all_files_access_granted ? "outline" : "default"}
-                      size="sm"
-                      style={{ flexShrink: 0 }}
-                      onClick={() => {
-                        void remoteApi
-                          .openAndroidPermissionWizard("all_files")
-                          .then(() => onRefreshAgentStatus())
-                          .catch((e) => onShowToast?.(localizeRemoteError(e, t)));
-                      }}
-                    >
-                      <FolderOpen className="size-3.5" aria-hidden="true" />
-                      {t("permCenter.androidAllFilesBtn")}
-                    </Button>
-                  </div>
-                )}
-              </Card>
-
-              <Card
-                id="sec-perm-clipboard-files"
-                data-settings-anchor="sec-perm-clipboard-files"
-                data-flash={flashingAnchor === "sec-perm-clipboard-files" ? "true" : undefined}
-                className="overflow-visible p-5 shadow-none"
-                style={{ display: "flex", flexDirection: "column", gap: 12 }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                  <h3 className="text-sm font-semibold">{t("permCenter.clipFilesSectionTitle")}</h3>
-                  <span className={`kr-status-pill ${clipboardFileSyncEnabled ? "online" : ""}`}>
-                    {t(clipboardFileSyncEnabled ? "permCenter.clipFilesOnShort" : "permCenter.clipFilesOffShort")}
-                  </span>
-                </div>
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {t("permCenter.clipFilesTitle")}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                      {t("permCenter.clipFilesDesc")}
-                    </div>
-                  </div>
-                  <Switch
-                    checked={Boolean(clipboardFileSyncEnabled)}
-                    onCheckedChange={(checked) => {
-                      triggerHapticSafe("light");
-                      onChangeClipboardFileSyncEnabled?.(checked);
-                    }}
-                  />
-                </label>
-                <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.5 }}>
-                  {t("permCenter.clipFilesPrivacyNote")}
-                </div>
-              </Card>
-
-              {agentHostStatus?.supported && (
-                <Card
-                  id="sec-perm-file-scope"
-                  data-settings-anchor="sec-perm-file-scope"
-                  data-flash={flashingAnchor === "sec-perm-file-scope" ? "true" : undefined}
-                  className="overflow-visible p-5 shadow-none"
-                  style={{ display: "flex", flexDirection: "column", gap: 12 }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
-                      <h3 className="text-sm font-semibold">{t("permCenter.fileScopeTitle")}</h3>
-                      <p className="mt-1 text-xs text-muted-foreground" style={{ lineHeight: 1.5 }}>
-                        {t("permCenter.fileScopeDesc")}
-                      </p>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setActiveMenu("security")}
-                    >
-                      {t("permCenter.openSecurityBtn")}
-                    </Button>
-                  </div>
-                  {renderFilesystemScopePicker()}
-                  {props.onUpdateTerminalAndMcpOptions && (
-                    <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
-                      <label style={desktopToggleTileStyle}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("mcpHost.scopeFileRead")}
-                          </div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            {t("permCenter.mcpFileReadDesc")}
-                          </div>
-                        </div>
-                        <Switch
-                          checked={agentHostStatus.mcp_allow_file_read !== false}
-                          disabled={!agentHostStatus.mcp_allowed}
-                          onCheckedChange={(checked) => {
-                            triggerHapticSafe("light");
-                            props.onUpdateTerminalAndMcpOptions?.({
-                              mcpAllowFileRead: checked,
-                            });
-                          }}
-                        />
-                      </label>
-
-                      <label style={desktopToggleTileStyle}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("mcpHost.scopeFileWrite")}
-                          </div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            {t("permCenter.mcpFileWriteDesc")}
-                          </div>
-                        </div>
-                        <Switch
-                          checked={Boolean(agentHostStatus.mcp_allow_file_write)}
-                          disabled={!agentHostStatus.mcp_allowed}
-                          onCheckedChange={(checked) => {
-                            triggerHapticSafe("light");
-                            props.onUpdateTerminalAndMcpOptions?.({
-                              mcpAllowFileWrite: checked,
-                            });
-                          }}
-                        />
-                      </label>
-                    </div>
                   )}
                 </Card>
               )}
-            </>
-          )}
-
-          {/* ================= 4. GENERAL & APPEARANCE ================= */}
-          {activeMenu === "general" && (
-            <>
-            <Card
-              id="sec-general-appearance"
-              data-settings-anchor="sec-general-appearance"
-              data-flash={flashingAnchor === "sec-general-appearance" ? "true" : undefined}
-              className="overflow-visible p-5 shadow-none"
-              style={{ display: "flex", flexDirection: "column", gap: 12 }}
-            >
-              <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.mePrefsSection")}</div>
-              {onSaveDeviceName && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                  <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                    {t("kuku.deviceNameLabel")}
-                  </span>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <Input
-                      style={{ flex: 1, minWidth: 0 }}
-                      value={deviceNameDraft}
-                      onChange={(e) => setDeviceNameDraft(e.target.value)}
-                      placeholder={agentHostStatus?.host_name || t("kuku.deviceNamePlaceholder")}
-                    />
-                    <Button
-                      type="button"
-                      size="sm"
-                      onClick={() => onSaveDeviceName(deviceNameDraft.trim() || null)}
-                    >
-                      {t("kuku.deviceNameSaveBtn")}
-                    </Button>
-                  </div>
-                </div>
-              )}
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-                  {t("mobile.meLanguageLabel")}
-                </span>
-                <KrSelect
-                  className="kr-input"
-                  ariaLabel={t("mobile.meLanguageLabel")}
-                  value={language}
-                  onChange={(val) => setLanguage(val)}
-                  style={{ width: "min(170px, 100%)" }}
-                  options={locales.map((loc) => ({
-                    value: loc.code,
-                    label: loc.nativeName,
-                  }))}
-                />
-              </div>
-              {props.themePrefs && props.onChangeThemePrefs ? (
-                <div
-                  style={{
-                    marginTop: 4,
-                    paddingTop: 12,
-                    borderTop: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <ThemePaletteControls
-                    t={t}
-                    prefs={props.themePrefs}
-                    onChangePrefs={props.onChangeThemePrefs}
-                    showLayoutSwitch={!isMobile}
-                  />
-                </div>
-              ) : (
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                  <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-                    {t("mobile.meThemeLabel")}
-                  </span>
-                  <Button
-                    variant="outline" size="sm"
-                    style={{ minWidth: 110 }}
-                    onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-                  >
-                    {theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
-                  </Button>
-                </div>
-              )}
-            </Card>
 
             <Card
-              id="sec-general-labs"
-              data-settings-anchor="sec-general-labs"
-              className="overflow-visible p-5 shadow-none"
-              style={{ display: "flex", flexDirection: "column", gap: 12 }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                  {t("stage.hybridGfxLabsSectionTitle")}
-                </div>
-                <span className="kr-status-pill">
-                  {t("stage.hybridGfxBadgeLabs")}
-                </span>
-              </div>
-              <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  cursor: "pointer",
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                    {t("stage.hybridGfxToggle")}
-                  </div>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                    {t("stage.hybridGfxHint")}
-                  </div>
-                </div>
-                <Switch
-                  checked={Boolean(hybridGfxEnabled)}
-                  onCheckedChange={(checked) => {
-                    triggerHapticSafe("light");
-                    onChangeHybridGfxEnabled?.(checked);
-                  }}
-                />
-              </label>
-              {!isNativeMobilePlatform && agentHostStatus?.supported && onChangeHostHybridGfxAllowed && (
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    cursor: "pointer",
-                    paddingTop: 10,
-                    borderTop: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {t("stage.hybridGfxHostPolicyTitle")}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                      {t("stage.hybridGfxHostPolicyDesc")}
-                    </div>
-                  </div>
-                  <Switch
-                    checked={Boolean(hostHybridGfxAllowed)}
-                    onCheckedChange={(checked) => {
-                      triggerHapticSafe("light");
-                      onChangeHostHybridGfxAllowed(checked);
-                    }}
-                  />
-                </label>
-              )}
-            </Card>
-
-            <Card
-              id="sec-general-session"
-              data-settings-anchor="sec-general-session"
-              data-flash={flashingAnchor === "sec-general-session" ? "true" : undefined}
+              id="sec-display-stage"
+              data-settings-anchor="sec-display-stage"
+              data-flash={flashingAnchor === "sec-display-stage" ? "true" : undefined}
               className="overflow-visible p-5 shadow-none"
               style={{ display: "flex", flexDirection: "column", gap: 12 }}
             >
                   <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                    {t("stage.sessionBgPrefsTitle")}
+                    {t("desk.secDisplayStage")}
                   </div>
 
                   <label
@@ -9719,120 +10774,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     />
                   </label>
 
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.smartClipPrefTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("stage.smartClipPrefDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={stagePrefs.smartClipboardEnabled ?? true}
-                      onCheckedChange={(checked) =>
-                        updateStagePrefs({ smartClipboardEnabled: checked })
-                      }
-                    />
-                  </label>
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.clipboardFilePromptPrefTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("stage.clipboardFilePromptPrefDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={stagePrefs.clipboardFilePromptEnabled ?? true}
-                      onCheckedChange={(checked) => {
-                        triggerHapticSafe("light");
-                        updateStagePrefs({ clipboardFilePromptEnabled: checked });
-                      }}
-                    />
-                  </label>
-
-                  {(stagePrefs.smartClipboardEnabled ?? true) && (() => {
-                    const currentClipWin: SmartClipboardWindowMinutes =
-                      stagePrefs.smartClipboardWindowMinutes ?? 5;
-                    const clipWinOptions: Array<{
-                      minutes: SmartClipboardWindowMinutes;
-                      label: string;
-                    }> = [
-                      { minutes: 1, label: t("stage.smartClipWin1m") },
-                      { minutes: 5, label: t("stage.smartClipWin5m") },
-                      { minutes: 15, label: t("stage.smartClipWin15m") },
-                      { minutes: 0, label: t("stage.smartClipWinUnlimited") },
-                    ];
-                    return (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                        <div>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("stage.smartClipWindowTitle")}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: 11,
-                              color: "var(--text-muted)",
-                              marginTop: 2,
-                              lineHeight: 1.45,
-                            }}
-                          >
-                            {t("stage.smartClipWindowDesc")}
-                          </div>
-                        </div>
-                        <div
-                          role="group"
-                          aria-label={t("stage.smartClipWindowTitle")}
-                          style={{
-                            display: "flex",
-                            gap: 6,
-                            background: "var(--bg-subbox)",
-                            padding: 3,
-                            borderRadius: 8,
-                            border: "1px solid var(--border-subtle)",
-                          }}
-                        >
-                          {clipWinOptions.map((opt) => {
-                            const active = currentClipWin === opt.minutes;
-                            return (
-                              <Button
-                                key={opt.minutes}
-                                type="button"
-                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
-                                onClick={() => {
-                                  triggerHapticSafe("light");
-                                  updateStagePrefs({
-                                    smartClipboardWindowMinutes: opt.minutes,
-                                  });
-                                }}
-                              >
-                                {opt.label}
-                              </Button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })()}
 
                   {isMobile && !isWebControllerRuntime() && (
                     <label
@@ -10045,6 +10986,267 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             );
                           })}
                         </div>
+                      </div>
+                    );
+                  })()}
+
+                  {isMobile && (
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("kuku.ptrAccelTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("kuku.ptrAccelDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={stagePrefs.mobilePointerAcceleration === true}
+                        onCheckedChange={(checked) => {
+                          triggerHapticSafe("light");
+                          updateStagePrefs({ mobilePointerAcceleration: checked });
+                        }}
+                      />
+                    </label>
+                  )}
+
+                  {isMobile && (() => {
+                    const draftCanonicalCombo = buildRemoteComboString(
+                      draftComboMods,
+                      draftComboKey
+                    );
+                    const draftChordDisplay = draftCanonicalCombo
+                      ? formatRemoteComboForDisplay(draftCanonicalCombo, false)
+                      : "";
+                    const draftComboDuplicate = Boolean(
+                      draftCanonicalCombo &&
+                        stagePrefs.customRemoteCombos.some(
+                          (item) => item.combo === draftCanonicalCombo
+                        )
+                    );
+                    return (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                          paddingTop: 4,
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("kuku.customCombosTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("kuku.customCombosDesc")}
+                          </div>
+                        </div>
+
+                        {stagePrefs.customRemoteCombos.length === 0 ? (
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("kuku.customCombosEmpty")}
+                          </div>
+                        ) : (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            {stagePrefs.customRemoteCombos.map((item) => {
+                              const chord = formatRemoteComboForDisplay(item.combo, false);
+                              const title = item.label.trim() || chord;
+                              return (
+                                <div
+                                  key={item.id}
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    padding: "6px 8px",
+                                    borderRadius: 8,
+                                    background: "var(--bg-subbox)",
+                                    border: "1px solid var(--border-subtle)",
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      minWidth: 0,
+                                      display: "flex",
+                                      alignItems: "center",
+                                      gap: 8,
+                                      flexWrap: "wrap",
+                                    }}
+                                  >
+                                    <span
+                                      style={{
+                                        fontSize: 12,
+                                        fontWeight: 600,
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                    >
+                                      {title}
+                                    </span>
+                                    {title !== chord && (
+                                      <Badge variant="secondary" style={{ fontSize: 10.5 }}>
+                                        {chord}
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    aria-label={t("kuku.customCombosDeleteAria")}
+                                    style={{ width: 26, height: 26, padding: 0, flexShrink: 0 }}
+                                    onClick={() => {
+                                      triggerHapticSafe("light");
+                                      updateStagePrefs({
+                                        customRemoteCombos: deleteCustomRemoteCombo(
+                                          stagePrefs.customRemoteCombos,
+                                          item.id
+                                        ),
+                                      });
+                                    }}
+                                  >
+                                    <X size={14} />
+                                  </Button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {stagePrefs.customRemoteCombos.length >= MAX_CUSTOM_REMOTE_COMBOS ? (
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("kuku.customCombosLimitHint", { max: MAX_CUSTOM_REMOTE_COMBOS })}
+                          </div>
+                        ) : (
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 8,
+                              padding: 8,
+                              borderRadius: 8,
+                              background: "var(--bg-subbox)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+                                gap: 6,
+                              }}
+                            >
+                              {(
+                                [
+                                  { key: "ctrl", label: "Ctrl" },
+                                  { key: "shift", label: "Shift" },
+                                  { key: "alt", label: "Alt" },
+                                  { key: "meta", label: "Win/\u2318" },
+                                ] as const
+                              ).map((mod) => {
+                                const active = draftComboMods[mod.key];
+                                return (
+                                  <Button
+                                    key={mod.key}
+                                    type="button"
+                                    variant={active ? "default" : "outline"}
+                                    size="sm"
+                                    aria-pressed={active}
+                                    style={{ height: 30, fontSize: 11.5 }}
+                                    onClick={() => {
+                                      triggerHapticSafe("light");
+                                      setDraftComboMods((prev) => ({
+                                        ...prev,
+                                        [mod.key]: !prev[mod.key],
+                                      }));
+                                    }}
+                                  >
+                                    {mod.label}
+                                  </Button>
+                                );
+                              })}
+                            </div>
+                            <div
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns: "110px minmax(0, 1fr)",
+                                gap: 6,
+                              }}
+                            >
+                              <KrSelect
+                                value={draftComboKey}
+                                ariaLabel={t("kuku.customCombosTitle")}
+                                style={{ width: "100%", height: 34 }}
+                                options={CUSTOM_REMOTE_COMBO_KEY_OPTIONS.map((opt) => ({
+                                  value: opt.token,
+                                  label: opt.label,
+                                }))}
+                                onChange={(val) => {
+                                  if (val) setDraftComboKey(val);
+                                }}
+                              />
+                              <Input
+                                value={draftComboLabel}
+                                maxLength={MAX_CUSTOM_REMOTE_COMBO_LABEL_LEN}
+                                placeholder={t("kuku.customCombosNamePlaceholder")}
+                                onChange={(e) => setDraftComboLabel(e.target.value)}
+                                style={{ height: 34, fontSize: 12 }}
+                              />
+                            </div>
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                              }}
+                            >
+                              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                {draftChordDisplay}
+                              </span>
+                              <Button
+                                type="button"
+                                size="sm"
+                                disabled={!draftCanonicalCombo || draftComboDuplicate}
+                                style={{ height: 30, fontSize: 11.5 }}
+                                onClick={() => {
+                                  if (!draftCanonicalCombo || draftComboDuplicate) return;
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    customRemoteCombos: upsertCustomRemoteCombo(
+                                      stagePrefs.customRemoteCombos,
+                                      {
+                                        label: draftComboLabel,
+                                        combo: draftCanonicalCombo,
+                                      }
+                                    ),
+                                  });
+                                  setDraftComboLabel("");
+                                }}
+                              >
+                                <Plus size={13} />
+                                {t("kuku.customCombosAddBtn")}
+                              </Button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })()}
@@ -10327,6 +11529,63 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             }}
                           />
                         </label>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.desktopMultiDisplayOpenModeTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("stage.desktopMultiDisplayOpenModeDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("stage.desktopMultiDisplayOpenModeTitle")}
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {(
+                            [
+                              { mode: "single", label: t("stage.multiDisplayDefaultSingle") },
+                              { mode: "all_tabs", label: t("stage.multiDisplayDefaultAllTabs") },
+                              {
+                                mode: "separate_windows",
+                                label: t("stage.multiDisplayDefaultSeparateWindows"),
+                              },
+                            ] as Array<{ mode: DesktopMultiDisplayOpenMode; label: string }>
+                          ).map((opt) => {
+                            const active =
+                              (stagePrefs.desktopMultiDisplayOpenMode ?? "single") === opt.mode;
+                            return (
+                              <Button
+                                key={opt.mode}
+                                type="button"
+                                aria-pressed={active}
+                                variant="ghost"
+                                size="sm"
+                                className="ku-pref-choice"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({ desktopMultiDisplayOpenMode: opt.mode });
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
                       </div>
                     );
                   })()}
@@ -10336,6 +11595,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       stagePrefs.fitWindowDisplayTarget ?? "physical";
                     return (
                       <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <label style={desktopToggleTileStyle}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("settings.defaultFitWindowOnConnectTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                              {t("settings.defaultFitWindowOnConnectDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={Boolean(stagePrefs.defaultFitWindowResolutionOnConnect)}
+                            onCheckedChange={(checked) => {
+                              triggerHapticSafe("light");
+                              updateStagePrefs({ defaultFitWindowResolutionOnConnect: checked });
+                            }}
+                          />
+                        </label>
                         <div>
                           <div style={{ fontSize: 12.5, fontWeight: 600 }}>
                             {t("stage.fitWindowDisplayTargetTitle")}
@@ -10400,8 +11676,427 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     );
                   })()}
+
+                  <div className="flex flex-col gap-3 border-t border-border/60 pt-3">
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("stage.smartClipPrefTitle")}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--text-muted)",
+                            marginTop: 2,
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          {t("stage.smartClipPrefDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={stagePrefs.smartClipboardEnabled ?? true}
+                        onCheckedChange={(checked) =>
+                          updateStagePrefs({ smartClipboardEnabled: checked })
+                        }
+                      />
+                    </label>
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("kuku.globalDataSaverTitle")}
+                          </span>
+                          {globalDataSaver && (
+                            <Badge variant="secondary" style={{ fontSize: 10, padding: "1px 5px" }}>
+                              {t("stage.dataSaverIdleZeroBadge")}
+                            </Badge>
+                          )}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--text-muted)",
+                            marginTop: 2,
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          {globalDataSaver
+                            ? t("kuku.globalDataSaverDescOn")
+                            : t("kuku.globalDataSaverDescOff")}
+                        </div>
+                      </div>
+                      <Switch
+                        aria-label={t("kuku.globalDataSaverTitle")}
+                        checked={globalDataSaver}
+                        onCheckedChange={handleToggleGlobalDataSaver}
+                      />
+                    </label>
+                  </div>
                 </Card>
 
+              <Card
+                id="sec-display-clipboard-audio"
+                data-settings-anchor="sec-display-clipboard-audio"
+                data-flash={flashingAnchor === "sec-display-clipboard-audio" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                  {t("desk.secDisplayClipboardAudio")}
+                </div>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.smartClipPrefTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.smartClipPrefDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={stagePrefs.smartClipboardEnabled ?? true}
+                      onCheckedChange={(checked) =>
+                        updateStagePrefs({ smartClipboardEnabled: checked })
+                      }
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.clipboardFilePromptPrefTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.clipboardFilePromptPrefDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={stagePrefs.clipboardFilePromptEnabled ?? true}
+                      onCheckedChange={(checked) => {
+                        triggerHapticSafe("light");
+                        updateStagePrefs({ clipboardFilePromptEnabled: checked });
+                      }}
+                    />
+                  </label>
+
+                  {(stagePrefs.smartClipboardEnabled ?? true) && (() => {
+                    const currentClipWin: SmartClipboardWindowMinutes =
+                      stagePrefs.smartClipboardWindowMinutes ?? 5;
+                    const clipWinOptions: Array<{
+                      minutes: SmartClipboardWindowMinutes;
+                      label: string;
+                    }> = [
+                      { minutes: 1, label: t("stage.smartClipWin1m") },
+                      { minutes: 5, label: t("stage.smartClipWin5m") },
+                      { minutes: 15, label: t("stage.smartClipWin15m") },
+                      { minutes: 0, label: t("stage.smartClipWinUnlimited") },
+                    ];
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.smartClipWindowTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("stage.smartClipWindowDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("stage.smartClipWindowTitle")}
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {clipWinOptions.map((opt) => {
+                            const active = currentClipWin === opt.minutes;
+                            return (
+                              <Button
+                                key={opt.minutes}
+                                type="button"
+                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    smartClipboardWindowMinutes: opt.minutes,
+                                  });
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+
+              </Card>
+
+            {Boolean(pluginSnapshot.plugins["kuku.labs-gfx"]?.enabled) && (
+            <Card
+              id="sec-general-labs"
+              data-settings-anchor="sec-general-labs"
+              data-flash={flashingAnchor === "sec-general-labs" ? "true" : undefined}
+              className="overflow-visible p-5 shadow-none"
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                  {t("stage.hybridGfxLabsSectionTitle")}
+                </div>
+                <span className="kr-status-pill">
+                  {t("stage.hybridGfxBadgeLabs")}
+                </span>
+              </div>
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  cursor: "pointer",
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    {t("stage.hybridGfxToggle")}
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                    {t("stage.hybridGfxHint")}
+                  </div>
+                </div>
+                <Switch
+                  checked={Boolean(hybridGfxEnabled)}
+                  onCheckedChange={(checked) => {
+                    triggerHapticSafe("light");
+                    onChangeHybridGfxEnabled?.(checked);
+                  }}
+                />
+              </label>
+              {!isNativeMobilePlatform && agentHostStatus?.supported && onChangeHostHybridGfxAllowed && (
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    cursor: "pointer",
+                    paddingTop: 10,
+                    borderTop: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      {t("stage.hybridGfxHostPolicyTitle")}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                      {t("stage.hybridGfxHostPolicyDesc")}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={Boolean(hostHybridGfxAllowed)}
+                    onCheckedChange={(checked) => {
+                      triggerHapticSafe("light");
+                      onChangeHostHybridGfxAllowed(checked);
+                    }}
+                  />
+                </label>
+              )}
+              {isWinDesktop && agentHostStatus?.supported && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                    paddingTop: 12,
+                    borderTop: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.winEncoderSectionTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.winEncoderSectionDesc")}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={winAdaptersLoading}
+                      onClick={() => {
+                        triggerHapticSafe("light");
+                        void refreshWinVideoAdapters();
+                      }}
+                    >
+                      {winAdaptersLoading ? t("stage.winEncoderRefreshing") : t("stage.winEncoderRefreshBtn")}
+                    </Button>
+                  </div>
+
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {(
+                      [
+                        { id: "auto", label: t("stage.winEncoderBackendAuto") },
+                        { id: "nvenc", label: t("stage.winEncoderBackendNvenc") },
+                        { id: "mft", label: t("stage.winEncoderBackendMft") },
+                        { id: "software", label: t("stage.winEncoderBackendSoftware") },
+                      ] as Array<{ id: HostVideoEncoderBackendPref; label: string }>
+                    ).map((opt) => {
+                      const active = winEncoderPref.backend === opt.id;
+                      return (
+                        <Button
+                          key={opt.id}
+                          type="button"
+                          size="sm"
+                          variant={active ? "default" : "outline"}
+                          disabled={winEncoderSaving}
+                          onClick={() => {
+                            triggerHapticSafe("light");
+                            void updateWinEncoderPref({ backend: opt.id });
+                          }}
+                        >
+                          {opt.label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <label
+                      htmlFor="kuku-win-encoder-adapter-select"
+                      style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}
+                    >
+                      {t("stage.winEncoderAdapterLabel")}
+                    </label>
+                    <select
+                      id="kuku-win-encoder-adapter-select"
+                      value={winEncoderPref.adapter_key ?? ""}
+                      disabled={winEncoderSaving || winEncoderPref.backend === "software"}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        void updateWinEncoderPref({ adapter_key: raw || null });
+                      }}
+                      style={{
+                        width: "100%",
+                        minHeight: 34,
+                        borderRadius: 8,
+                        border: "1px solid var(--border-subtle)",
+                        background: "var(--bg-elevated, var(--background))",
+                        color: "var(--text-strong, var(--foreground))",
+                        padding: "0 10px",
+                        fontSize: 12,
+                      }}
+                    >
+                      <option value="">{t("stage.winEncoderAdapterAuto")}</option>
+                      {winVideoAdapters.map((ad) => {
+                        const vramLabel =
+                          ad.dedicated_vram_mb >= 1024
+                            ? `${(ad.dedicated_vram_mb / 1024).toFixed(ad.dedicated_vram_mb % 1024 === 0 ? 0 : 1)} GB`
+                            : `${ad.dedicated_vram_mb} MB`;
+                        const dispLabel = ad.has_display_output
+                          ? t("stage.winEncoderDisplayAttached")
+                          : t("stage.winEncoderHeadless");
+                        const caps: string[] = [];
+                        if (ad.nvenc_codecs.length > 0) {
+                          caps.push(`NVENC: ${ad.nvenc_codecs.map((c) => c.toUpperCase()).join("/")}`);
+                        }
+                        if (ad.mft_codecs.length > 0) {
+                          caps.push(`MFT: ${ad.mft_codecs.map((c) => c.toUpperCase()).join("/")}`);
+                        }
+                        const activeSuffix = ad.active_now ? ` · ${t("stage.winEncoderActiveBadge")}` : "";
+                        return (
+                          <option key={ad.adapter_key} value={ad.adapter_key}>
+                            {ad.friendly_name} ({vramLabel} · {dispLabel}
+                            {caps.length > 0 ? ` · ${caps.join(" / ")}` : ""})
+                            {activeSuffix}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12, fontWeight: 600 }}>
+                        {t("stage.winEncoderFallbackTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.winEncoderFallbackDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={winEncoderPref.fallback_on_failure}
+                      disabled={winEncoderSaving}
+                      onCheckedChange={(checked) => {
+                        triggerHapticSafe("light");
+                        void updateWinEncoderPref({ fallback_on_failure: checked });
+                      }}
+                    />
+                  </label>
+                </div>
+              )}
+            </Card>
+            )}
+
+
+              {Boolean(pluginSnapshot.plugins["kuku.codec-qos"]?.enabled) && (
               <Card
                 id="sec-general-data-saver"
                 data-settings-anchor="sec-general-data-saver"
@@ -10450,8 +12145,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   />
                 </label>
               </Card>
+              )}
 
-              <Card style={{ padding: "12px 14px", marginBottom: 12 }}>
+              {Boolean(pluginSnapshot.plugins["kuku.codec-qos"]?.enabled) && (
+              <Card
+                id="sec-display-codec"
+                data-settings-anchor="sec-display-codec"
+                data-flash={flashingAnchor === "sec-display-codec" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+              >
                 <div
                   style={{
                     display: "flex",
@@ -10505,9 +12207,64 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     })}
                   </div>
                 </div>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    borderTop: "1px solid var(--border)",
+                    marginTop: 14,
+                    paddingTop: 14,
+                  }}
+                >
+                  <div style={{ flex: "1 1 200px", minWidth: 0 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("stage.videoDecoderLabel")}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--text-muted)",
+                        marginTop: 3,
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      {t("stage.videoDecoderHint")}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {(
+                      [
+                        { value: "auto", label: t("stage.videoDecoderAuto") },
+                        { value: "hardware", label: t("stage.videoDecoderHardware") },
+                        { value: "software", label: t("stage.videoDecoderSoftware") },
+                      ] as Array<{ value: VideoDecoderMode; label: string }>
+                    ).map((opt) => {
+                      const active = globalDecoderMode === opt.value;
+                      return (
+                        <Button
+                          key={opt.value}
+                          type="button"
+                          size="xs"
+                          variant={active ? "default" : "outline"}
+                          aria-pressed={active}
+                          onClick={() => {
+                            const saved = saveVideoDecoderMode(opt.value, null);
+                            setGlobalDecoderMode(saved);
+                          }}
+                        >
+                          {opt.label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                </div>
               </Card>
+              )}
 
-              {(() => {
+              {Boolean(pluginSnapshot.plugins["kuku.codec-qos"]?.enabled) && (() => {
                 const hasActiveLocalOverride =
                   localNetOverride.lan_auto_bitrate_kbps != null ||
                   localNetOverride.wan_p2p_auto_bitrate_kbps != null ||
@@ -10710,21 +12467,137 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 );
               })()}
 
-              {isWebControllerRuntime() && (
-                <div
-                  id="sec-general-web-state"
-                  data-settings-anchor="sec-general-web-state"
-                  data-flash={flashingAnchor === "sec-general-web-state" ? "true" : undefined}
-                >
-                  <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
+
+              <SettingsDisclosure
+                id="sec-net-connection"
+                icon={Network}
+                title={t("plugins.coreNetConnectionCardTitle")}
+                hint={
+                  privateCloud?.enabled
+                    ? t("me.privateNetOn")
+                    : selfHostedNodes.length > 0
+                      ? t("me.relayCount", { count: selfHostedNodes.length })
+                      : t("me.officialNet")
+                }
+                open={Boolean(disclosureOpenMap["sec-net-connection"])}
+                onOpenChange={(next) => setDisclosureOpen("sec-net-connection", next)}
+                flashing={!isMobile && flashingAnchor === "sec-net-connection"}
+              >
+                <div className="flex flex-col gap-3 px-5 pb-4 text-xs text-muted-foreground">
+                  <p className="leading-relaxed">{t("plugins.coreNetConnectionHint")}</p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setActiveMenu("private_net")}
+                    >
+                      {t("plugins.openAdvancedNetworkBtn")}
+                    </Button>
+                    {props.onOpenPlugins && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={props.onOpenPlugins}
+                      >
+                        {isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                      </Button>
+                    )}
+                  </div>
                 </div>
-              )}
+              </SettingsDisclosure>
+
+            </>
+          )}
+
+          {/* ================= 5. DYNAMIC EXTENSIONS (ONLY when plugins enabled) ================= */}
+          {activeMenu === "extensions" && hasEnabledPlugins && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                <div>
+                  <h2 className="text-base font-semibold">{t("plugins.coreTabExtensions")}</h2>
+                  <p className="text-xs text-muted-foreground">
+                    {t("plugins.extensionsTabDesc", { count: enabledPlugins.length })}
+                  </p>
+                </div>
+                {props.onOpenPlugins && (
+                  <Button type="button" variant="outline" size="sm" onClick={props.onOpenPlugins}>
+                    <Puzzle className="mr-1.5 size-3.5" />
+                    {isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                  </Button>
+                )}
+              </div>
+              {enabledPlugins.map((plugin) => (
+                <Card
+                  key={plugin.id}
+                  id={`sec-ext-${plugin.id}`}
+                  data-settings-anchor={`sec-ext-${plugin.id}`}
+                  data-flash={flashingAnchor === `sec-ext-${plugin.id}` ? "true" : undefined}
+                  className="flex flex-col gap-3 p-5 shadow-none"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-sm font-semibold">{t(plugin.titleKey)}</h3>
+                        <Badge variant="outline" className="text-[10px] font-normal">
+                          v{plugin.version}
+                        </Badge>
+                      </div>
+                      <p className="mt-0.5 text-xs text-muted-foreground">{t(plugin.descKey)}</p>
+                    </div>
+                  </div>
+                  <PluginSlotErrorBoundary pluginId={plugin.id}>
+                    {!plugin.hasRichSettingsPanel && (
+                      <PluginSettingsSchemaForm plugin={plugin} t={t} />
+                    )}
+                    {plugin.hasRichSettingsPanel && (
+                      <PluginIframeSandbox
+                        pluginId={plugin.id}
+                        entryPath="ui/index.html?surface=settings"
+                        permissions={plugin.permissions}
+                        title={t(plugin.titleKey)}
+                        hostContext={props.sandboxHostContext}
+                        allowStaticBundledInStore={plugin.storeBundled}
+                        autoHeight={{ min: 64, max: 680 }}
+                        className="block h-[136px] w-full border-0 bg-transparent transition-[height] duration-150"
+                      />
+                    )}
+                  </PluginSlotErrorBoundary>
+                </Card>
+              ))}
+              <PluginSlotMount
+                slotId="settings.section"
+                variant="settings"
+                t={t}
+                locale={language}
+                platform={
+                  isNativeMobilePlatform
+                    ? "mobile"
+                    : isWebControllerRuntime()
+                    ? "web"
+                    : "desktop"
+                }
+                hostContext={props.sandboxHostContext}
+              />
             </>
           )}
 
           {/* ================= 4b. SHORTCUTS & KEYBINDINGS ================= */}
           {!isNativeMobilePlatform && activeMenu === "shortcuts" && (
             <>
+              <div className="flex items-center gap-2 pb-1">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-8 gap-1.5 px-2 text-xs"
+                  onClick={() => setActiveMenu(hasEnabledPlugins ? "extensions" : "general")}
+                >
+                  <ArrowLeft className="size-3.5" />
+                  {t("pluginCatalog.hotkeys.backToExtensions")}
+                </Button>
+              </div>
               <Card
                 id="sec-shortcuts-custom"
                 data-settings-anchor="sec-shortcuts-custom"
@@ -11534,14 +13407,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {/* ================= 5. ABOUT, CHANGELOG & USER FEEDBACK ================= */}
           {activeMenu === "about" && (
             <>
-              {cloudEnabled && (
+              {cloudEnabled && !isStoreChannel && (
                 <div
                   id="sec-about-update"
                   data-settings-anchor="sec-about-update"
                   data-flash={flashingAnchor === "sec-about-update" ? "true" : undefined}
                 >
                   <AppUpdateCard
-                    currentVersion={flavorInfo?.app_version ?? "0.1.8.0015"}
+                    currentVersion={flavorInfo?.app_version ?? "0.1.9"}
                     language={language}
                     t={t}
                     onShowToast={onShowToast}
@@ -11570,7 +13443,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     <div style={{ fontSize: 16, fontWeight: 700 }}>{t("app.brand")}</div>
                     <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
                       {t("app.aboutCurrentVersion", {
-                        version: flavorInfo?.app_version ?? "0.1.8.0010",
+                        version: flavorInfo?.app_version ?? "0.1.9",
                       })}{" "}
                       · {t("app.aboutPlatformBadge", { platform: flavorInfo?.os_platform ?? "native" })}
                     </div>
@@ -11602,19 +13475,21 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       >
                         {t("app.aboutFeedbackEntryBtn")}
                       </Button>
-                      <Button
-                        type="button"
-                        variant="outline" size="sm"
-                        onClick={() => onOpenAboutFeedback?.("history")}
-                      >
-                        {t("app.aboutTabHistory", { count: "..." }).replace(" (...)", "")}
-                      </Button>
+                      {!isStoreChannel && (
+                        <Button
+                          type="button"
+                          variant="outline" size="sm"
+                          onClick={() => onOpenAboutFeedback?.("about", { focusChangelog: true })}
+                        >
+                          {t("app.aboutChangelogHeading")}
+                        </Button>
+                      )}
                     </div>
                   )}
                 </div>
               </Card>
 
-              {cloudEnabled && (
+              {cloudEnabled && !isStoreChannel && (
                 <Card
                   id="sec-about-changelog"
                   data-settings-anchor="sec-about-changelog"
@@ -11704,6 +13579,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   key={item.id}
                   type="button"
                   className="ku-settings-toc-item"
+                  data-indent={item.indent ? "true" : undefined}
                   aria-current={active ? "location" : undefined}
                   onClick={() => handleJumpToOutlineItem(item)}
                 >

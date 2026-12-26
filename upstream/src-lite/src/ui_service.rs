@@ -155,7 +155,13 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         ui.badge(format!(
                             "{}: {}",
                             lang.pick("管理员提权", "Admin"),
-                            if perm.is_elevated { "Yes" } else { "No" }
+                            if perm.is_elevated {
+                                lang.pick("已提权", "Elevated")
+                            } else if perm.service_bridge_ready {
+                                lang.pick("服务托管", "Service")
+                            } else {
+                                lang.pick("未提权", "No")
+                            }
                         ));
                         if let Some(ref stype) = perm.session_type {
                             ui.badge(format!("Session: {stype}"));
@@ -211,6 +217,7 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             });
                         }
                         if !perm.is_elevated
+                            && !perm.service_bridge_ready
                             && cfg!(target_os = "windows")
                             && ui
                                 .button(lang.pick("以管理员权限重启", "Restart as Admin"))
@@ -578,13 +585,14 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             );
                             state.skipped_update_version = saved;
                             state.toast(
-                                match lang {
-                                    crate::state::Lang::Zh => format!(
+                                if lang == crate::state::Lang::ZhCn {
+                                    format!(
                                         "已忽略 v{latest_ver} 的更新提醒，发布更高版本后将自动恢复提醒"
-                                    ),
-                                    crate::state::Lang::En => format!(
+                                    )
+                                } else {
+                                    format!(
                                         "Skipped reminder for v{latest_ver}. You'll be notified again on a newer release."
-                                    ),
+                                    )
                                 },
                                 false,
                             );
@@ -598,15 +606,16 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 #[cfg(feature = "cloud")]
                 if let Some(ref chk) = state.update_check {
                     ui.text(if chk.has_update && is_skipped_update {
-                        match lang {
-                            crate::state::Lang::Zh => format!(
+                        if lang == crate::state::Lang::ZhCn {
+                            format!(
                                 "已设置不再提醒 v{}，仍可点击上方按钮手动下载更新",
                                 chk.latest_version
-                            ),
-                            crate::state::Lang::En => format!(
+                            )
+                        } else {
+                            format!(
                                 "Reminders for v{} are muted. You can still download it manually above.",
                                 chk.latest_version
-                            ),
+                            )
                         }
                     } else if chk.has_update {
                         format!(
@@ -680,6 +689,24 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         });
                         ui.copy_text(&snap.log_text);
                         state.toast(lang.pick("诊断日志已复制", "Diagnostics copied"), false);
+                    }
+                    if ui
+                        .button(lang.pick("导出日志 (.zip)", "Export (.zip)"))
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        match ops::export_diagnostic_logs_zip(&state.backend, None) {
+                            Ok(exported) => state.toast(
+                                format!(
+                                    "{}: {}",
+                                    lang.pick("日志包已导出", "Logs exported"),
+                                    exported.zip_path
+                                ),
+                                false,
+                            ),
+                            Err(err) => state.toast(err, true),
+                        }
                     }
                     if ui
                         .button(lang.pick("清空", "Clear"))

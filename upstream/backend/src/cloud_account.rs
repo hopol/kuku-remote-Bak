@@ -50,6 +50,7 @@ pub struct CloudRuntimeState {
     pub refresh_lock: Arc<tokio::sync::Mutex<()>>,
     pub refresh_in_flight: Arc<AtomicBool>,
     pub last_refresh_attempt_ms: AtomicU64,
+    pub last_synced_profile_rev: AtomicU64,
 }
 
 #[cfg(feature = "cloud")]
@@ -77,6 +78,7 @@ impl CloudRuntimeState {
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             last_refresh_attempt_ms: AtomicU64::new(0),
+            last_synced_profile_rev: AtomicU64::new(0),
         }
     }
 
@@ -100,7 +102,25 @@ impl CloudRuntimeState {
                 prev.shutdown();
             }
             *ch = next;
+            self.last_synced_profile_rev.store(0, Ordering::SeqCst);
             self.handle_gen.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Updates the live handle's cached profile/prefs snapshot after a confirmed HTTP write
+    /// and advances `last_synced_profile_rev` so subsequent sync ticks never revert the local edit.
+    pub fn record_local_profile_update(
+        &self,
+        display_name: &str,
+        avatar: &str,
+        client_prefs_json: Option<&str>,
+    ) {
+        if let Ok(ch) = self.handle.lock()
+            && let Some(ref handle) = *ch
+        {
+            let next_rev = handle.update_cached_profile(display_name, avatar, client_prefs_json);
+            self.last_synced_profile_rev
+                .fetch_max(next_rev, Ordering::SeqCst);
         }
     }
 }
@@ -113,6 +133,7 @@ impl CloudRuntimeState {
             && let Some(prev) = ch.take()
         {
             prev.shutdown();
+            self.last_synced_profile_rev.store(0, Ordering::SeqCst);
             self.handle_gen.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -208,13 +229,27 @@ pub fn load_persisted_account(data_dir: &Path) -> AccountSessionView {
 pub fn save_persisted_account(data_dir: &Path, acc: &AccountSessionView) {
     #[cfg(feature = "cloud")]
     {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_ACCOUNT_JSON_HASH: AtomicU64 = AtomicU64::new(0);
         kuku_remote::init_cloud_authority_cache_dir(data_dir);
         kuku_remote::set_active_cloud_lease(acc.lease.clone());
         if kuku_remote::portable::is_portable_mode() || acc.trust_mode == "piv_portable" {
             return;
         }
-        if let Ok(json) = serde_json::to_string_pretty(acc) {
-            let _ = std::fs::write(data_dir.join("account.json"), json);
+        if let Ok(json) = serde_json::to_vec_pretty(acc) {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in &json {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            let tag = h.max(1);
+            let target = data_dir.join("account.json");
+            if LAST_ACCOUNT_JSON_HASH.load(Ordering::Acquire) == tag && target.exists() {
+                return;
+            }
+            if kuku_remote::atomic_write_bytes(&target, &json).is_ok() {
+                LAST_ACCOUNT_JSON_HASH.store(tag, Ordering::Release);
+            }
         }
     }
     #[cfg(not(feature = "cloud"))]

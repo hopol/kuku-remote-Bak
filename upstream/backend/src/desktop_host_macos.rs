@@ -40,6 +40,7 @@ struct CGRect {
 }
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
@@ -65,6 +66,8 @@ const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
 const K_CG_SCROLL_UNIT_PIXEL: u32 = 0;
 const K_CG_SCROLL_UNIT_LINE: u32 = 1;
+const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1: u32 = 11;
+const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2: u32 = 12;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
 const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1: u32 = 93;
@@ -117,6 +120,8 @@ const KUKU_SYNTHETIC_EVENT_MAGIC: i64 = 0x4B55_4B55_524D_5431;
 const RTLD_LAZY: i32 = 0x1;
 
 static LAST_CAPTURE_SPEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_CAPTURE_DIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_CAPTURE_DIMS_DID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -164,6 +169,8 @@ unsafe extern "C" {
     // From `src/macos_capture.m` (`ScreenCaptureKit` + TCC helpers)
     fn kuku_macos_preflight_screen_capture() -> i32;
     fn kuku_macos_probe_screen_capture_live() -> i32;
+    fn kuku_macos_reset_permission_probe_state();
+    fn kuku_macos_copy_bundle_identifier(buf: *mut std::ffi::c_char, cap: usize) -> i32;
     fn kuku_macos_request_screen_capture() -> i32;
     fn kuku_macos_is_accessibility_trusted() -> i32;
     fn kuku_macos_prompt_accessibility() -> i32;
@@ -189,15 +196,16 @@ unsafe extern "C" {
     fn kuku_macos_capture_request_h264_keyframe();
     fn kuku_macos_capture_request_h264_keyframe_for_display(display_id: u32);
     fn kuku_macos_capture_wake(wake_fps: u32);
-    fn kuku_macos_capture_take_video_with_dirty_for_display(
+    fn kuku_macos_capture_take_video_into_for_display(
         display_id: u32,
         after_seq: u32,
+        dst_ptr: *mut u8,
+        dst_cap: usize,
         out_w: *mut u32,
         out_h: *mut u32,
         out_seq: *mut u32,
         out_is_key: *mut u8,
         out_is_hevc: *mut u8,
-        out_ptr: *mut *mut u8,
         out_len: *mut usize,
         out_dirty_cols: *mut u8,
         out_dirty_mask: *mut u8,
@@ -287,6 +295,27 @@ unsafe extern "C" {
         refresh_rate: u32,
         hi_dpi: i32,
     ) -> i32;
+    fn kuku_macos_force_virtual_display_mode(
+        display_id: u32,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        hi_dpi: i32,
+    ) -> i32;
+    fn kuku_macos_cgs_get_current_display_mode(
+        display_id: u32,
+        out_info: *mut KukuMacDisplayModeInfo,
+    ) -> i32;
+    fn kuku_macos_cgs_list_display_modes(
+        display_id: u32,
+        out_modes: *mut KukuMacDisplayModeInfo,
+        max_modes: i32,
+    ) -> i32;
+    fn kuku_macos_cgs_set_display_mode(
+        display_id: u32,
+        mode_number: i32,
+        configure_option: u32,
+    ) -> i32;
     fn kuku_macos_create_virtual_display(
         width: u32,
         height: u32,
@@ -299,6 +328,10 @@ unsafe extern "C" {
     fn kuku_macos_query_session_lock_state(
         out_logged_in: *mut i32,
         out_screen_locked: *mut i32,
+    ) -> i32;
+    fn kuku_macos_probe_lockscreen_owner(
+        out_is_loginwindow_top: *mut i32,
+        out_has_non_loginwindow_ax_focus: *mut i32,
     ) -> i32;
     fn kuku_macos_inspect_ui_tree_json(
         mon_origin_x: i32,
@@ -335,6 +368,13 @@ unsafe extern "C" {
     fn kuku_macos_clear_local_event_suppression();
     fn kuku_macos_start_relative_mouse_monitor(cb: extern "C" fn(f64, f64, u8, u8)) -> i32;
     fn kuku_macos_stop_relative_mouse_monitor();
+    fn kuku_macos_register_disconnect_hotkey(
+        keycode: u32,
+        mods: u32,
+        cb: extern "C" fn(),
+    ) -> i32;
+    fn kuku_macos_unregister_disconnect_hotkey();
+    fn kuku_macos_install_display_reconfig_observer(cb: extern "C" fn(u32, u32));
     #[cfg(test)]
     fn kuku_macos_selftest_audio_planar_f32_decode(
         out_frames_pushed: *mut u32,
@@ -354,6 +394,11 @@ unsafe extern "C" {
         display_count: *mut u32,
     ) -> i32;
     fn CGDisplayIsAsleep(display: u32) -> u32;
+    fn CGDisplayIsOnline(display: u32) -> u32;
+    fn CGDisplayIsActive(display: u32) -> u32;
+    fn CGDisplayIsBuiltin(display: u32) -> u32;
+    fn CGDisplayVendorNumber(display: u32) -> u32;
+    fn CGDisplayScreenSize(display: u32) -> CGSize;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
@@ -422,38 +467,445 @@ static MAC_AUTO_HEADLESS_DISPLAY_ID: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 static MAC_AUTO_HEADLESS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
     std::sync::OnceLock::new();
+static MAC_HAS_REMOTE_CONTROLLER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MAC_HAD_PHYSICAL_DISPLAY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MAC_RECLAIM_DEBOUNCE_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+const K_MAC_VENDOR_UNKNOWN: u32 = 0x756e_6b6e; // 'unkn'
+const K_MAC_VENDOR_APPLE: u32 = 0x0610;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MacDisplayHealthProbe {
+    display_id: u32,
+    is_kuku_virtual: bool,
+    is_builtin: bool,
+    is_asleep: bool,
+    vendor_id: u32,
+    screen_mm_w: u32,
+    screen_mm_h: u32,
+    cur_width: u32,
+    cur_height: u32,
+    cur_is_hidpi: bool,
+    usable_unique_res_count: usize,
+}
+
+fn is_macos_synthetic_headless_fallback(p: MacDisplayHealthProbe) -> bool {
+    if p.is_kuku_virtual || p.is_builtin {
+        return false;
+    }
+    if p.usable_unique_res_count > 1 {
+        return false;
+    }
+    p.usable_unique_res_count == 0
+        || p.vendor_id == 0
+        || p.vendor_id == K_MAC_VENDOR_UNKNOWN
+        || p.vendor_id == K_MAC_VENDOR_APPLE
+        || p.screen_mm_w <= 1
+        || p.screen_mm_h <= 1
+        || (p.cur_width == 1920 && p.cur_height == 1080 && !p.cur_is_hidpi)
+}
+
+fn is_macos_real_physical_display(p: MacDisplayHealthProbe) -> bool {
+    !p.is_kuku_virtual && !is_macos_synthetic_headless_fallback(p)
+}
+
+fn should_reclaim_macos_auto_headless_display(
+    probes: &[MacDisplayHealthProbe],
+    auto_headless_did: u32,
+) -> bool {
+    auto_headless_did != 0
+        && probes
+            .iter()
+            .any(|&p| is_macos_real_physical_display(p) && !p.is_asleep)
+}
+
+fn should_skip_idle_headless_spawn_on_mac(
+    had_physical_display: bool,
+    has_remote_controller: bool,
+    allow_when_online_asleep: bool,
+) -> bool {
+    had_physical_display && !has_remote_controller && !allow_when_online_asleep
+}
+
+fn is_macos_unusable_for_resolution_control(p: MacDisplayHealthProbe) -> bool {
+    !p.is_kuku_virtual && !p.is_builtin && (p.is_asleep || is_macos_synthetic_headless_fallback(p))
+}
+
+fn should_wake_before_headless_fallback(p: MacDisplayHealthProbe) -> bool {
+    is_macos_unusable_for_resolution_control(p)
+        && p.is_asleep
+        && !is_macos_synthetic_headless_fallback(p)
+}
+
+fn should_spawn_macos_headless_display(
+    probes: &[MacDisplayHealthProbe],
+    allow_when_online_asleep: bool,
+) -> bool {
+    if probes.iter().any(|p| p.is_kuku_virtual) {
+        return false;
+    }
+    let has_usable_physical = probes.iter().any(|&p| {
+        !is_macos_synthetic_headless_fallback(p) && (!p.is_asleep || !allow_when_online_asleep)
+    });
+    !has_usable_physical
+}
+
+fn filter_displays_during_headless_takeover(
+    probes: &[MacDisplayHealthProbe],
+    auto_headless_did: u32,
+) -> Vec<u32> {
+    if auto_headless_did != 0 && probes.iter().any(|p| p.display_id == auto_headless_did) {
+        return probes
+            .iter()
+            .filter(|&&p| {
+                p.display_id == auto_headless_did || !is_macos_unusable_for_resolution_control(p)
+            })
+            .map(|p| p.display_id)
+            .collect();
+    }
+    probes.iter().map(|p| p.display_id).collect()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KukuMacDisplayModeInfo {
+    mode_number: i32,
+    width: u32,
+    height: u32,
+    pixel_width: u32,
+    pixel_height: u32,
+    refresh_rate_milli: u32,
+    io_flags: u32,
+}
+
+impl KukuMacDisplayModeInfo {
+    fn to_spec(self) -> MacDisplayModeSpec {
+        MacDisplayModeSpec {
+            width: self.width,
+            height: self.height,
+            pixel_width: self.pixel_width.max(self.width),
+            pixel_height: self.pixel_height.max(self.height),
+            refresh_rate_milli: if self.refresh_rate_milli >= 10_000 {
+                self.refresh_rate_milli
+            } else {
+                60_000
+            },
+            io_flags: self.io_flags,
+        }
+    }
+}
+
+fn read_live_macos_display_mode(did: u32) -> Option<MacDisplayModeSpec> {
+    unsafe {
+        let cur_mode = CGDisplayCopyDisplayMode(did);
+        if !cur_mode.is_null() {
+            let sp = read_cg_mode_spec(cur_mode);
+            CGDisplayModeRelease(cur_mode);
+            if sp.is_some() {
+                return sp;
+            }
+        }
+        let mut info = KukuMacDisplayModeInfo::default();
+        if kuku_macos_cgs_get_current_display_mode(did, &mut info) == 0
+            && info.width > 0
+            && info.height > 0
+        {
+            return Some(info.to_spec());
+        }
+    }
+    None
+}
+
+fn enumerate_cgs_display_modes(did: u32) -> Vec<(i32, MacDisplayModeSpec)> {
+    let mut buf = [KukuMacDisplayModeInfo::default(); 256];
+    let cnt =
+        unsafe { kuku_macos_cgs_list_display_modes(did, buf.as_mut_ptr(), buf.len() as i32) };
+    if cnt <= 0 {
+        return Vec::new();
+    }
+    buf.iter()
+        .take(cnt as usize)
+        .filter(|m| m.mode_number >= 0 && m.width > 0 && m.height > 0)
+        .map(|m| (m.mode_number, m.to_spec()))
+        .collect()
+}
+
+fn probe_macos_display_health(did: u32) -> MacDisplayHealthProbe {
+    let is_kuku_virtual = unsafe { kuku_macos_is_virtual_display(did) != 0 };
+    let is_builtin = unsafe { CGDisplayIsBuiltin(did) != 0 };
+    let is_asleep = unsafe { CGDisplayIsAsleep(did) != 0 };
+    let vendor_id = unsafe { CGDisplayVendorNumber(did) };
+    let mm = unsafe { CGDisplayScreenSize(did) };
+    let screen_mm_w = if mm.width.is_finite() && mm.width > 0.0 {
+        mm.width.round() as u32
+    } else {
+        0
+    };
+    let screen_mm_h = if mm.height.is_finite() && mm.height > 0.0 {
+        mm.height.round() as u32
+    } else {
+        0
+    };
+    let bounds = unsafe { CGDisplayBounds(did) };
+    let mut cur_width = if bounds.size.width.is_finite() && bounds.size.width > 0.0 {
+        bounds.size.width.round() as u32
+    } else {
+        0
+    };
+    let mut cur_height = if bounds.size.height.is_finite() && bounds.size.height > 0.0 {
+        bounds.size.height.round() as u32
+    } else {
+        0
+    };
+    let mut cur_is_hidpi = false;
+    if let Some(sp) = read_live_macos_display_mode(did) {
+        cur_width = sp.width;
+        cur_height = sp.height;
+        cur_is_hidpi = sp.is_hidpi();
+    }
+    let mut uniq_res = std::collections::HashSet::new();
+    unsafe {
+        let arr = kuku_macos_copy_all_display_modes(did);
+        if !arr.is_null() {
+            let n = CFArrayGetCount(arr);
+            for i in 0..n {
+                let m = CFArrayGetValueAtIndex(arr, i);
+                if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
+                    continue;
+                }
+                if let Some(sp) = read_cg_mode_spec(m)
+                    && is_usable_macos_mode_dimensions(&sp)
+                {
+                    uniq_res.insert((sp.width, sp.height));
+                }
+            }
+            CFRelease(arr);
+        }
+    }
+    if uniq_res.is_empty() {
+        for (_, sp) in enumerate_cgs_display_modes(did) {
+            if is_usable_macos_mode_dimensions(&sp) {
+                uniq_res.insert((sp.width, sp.height));
+            }
+        }
+    }
+    MacDisplayHealthProbe {
+        display_id: did,
+        is_kuku_virtual,
+        is_builtin,
+        is_asleep,
+        vendor_id,
+        screen_mm_w,
+        screen_mm_h,
+        cur_width,
+        cur_height,
+        cur_is_hidpi,
+        usable_unique_res_count: uniq_res.len(),
+    }
+}
+
+fn wake_sleeping_macos_physical_displays_if_any() {
+    if cfg!(test) {
+        return;
+    }
+    let mut online_ids = [0u32; 16];
+    let mut online_count = 0u32;
+    let st = unsafe {
+        CGGetOnlineDisplayList(
+            online_ids.len() as u32,
+            online_ids.as_mut_ptr(),
+            &mut online_count,
+        )
+    };
+    if st != 0 || online_count == 0 {
+        return;
+    }
+    let has_asleep_physical = online_ids.iter().take(online_count as usize).any(|&d| {
+        let probe = probe_macos_display_health(d);
+        is_macos_real_physical_display(probe) && unsafe { CGDisplayIsAsleep(d) != 0 }
+    });
+    if has_asleep_physical {
+        unsafe {
+            let _ = kuku_macos_wake_display();
+        }
+    }
+}
+
+fn reclaim_auto_headless_virtual_display_if_physical_online(reason: &str) -> bool {
+    if cfg!(test) || MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let Ok(guard) = lock.try_lock() else {
+        return false;
+    };
+    let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+    if auto_did == 0 {
+        return false;
+    }
+    let mut ids = [0u32; 16];
+    let mut count = 0u32;
+    let mut st =
+        unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if st != 0 || count == 0 {
+        st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    }
+    if st != 0 || count == 0 {
+        return false;
+    }
+    let probes: Vec<MacDisplayHealthProbe> = ids
+        .iter()
+        .take(count as usize)
+        .map(|&d| probe_macos_display_health(d))
+        .collect();
+    if probes.iter().any(|&p| is_macos_real_physical_display(p)) {
+        MAC_HAD_PHYSICAL_DISPLAY.store(true, std::sync::atomic::Ordering::Release);
+    }
+    if !should_reclaim_macos_auto_headless_display(&probes, auto_did) {
+        return false;
+    }
+    MAC_AUTO_HEADLESS_DISPLAY_ID.store(0, std::sync::atomic::Ordering::Release);
+    if let Some(vbase_lock) = MAC_VIRTUAL_BASE_SIZES.get()
+        && let Ok(mut g) = vbase_lock.lock()
+    {
+        g.remove(&auto_did);
+    }
+    let _ = unsafe { kuku_macos_remove_virtual_display(auto_did) };
+    drop(guard);
+    invalidate_monitor_topology_cache();
+    wake_sleeping_macos_physical_displays_if_any();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "video.virtual_display",
+        &format!(
+            "macOS auto virtual display reclaimed after physical display returned (CGDirectDisplayID={auto_did}, reason={reason})"
+        ),
+    );
+    true
+}
+
+extern "C" fn macos_display_reconfig_cb(display_id: u32, flags: u32) {
+    invalidate_monitor_topology_cache();
+    if MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    if display_id != 0
+        && unsafe { kuku_macos_is_virtual_display(display_id) == 0 && CGDisplayIsAsleep(display_id) != 0 }
+    {
+        unsafe {
+            let _ = kuku_macos_wake_display();
+        }
+    }
+    if MAC_RECLAIM_DEBOUNCE_PENDING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("kuku-mac-vdreclaim".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            MAC_RECLAIM_DEBOUNCE_PENDING.store(false, std::sync::atomic::Ordering::Release);
+            let _ = reclaim_auto_headless_virtual_display_if_physical_online(&format!(
+                "cg_reconfig:0x{flags:x}"
+            ));
+        })
+        .ok();
+}
 
 fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool {
     if cfg!(test) || !super::is_headless_virtual_display_enabled() {
         return false;
     }
+    unsafe {
+        kuku_macos_install_display_reconfig_observer(macos_display_reconfig_cb);
+    }
     let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
     if auto_did != 0 && unsafe { kuku_macos_is_virtual_display(auto_did) != 0 } {
         return false;
     }
-    let mut ids = [0u32; 16];
-    let mut count = 0u32;
-    let st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
-    if st == 0 && count > 0 {
+    let check_needs_spawn = || -> bool {
+        let mut ids = [0u32; 16];
+        let mut count = 0u32;
+        let st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+        if st == 0 && count > 0 {
+            let active_probes: Vec<MacDisplayHealthProbe> = ids
+                .iter()
+                .take(count as usize)
+                .map(|&d| probe_macos_display_health(d))
+                .collect();
+            if active_probes
+                .iter()
+                .any(|&p| is_macos_real_physical_display(p))
+            {
+                MAC_HAD_PHYSICAL_DISPLAY.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if should_skip_idle_headless_spawn_on_mac(
+                MAC_HAD_PHYSICAL_DISPLAY.load(std::sync::atomic::Ordering::Acquire),
+                MAC_HAS_REMOTE_CONTROLLER.load(std::sync::atomic::Ordering::Acquire),
+                allow_when_online_asleep,
+            ) {
+                return false;
+            }
+            return should_spawn_macos_headless_display(&active_probes, allow_when_online_asleep);
+        }
+        if !allow_when_online_asleep {
+            let mut online_ids = [0u32; 16];
+            let mut online_count = 0u32;
+            if unsafe {
+                CGGetOnlineDisplayList(
+                    online_ids.len() as u32,
+                    online_ids.as_mut_ptr(),
+                    &mut online_count,
+                )
+            } == 0
+                && online_count > 0
+            {
+                let online_probes: Vec<MacDisplayHealthProbe> = online_ids
+                    .iter()
+                    .take(online_count as usize)
+                    .map(|&d| probe_macos_display_health(d))
+                    .collect();
+                if online_probes
+                    .iter()
+                    .any(|&p| is_macos_real_physical_display(p))
+                {
+                    MAC_HAD_PHYSICAL_DISPLAY.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if should_skip_idle_headless_spawn_on_mac(
+                    MAC_HAD_PHYSICAL_DISPLAY.load(std::sync::atomic::Ordering::Acquire),
+                    MAC_HAS_REMOTE_CONTROLLER.load(std::sync::atomic::Ordering::Acquire),
+                    false,
+                ) {
+                    return false;
+                }
+                return should_spawn_macos_headless_display(&online_probes, false);
+            }
+        }
+        !should_skip_idle_headless_spawn_on_mac(
+            MAC_HAD_PHYSICAL_DISPLAY.load(std::sync::atomic::Ordering::Acquire),
+            MAC_HAS_REMOTE_CONTROLLER.load(std::sync::atomic::Ordering::Acquire),
+            allow_when_online_asleep,
+        )
+    };
+    if !check_needs_spawn() {
         return false;
     }
-    if !allow_when_online_asleep {
-        let mut online_ids = [0u32; 16];
-        let mut online_count = 0u32;
-        if unsafe {
-            CGGetOnlineDisplayList(
-                online_ids.len() as u32,
-                online_ids.as_mut_ptr(),
-                &mut online_count,
-            )
-        } == 0
-            && online_count > 0
-        {
-            return false;
-        }
-    }
     let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-    let Ok(_guard) = lock.lock() else {
+    let Ok(guard) = (if allow_when_online_asleep {
+        lock.lock().map_err(|_| ())
+    } else {
+        lock.try_lock().map_err(|_| ())
+    }) else {
         return false;
     };
     let auto_did_recheck =
@@ -461,27 +913,8 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
     if auto_did_recheck != 0 && unsafe { kuku_macos_is_virtual_display(auto_did_recheck) != 0 } {
         return false;
     }
-    let mut recheck_count = 0u32;
-    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut recheck_count) }
-        == 0
-        && recheck_count > 0
-    {
+    if !check_needs_spawn() {
         return false;
-    }
-    if !allow_when_online_asleep {
-        let mut online_ids = [0u32; 16];
-        let mut online_count = 0u32;
-        if unsafe {
-            CGGetOnlineDisplayList(
-                online_ids.len() as u32,
-                online_ids.as_mut_ptr(),
-                &mut online_count,
-            )
-        } == 0
-            && online_count > 0
-        {
-            return false;
-        }
     }
     let cname = std::ffi::CString::new("KuKu Headless Display").ok();
     let name_ptr = cname.as_ref().map_or(ptr::null(), |c| c.as_ptr());
@@ -494,6 +927,7 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
         if let Ok(mut g) = vbase_lock.lock() {
             g.insert(out_did, (1920, 1080));
         }
+        drop(guard);
         invalidate_monitor_topology_cache();
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Info,
@@ -517,22 +951,73 @@ pub fn on_headless_virtual_display_pref_changed(enabled: bool) {
     if enabled {
         let _ = ensure_headless_virtual_display_if_needed();
     } else {
+        let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+        let Ok(guard) = lock.lock() else {
+            return;
+        };
         let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.swap(0, std::sync::atomic::Ordering::AcqRel);
         if auto_did != 0 {
             let _ = unsafe { kuku_macos_remove_virtual_display(auto_did) };
+            drop(guard);
             invalidate_monitor_topology_cache();
         }
     }
+}
+
+/// Resolves native Retina backing pixel dimensions mirroring `macos_capture.m`.
+/// Normalizes orientation for rotated 90°/270° displays before validating `>= logical`
+/// and `<= 16_384`; otherwise falls back to `(logical_w, logical_h)`.
+pub(crate) fn resolve_macos_monitor_pixel_dims(
+    logical_w: u32,
+    logical_h: u32,
+    live_mode: Option<MacDisplayModeSpec>,
+) -> (u32, u32) {
+    if let Some(sp) = live_mode {
+        let mut px_w = sp.pixel_width;
+        let mut px_h = sp.pixel_height;
+        let should_swap = (logical_w != logical_h
+            && px_w != px_h
+            && (logical_w < logical_h) != (px_w < px_h))
+            || (logical_w != logical_h && sp.width == logical_h && sp.height == logical_w);
+        if should_swap {
+            std::mem::swap(&mut px_w, &mut px_h);
+        }
+        if px_w >= logical_w && px_h >= logical_h && px_w <= 16_384 && px_h <= 16_384 {
+            return (px_w, px_h);
+        }
+    }
+    (logical_w, logical_h)
 }
 
 pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
     let mut ids = [0u32; 16];
     let mut count = 0u32;
     let mut st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
-    if st != 0 || count == 0 {
+    if st == 0 && count > 0 {
+        let active_probes: Vec<MacDisplayHealthProbe> = ids
+            .iter()
+            .take(count as usize)
+            .map(|&d| probe_macos_display_health(d))
+            .collect();
+        if active_probes
+            .iter()
+            .any(|&p| is_macos_real_physical_display(p))
+        {
+            MAC_HAD_PHYSICAL_DISPLAY.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+        let reclaimed = should_reclaim_macos_auto_headless_display(&active_probes, auto_did)
+            && reclaim_auto_headless_virtual_display_if_physical_online("list_monitors");
+        let spawned = !reclaimed
+            && should_spawn_macos_headless_display(&active_probes, false)
+            && ensure_headless_virtual_display_if_needed();
+        if reclaimed || spawned {
+            st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+        }
+    } else {
         // Passive beacon / enumeration path: if physical display(s) are connected and merely asleep
-        // (`online_count > 0`), return their metadata WITHOUT waking the display and WITHOUT
-        // spawning a headless virtual display.
+        // with real EDID modes (`!should_spawn_macos_headless_display`), return their metadata
+        // WITHOUT waking the display and WITHOUT spawning a headless virtual display.
         let mut online_ids = [0u32; 16];
         let mut online_count = 0u32;
         let online_st = unsafe {
@@ -543,9 +1028,28 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             )
         };
         if online_st == 0 && online_count > 0 {
-            ids = online_ids;
-            count = online_count;
-            st = 0;
+            let online_probes: Vec<MacDisplayHealthProbe> = online_ids
+                .iter()
+                .take(online_count as usize)
+                .map(|&d| probe_macos_display_health(d))
+                .collect();
+            if online_probes
+                .iter()
+                .any(|&p| is_macos_real_physical_display(p))
+            {
+                MAC_HAD_PHYSICAL_DISPLAY.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if should_spawn_macos_headless_display(&online_probes, false)
+                && ensure_headless_virtual_display_if_needed()
+            {
+                st = unsafe {
+                    CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count)
+                };
+            } else {
+                ids = online_ids;
+                count = online_count;
+                st = 0;
+            }
         } else if ensure_headless_virtual_display_if_needed() {
             st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
         }
@@ -556,6 +1060,8 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             name: "macOS Display 1".into(),
             width: 1440,
             height: 900,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 60,
@@ -564,24 +1070,27 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             native_id: unsafe { CGMainDisplayID() } as u64,
         }];
     }
+    let final_probes: Vec<MacDisplayHealthProbe> = ids
+        .iter()
+        .take(count as usize)
+        .map(|&d| probe_macos_display_health(d))
+        .collect();
+    let auto_headless_did =
+        MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+    let filtered_ids = filter_displays_during_headless_takeover(&final_probes, auto_headless_did);
     let main_id = unsafe { CGMainDisplayID() };
-    let mut out = Vec::with_capacity(count as usize);
-    for (idx, &did) in ids.iter().take(count as usize).enumerate() {
+    let mut out = Vec::with_capacity(filtered_ids.len());
+    for (idx, did) in filtered_ids.into_iter().enumerate() {
         let bounds = unsafe { CGDisplayBounds(did) };
-        let hz = unsafe {
-            let mode = CGDisplayCopyDisplayMode(did);
-            if !mode.is_null() {
-                let rate = CGDisplayModeGetRefreshRate(mode);
-                CGDisplayModeRelease(mode);
-                if rate >= 30.0 {
-                    (rate.round() as u32).clamp(30, 144)
-                } else {
-                    60
-                }
-            } else {
-                60
-            }
-        };
+        let live_mode = read_live_macos_display_mode(did);
+        let hz = live_mode
+            .map(|sp| (sp.refresh_rate_milli as f64 / 1000.0).round() as u32)
+            .filter(|&r| r >= 30)
+            .map_or(60, |r| r.clamp(30, 144));
+        let logical_w = (bounds.size.width.round().max(320.0)) as u32;
+        let logical_h = (bounds.size.height.round().max(240.0)) as u32;
+        let (pixel_width, pixel_height) =
+            resolve_macos_monitor_pixel_dims(logical_w, logical_h, live_mode);
         let is_primary = if main_id != 0 {
             did == main_id
         } else {
@@ -597,8 +1106,10 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             } else {
                 format!("Display {}", idx + 1)
             },
-            width: (bounds.size.width.round().max(320.0)) as u32,
-            height: (bounds.size.height.round().max(240.0)) as u32,
+            width: logical_w,
+            height: logical_h,
+            pixel_width,
+            pixel_height,
             origin_x: bounds.origin.x.round() as i32,
             origin_y: bounds.origin.y.round() as i32,
             refresh_rate: hz,
@@ -765,6 +1276,134 @@ pub fn query_session_lock_state() -> (bool, bool) {
     (logged_in != 0, locked != 0)
 }
 
+fn is_macos_lock_or_loginwindow_ready() -> (bool, bool) {
+    let (logged_in, locked) = query_session_lock_state();
+    let is_loginwindow_agent = std::env::args().any(|a| a == "--loginwindow-agent");
+    let eligible = (logged_in && locked) || (!logged_in && is_loginwindow_agent);
+    if !eligible {
+        return (false, logged_in);
+    }
+    let mut lw_top = 0i32;
+    let mut non_lw_ax = 0i32;
+    unsafe {
+        let _ = kuku_macos_probe_lockscreen_owner(&mut lw_top, &mut non_lw_ax);
+    }
+    if non_lw_ax != 0 {
+        return (false, logged_in);
+    }
+    if logged_in && lw_top == 0 {
+        return (false, logged_in);
+    }
+    (true, logged_in)
+}
+
+pub(crate) fn unlock_password_field(password: Option<&str>) -> bool {
+    let (_, input_granted) = core_capture_input_permissions();
+    if !input_granted {
+        return false;
+    }
+    let (ready, logged_in) = is_macos_lock_or_loginwindow_ready();
+    if !ready {
+        return false;
+    }
+    let Some(secret) = password else {
+        if !cfg!(test) {
+            let mut cmd = Command::new("caffeinate");
+            cmd.args(["-u", "-t", "5"]);
+            spawn_reaped_macos_child(cmd);
+        }
+        if !is_macos_lock_or_loginwindow_ready().0 {
+            return false;
+        }
+        // Harmless Shift tap wakes the lockscreen password field from screensaver/display sleep.
+        unsafe {
+            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
+            let down = CGEventCreateKeyboardEvent(src, 0x38, true);
+            if !down.is_null() {
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CFRelease(down.cast());
+            }
+            let up = CGEventCreateKeyboardEvent(src, 0x38, false);
+            if !up.is_null() {
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                CFRelease(up.cast());
+            }
+            if !src.is_null() {
+                CFRelease(src);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        return is_macos_lock_or_loginwindow_ready().0;
+    };
+
+    if secret.is_empty() || secret.len() > 1024 || secret.chars().any(char::is_control) {
+        return false;
+    }
+    // Defense-in-depth: pre-verify password via `dscl -authonly` when a user session is locked
+    // so an incorrect password never posts keystrokes or triggers lockouts.
+    if logged_in && !kuku_remote::verify_host_os_password_non_unlocking(None, secret) {
+        return false;
+    }
+    if !is_macos_lock_or_loginwindow_ready().0 {
+        return false;
+    }
+
+    let mut utf16: Vec<u16> = secret.encode_utf16().collect();
+    let ok = unsafe {
+        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
+        for chunk in utf16.chunks(16) {
+            let down = CGEventCreateKeyboardEvent(src, 0, true);
+            if !down.is_null() {
+                CGEventSetFlags(down, 0);
+                CGEventSetIntegerValueField(
+                    down,
+                    K_CG_EVENT_SOURCE_USER_DATA,
+                    KUKU_SYNTHETIC_EVENT_MAGIC,
+                );
+                CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CFRelease(down.cast());
+            }
+            let up = CGEventCreateKeyboardEvent(src, 0, false);
+            if !up.is_null() {
+                CGEventSetFlags(up, 0);
+                CGEventSetIntegerValueField(
+                    up,
+                    K_CG_EVENT_SOURCE_USER_DATA,
+                    KUKU_SYNTHETIC_EVENT_MAGIC,
+                );
+                CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                CFRelease(up.cast());
+            }
+        }
+        let still_ready = is_macos_lock_or_loginwindow_ready().0;
+        if still_ready {
+            let ret_down = CGEventCreateKeyboardEvent(src, 0x24, true);
+            if !ret_down.is_null() {
+                apply_cg_keyboard_flags(ret_down, 0, false);
+                CGEventPost(K_CG_HID_EVENT_TAP, ret_down);
+                CFRelease(ret_down.cast());
+            }
+            let ret_up = CGEventCreateKeyboardEvent(src, 0x24, false);
+            if !ret_up.is_null() {
+                apply_cg_keyboard_flags(ret_up, 0, false);
+                CGEventPost(K_CG_HID_EVENT_TAP, ret_up);
+                CFRelease(ret_up.cast());
+            }
+        }
+        if !src.is_null() {
+            CFRelease(src);
+        }
+        still_ready
+    };
+    for unit in &mut utf16 {
+        unsafe { std::ptr::write_volatile(unit, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    ok
+}
+
 #[derive(serde::Deserialize)]
 struct MacUiTreeJson {
     root_window: String,
@@ -822,7 +1461,7 @@ const K_CG_CONFIGURE_FOR_SESSION: u32 = 1;
 const K_CG_CONFIGURE_PERMANENTLY: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MacDisplayModeSpec {
+pub(crate) struct MacDisplayModeSpec {
     width: u32,
     height: u32,
     pixel_width: u32,
@@ -1335,6 +1974,46 @@ fn select_best_target_mode_index(
     best_fit.map(|(idx, _)| idx)
 }
 
+/// Wrapper around `select_best_target_mode_index` for physical displays that preserves the current
+/// refresh rate (within 500 mHz) and prefers `K_DISPLAY_MODE_DEFAULT_FLAG` among equivalent modes
+/// to avoid gratuitous DisplayPort link retraining on external USB-C DP monitors.
+fn select_best_target_mode_index_preserving_refresh(
+    req_w: u32,
+    req_h: u32,
+    hi_dpi_pref: Option<bool>,
+    preferred_refresh_milli: Option<u32>,
+    candidates: &[MacDisplayModeSpec],
+) -> Option<usize> {
+    let base_idx = select_best_target_mode_index(req_w, req_h, hi_dpi_pref, candidates)?;
+    let Some(pref_hz) = preferred_refresh_milli else {
+        return Some(base_idx);
+    };
+    let chosen = candidates[base_idx];
+    let mut best_idx = base_idx;
+    let mut best_rank = (
+        chosen.refresh_rate_milli.abs_diff(pref_hz) <= 500,
+        (chosen.io_flags & K_DISPLAY_MODE_DEFAULT_FLAG) != 0,
+    );
+    for (idx, c) in candidates.iter().enumerate() {
+        if c.width == chosen.width
+            && c.height == chosen.height
+            && c.pixel_width == chosen.pixel_width
+            && c.pixel_height == chosen.pixel_height
+            && c.is_hidpi() == chosen.is_hidpi()
+        {
+            let rank = (
+                c.refresh_rate_milli.abs_diff(pref_hz) <= 500,
+                (c.io_flags & K_DISPLAY_MODE_DEFAULT_FLAG) != 0,
+            );
+            if rank > best_rank {
+                best_idx = idx;
+                best_rank = rank;
+            }
+        }
+    }
+    Some(best_idx)
+}
+
 unsafe fn apply_cg_display_mode_with_option(
     did: u32,
     mode_ptr: *const c_void,
@@ -1449,6 +2128,53 @@ unsafe fn restore_single_macos_display(did: u32, saved: &MacSavedDisplayMode) ->
     fallback_ok
 }
 
+fn merge_virtual_display_preset_modes(
+    mode_caps: &mut std::collections::HashMap<(u32, u32), (bool, bool)>,
+    max_w: u32,
+    max_h: u32,
+) {
+    const PRESETS: [(u32, u32); 8] = [
+        (3840, 2160),
+        (2560, 1600),
+        (2560, 1440),
+        (1920, 1200),
+        (1920, 1080),
+        (1600, 900),
+        (1440, 900),
+        (1280, 720),
+    ];
+    for (pw, ph) in PRESETS {
+        if pw <= max_w && ph <= max_h {
+            let entry = mode_caps.entry((pw, ph)).or_insert((false, false));
+            entry.1 = true;
+            if pw.saturating_mul(2) <= max_w && ph.saturating_mul(2) <= max_h {
+                entry.0 = true;
+            }
+        }
+    }
+}
+
+unsafe fn verify_active_mode_matches(
+    did: u32,
+    target: &MacDisplayModeSpec,
+    strict_hidpi: bool,
+) -> Option<MacDisplayModeSpec> {
+    // Allow a brief WindowServer commit window for virtual display mode switches.
+    for attempt in 0..6 {
+        if let Some(actual) = read_live_macos_display_mode(did)
+            && actual.width == target.width
+            && actual.height == target.height
+            && (!strict_hidpi || actual.is_hidpi() == target.is_hidpi())
+        {
+            return Some(actual);
+        }
+        if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    None
+}
+
 pub fn list_monitor_display_modes(
     monitor: &DesktopMonitorInfo,
 ) -> Result<kuku_proto::DisplayModesSnapshot, String> {
@@ -1473,7 +2199,27 @@ pub fn list_monitor_display_modes(
             scale_options: Vec::new(),
         });
     }
-    let did = monitor.native_id as u32;
+    let mut did = monitor.native_id as u32;
+    let mut is_virtual = monitor.is_virtual || unsafe { kuku_macos_is_virtual_display(did) != 0 };
+    if !is_virtual && !cfg!(test) && super::is_headless_virtual_display_enabled() {
+        let mut probe = probe_macos_display_health(did);
+        if should_wake_before_headless_fallback(probe) {
+            unsafe {
+                let _ = kuku_macos_wake_display();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            probe = probe_macos_display_health(did);
+        }
+        if is_macos_unusable_for_resolution_control(probe) {
+            let _ = ensure_headless_virtual_display_inner(true);
+            let auto_did =
+                MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+            if auto_did != 0 && unsafe { kuku_macos_is_virtual_display(auto_did) != 0 } {
+                did = auto_did;
+                is_virtual = true;
+            }
+        }
+    }
     let cur_bounds = unsafe { CGDisplayBounds(did) };
     let mut cur = (
         (cur_bounds.size.width.round().max(320.0)) as u32,
@@ -1481,16 +2227,10 @@ pub fn list_monitor_display_modes(
     );
     let mut current_hi_dpi = false;
     let mut cur_spec_opt: Option<MacDisplayModeSpec> = None;
-    unsafe {
-        let cur_mode = CGDisplayCopyDisplayMode(did);
-        if !cur_mode.is_null() {
-            if let Some(sp) = read_cg_mode_spec(cur_mode) {
-                cur = (sp.width, sp.height);
-                current_hi_dpi = sp.is_hidpi();
-                cur_spec_opt = Some(sp);
-            }
-            CGDisplayModeRelease(cur_mode);
-        }
+    if let Some(sp) = read_live_macos_display_mode(did) {
+        cur = (sp.width, sp.height);
+        current_hi_dpi = sp.is_hidpi();
+        cur_spec_opt = Some(sp);
     }
     let orig = MAC_SAVED_MODES
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -1528,6 +2268,20 @@ pub fn list_monitor_display_modes(
             CFRelease(arr);
         }
     }
+    if raw_specs.is_empty() {
+        for (_, sp) in enumerate_cgs_display_modes(did) {
+            if is_usable_macos_mode_dimensions(&sp) {
+                raw_specs.push(sp);
+                let entry = mode_caps.entry((sp.width, sp.height)).or_insert((false, false));
+                if sp.is_hidpi() {
+                    entry.0 = true;
+                    any_hi_dpi = true;
+                } else {
+                    entry.1 = true;
+                }
+            }
+        }
+    }
     let virtual_base = MAC_VIRTUAL_BASE_SIZES
         .get()
         .and_then(|lk| lk.lock().ok())
@@ -1540,15 +2294,19 @@ pub fn list_monitor_display_modes(
         refresh_rate_milli: 60_000,
         io_flags: 0,
     });
-    let virtual_max_bounds = if monitor.is_virtual {
+    let virtual_max_bounds = if is_virtual {
         query_virtual_display_max_bounds(did)
     } else {
         None
     };
+    if is_virtual {
+        let (max_w, max_h) = virtual_max_bounds.unwrap_or((3840, 2160));
+        merge_virtual_display_preset_modes(&mut mode_caps, max_w, max_h);
+    }
     let scale_catalog = compute_macos_scale_catalog(
         cur_spec_for_scale,
         &raw_specs,
-        monitor.is_virtual,
+        is_virtual,
         virtual_base,
         virtual_max_bounds,
     );
@@ -1581,7 +2339,7 @@ pub fn list_monitor_display_modes(
         original: orig,
         modes,
         current_hi_dpi,
-        supports_hi_dpi: any_hi_dpi || current_hi_dpi || monitor.is_virtual,
+        supports_hi_dpi: any_hi_dpi || current_hi_dpi || is_virtual,
         current_scale_percent: scale_catalog.current_percent,
         recommended_scale_percent: scale_catalog.recommended_percent,
         scale_options,
@@ -1602,7 +2360,8 @@ pub fn set_monitor_display_resolution(
                 .into(),
         );
     }
-    let did = monitor.native_id as u32;
+    let mut did = monitor.native_id as u32;
+    let mut is_virtual = monitor.is_virtual || unsafe { kuku_macos_is_virtual_display(did) != 0 };
     let saved_lock =
         MAC_SAVED_MODES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
@@ -1642,17 +2401,46 @@ pub fn set_monitor_display_resolution(
         });
     }
 
-    let cur_bounds = unsafe { CGDisplayBounds(did) };
-    let cur_mode_spec = unsafe {
-        let cur_m = CGDisplayCopyDisplayMode(did);
-        if !cur_m.is_null() {
-            let sp = read_cg_mode_spec(cur_m);
-            CGDisplayModeRelease(cur_m);
-            sp
-        } else {
-            None
+    if !is_virtual && !cfg!(test) {
+        let mut phys_offline_or_asleep = unsafe {
+            CGDisplayIsOnline(did) == 0 || CGDisplayIsActive(did) == 0 || CGDisplayIsAsleep(did) != 0
+        };
+        let mut probe = probe_macos_display_health(did);
+        if should_wake_before_headless_fallback(probe) {
+            unsafe {
+                let _ = kuku_macos_wake_display();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            phys_offline_or_asleep = unsafe {
+                CGDisplayIsOnline(did) == 0
+                    || CGDisplayIsActive(did) == 0
+                    || CGDisplayIsAsleep(did) != 0
+            };
+            probe = probe_macos_display_health(did);
         }
-    };
+        if phys_offline_or_asleep || is_macos_unusable_for_resolution_control(probe) {
+            if super::is_headless_virtual_display_enabled() {
+                let _ = ensure_headless_virtual_display_inner(true);
+                let auto_did =
+                    MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+                if auto_did != 0 && unsafe { kuku_macos_is_virtual_display(auto_did) != 0 } {
+                    did = auto_did;
+                    is_virtual = true;
+                } else if phys_offline_or_asleep {
+                    return Err(
+                        "物理显示器处于休眠或离线状态，已跳过分辨率切换以防止 DP 信号异常".into(),
+                    );
+                }
+            } else if phys_offline_or_asleep {
+                return Err(
+                    "物理显示器处于休眠或离线状态，已跳过分辨率切换以防止 DP 信号异常".into(),
+                );
+            }
+        }
+    }
+
+    let cur_bounds = unsafe { CGDisplayBounds(did) };
+    let cur_mode_spec = read_live_macos_display_mode(did);
     let mut req_w = if width > 0 {
         width
     } else {
@@ -1697,6 +2485,13 @@ pub fn set_monitor_display_resolution(
                 CFRelease(arr);
             }
         }
+        if pre_specs.is_empty() {
+            for (_, sp) in enumerate_cgs_display_modes(did) {
+                if is_usable_macos_mode_dimensions(&sp) {
+                    pre_specs.push(sp);
+                }
+            }
+        }
         let cur_sp = cur_mode_spec.unwrap_or(MacDisplayModeSpec {
             width: req_w,
             height: req_h,
@@ -1705,7 +2500,7 @@ pub fn set_monitor_display_resolution(
             refresh_rate_milli: 60_000,
             io_flags: 0,
         });
-        let virt_bounds = if monitor.is_virtual {
+        let virt_bounds = if is_virtual {
             query_virtual_display_max_bounds(did)
         } else {
             None
@@ -1713,11 +2508,11 @@ pub fn set_monitor_display_resolution(
         let cat = compute_macos_scale_catalog(
             cur_sp,
             &pre_specs,
-            monitor.is_virtual,
+            is_virtual,
             virtual_base,
             virt_bounds,
         );
-        if !monitor.is_virtual && cat.options.len() < 2 {
+        if !is_virtual && cat.options.len() < 2 {
             return Err(
                 "DISPLAY_SCALE_UNSUPPORTED: 当前物理显示器不支持 macOS 系统缩放倍率调节".into(),
             );
@@ -1726,7 +2521,7 @@ pub fn set_monitor_display_resolution(
             req_w = opt.width;
             req_h = opt.height;
             eff_hi_dpi = Some(opt.hi_dpi);
-        } else if monitor.is_virtual {
+        } else if is_virtual {
             let base = virtual_base.unwrap_or_else(|| {
                 if cur_sp.is_hidpi() {
                     (cur_sp.pixel_width, cur_sp.pixel_height)
@@ -1748,7 +2543,7 @@ pub fn set_monitor_display_resolution(
     let mut prefer_hidpi = false;
     let mut newly_inserted_saved = false;
     let mut saved_lodpi_dims: Option<(u32, u32)> = None;
-    if !monitor.is_virtual
+    if !is_virtual
         && let Ok(mut guard) = saved_lock.lock()
     {
         if let Some(existing) = guard.get(&did) {
@@ -1822,82 +2617,127 @@ pub fn set_monitor_display_resolution(
     // If this is a live `CGVirtualDisplay`, dynamically update `CGVirtualDisplaySettings` when
     // HiDPI is explicitly toggled OR when a requested resolution (e.g. Fit-to-Window / 4K) is missing
     // from current modes or exceeds the current 2x backing limit.
-    let virtual_max_bounds = if monitor.is_virtual {
+    let virtual_max_bounds = if is_virtual {
         query_virtual_display_max_bounds(did)
     } else {
         None
     };
-    if monitor.is_virtual {
+    let mut did_settings_update = false;
+    if is_virtual {
         let (max_w, max_h) = virtual_max_bounds.unwrap_or((3840, 2160));
-        let mut need_settings_update = eff_hi_dpi.is_some();
+        req_w = (req_w & !1).clamp(800, max_w);
+        req_h = (req_h & !1).clamp(600, max_h);
+        let mut need_settings_update = false;
         let mut fallback_hi = cur_mode_spec.is_some_and(|c| c.is_hidpi());
-        if !need_settings_update {
-            let mut has_requested_mode = false;
-            unsafe {
-                let arr = kuku_macos_copy_all_display_modes(did);
-                if !arr.is_null() {
-                    let n = CFArrayGetCount(arr);
-                    for i in 0..n {
-                        let m = CFArrayGetValueAtIndex(arr, i);
-                        if !m.is_null()
-                            && CGDisplayModeIsUsableForDesktopGUI(m)
-                            && let Some(sp) = read_cg_mode_spec(m)
-                            && sp.width == req_w
+        let want_hi_opt = eff_hi_dpi.unwrap_or(fallback_hi);
+        let mut has_exact_mode_and_dpi = false;
+        let mut has_any_hidpi_mode = false;
+        let mut saw_any_cg_mode = false;
+        unsafe {
+            let arr = kuku_macos_copy_all_display_modes(did);
+            if !arr.is_null() {
+                let n = CFArrayGetCount(arr);
+                for i in 0..n {
+                    let m = CFArrayGetValueAtIndex(arr, i);
+                    if !m.is_null()
+                        && CGDisplayModeIsUsableForDesktopGUI(m)
+                        && let Some(sp) = read_cg_mode_spec(m)
+                    {
+                        saw_any_cg_mode = true;
+                        if sp.is_hidpi() {
+                            has_any_hidpi_mode = true;
+                        }
+                        if sp.width == req_w
                             && sp.height == req_h
+                            && (eff_hi_dpi.is_none() || sp.is_hidpi() == want_hi_opt)
                         {
-                            has_requested_mode = true;
-                            break;
+                            has_exact_mode_and_dpi = true;
                         }
                     }
-                    CFRelease(arr);
+                }
+                CFRelease(arr);
+            }
+        }
+        if !saw_any_cg_mode {
+            for (_, sp) in enumerate_cgs_display_modes(did) {
+                if sp.is_hidpi() {
+                    has_any_hidpi_mode = true;
+                }
+                if sp.width == req_w
+                    && sp.height == req_h
+                    && (eff_hi_dpi.is_none() || sp.is_hidpi() == want_hi_opt)
+                {
+                    has_exact_mode_and_dpi = true;
                 }
             }
-            if !has_requested_mode
-                || (fallback_hi && (req_w.saturating_mul(2) > max_w || req_h.saturating_mul(2) > max_h))
-            {
-                need_settings_update = true;
-                fallback_hi =
-                    fallback_hi && req_w.saturating_mul(2) <= max_w && req_h.saturating_mul(2) <= max_h;
-            }
+        }
+        let dpi_mismatch = eff_hi_dpi == Some(true) && !has_any_hidpi_mode;
+        if !has_exact_mode_and_dpi
+            || dpi_mismatch
+            || (eff_hi_dpi.is_none()
+                && fallback_hi
+                && (req_w.saturating_mul(2) > max_w || req_h.saturating_mul(2) > max_h))
+        {
+            need_settings_update = true;
+            fallback_hi =
+                fallback_hi && req_w.saturating_mul(2) <= max_w && req_h.saturating_mul(2) <= max_h;
         }
         if need_settings_update {
             let use_hi = eff_hi_dpi.unwrap_or(fallback_hi);
-            unsafe {
-                let _ = kuku_macos_update_virtual_display_hidpi(
+            let upd_rc = unsafe {
+                kuku_macos_update_virtual_display_hidpi(
                     did,
                     req_w,
                     req_h,
                     monitor.refresh_rate.clamp(30, 144),
                     i32::from(use_hi),
-                );
-            }
+                )
+            };
+            did_settings_update = upd_rc == 0;
         }
     }
 
-    let chosen_spec: MacDisplayModeSpec;
+    let mut chosen_spec: MacDisplayModeSpec;
     let applied_scale_percent: Option<u32>;
     unsafe {
         let arr = kuku_macos_copy_all_display_modes(did);
-        if arr.is_null() {
-            rollback_newly_saved();
-            return Err("无法枚举 macOS 显示器分辨率列表".into());
-        }
-        let n = CFArrayGetCount(arr);
         let mut mode_ptrs: Vec<*const c_void> = Vec::new();
+        let mut mode_cgs_nums: Vec<Option<i32>> = Vec::new();
         let mut mode_specs: Vec<MacDisplayModeSpec> = Vec::new();
         let mut any_hidpi_available = false;
-        for i in 0..n {
-            let m = CFArrayGetValueAtIndex(arr, i);
-            if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
-                continue;
+        if !arr.is_null() {
+            let n = CFArrayGetCount(arr);
+            for i in 0..n {
+                let m = CFArrayGetValueAtIndex(arr, i);
+                if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
+                    continue;
+                }
+                if let Some(sp) = read_cg_mode_spec(m) {
+                    if sp.is_hidpi() && is_usable_macos_mode_dimensions(&sp) {
+                        any_hidpi_available = true;
+                    }
+                    mode_ptrs.push(m);
+                    mode_cgs_nums.push(None);
+                    mode_specs.push(sp);
+                }
             }
-            if let Some(sp) = read_cg_mode_spec(m) {
+        }
+        if mode_specs.is_empty() {
+            for (mode_num, sp) in enumerate_cgs_display_modes(did) {
                 if sp.is_hidpi() && is_usable_macos_mode_dimensions(&sp) {
                     any_hidpi_available = true;
                 }
-                mode_ptrs.push(m);
+                mode_ptrs.push(ptr::null());
+                mode_cgs_nums.push(Some(mode_num));
                 mode_specs.push(sp);
             }
+        }
+        if mode_specs.is_empty() {
+            if !arr.is_null() {
+                CFRelease(arr);
+            }
+            rollback_newly_saved();
+            return Err("无法枚举 macOS 显示器分辨率列表".into());
         }
         let eff_pref = match eff_hi_dpi {
             Some(v) => Some(v),
@@ -1909,9 +2749,22 @@ pub fn set_monitor_display_resolution(
                 }
             }
         };
-        let Some(best_idx) = select_best_target_mode_index(req_w, req_h, eff_pref, &mode_specs)
-        else {
-            CFRelease(arr);
+        let maybe_best_idx = if !is_virtual {
+            let pref_hz = cur_mode_spec.map(|s| s.refresh_rate_milli);
+            select_best_target_mode_index_preserving_refresh(
+                req_w,
+                req_h,
+                eff_pref,
+                pref_hz,
+                &mode_specs,
+            )
+        } else {
+            select_best_target_mode_index(req_w, req_h, eff_pref, &mode_specs)
+        };
+        let Some(best_idx) = maybe_best_idx else {
+            if !arr.is_null() {
+                CFRelease(arr);
+            }
             rollback_newly_saved();
             if eff_hi_dpi == Some(true) && !any_hidpi_available {
                 return Err(
@@ -1927,11 +2780,159 @@ pub fn set_monitor_display_resolution(
             return Err(format!("当前显示器不支持 {req_w}×{req_h} 分辨率"));
         };
         chosen_spec = mode_specs[best_idx];
+        let chosen_cgs_num = mode_cgs_nums[best_idx];
+        let retained = if !mode_ptrs[best_idx].is_null() {
+            CGDisplayModeRetain(mode_ptrs[best_idx])
+        } else {
+            ptr::null()
+        };
+        if !arr.is_null() {
+            CFRelease(arr);
+        }
+
+        let apply_selected = |option: u32| -> Result<(), i32> {
+            if !retained.is_null() {
+                apply_cg_display_mode_with_option(did, retained, option)
+            } else if let Some(mnum) = chosen_cgs_num {
+                let rc = kuku_macos_cgs_set_display_mode(did, mnum, option);
+                if rc == 0 { Ok(()) } else { Err(rc) }
+            } else {
+                Err(-1)
+            }
+        };
+
+        let mut apply_res = if !retained.is_null() {
+            apply_cg_display_mode(did, retained, permanent && !is_virtual)
+        } else if permanent && !is_virtual {
+            apply_selected(K_CG_CONFIGURE_PERMANENTLY)
+                .or_else(|_| apply_selected(K_CG_CONFIGURE_FOR_SESSION))
+        } else {
+            apply_selected(K_CG_CONFIGURE_FOR_APP_ONLY)
+        };
+        if is_virtual {
+            let strict_hi = eff_hi_dpi.is_some();
+            let mut verified = if apply_res.is_ok() {
+                verify_active_mode_matches(did, &chosen_spec, strict_hi)
+            } else {
+                None
+            };
+            if verified.is_none() {
+                let sess_res = apply_selected(K_CG_CONFIGURE_FOR_SESSION);
+                if sess_res.is_ok() {
+                    apply_res = Ok(());
+                    verified = verify_active_mode_matches(did, &chosen_spec, strict_hi);
+                }
+            }
+            if verified.is_none() && !did_settings_update {
+                let hz = monitor.refresh_rate.clamp(30, 144);
+                let use_hi = i32::from(chosen_spec.is_hidpi());
+                if kuku_macos_update_virtual_display_hidpi(
+                    did,
+                    chosen_spec.width,
+                    chosen_spec.height,
+                    hz,
+                    use_hi,
+                ) == 0
+                {
+                    let arr2 = kuku_macos_copy_all_display_modes(did);
+                    let mut ptrs2: Vec<*const c_void> = Vec::new();
+                    let mut cgs2: Vec<Option<i32>> = Vec::new();
+                    let mut specs2: Vec<MacDisplayModeSpec> = Vec::new();
+                    if !arr2.is_null() {
+                        let n2 = CFArrayGetCount(arr2);
+                        for i in 0..n2 {
+                            let m = CFArrayGetValueAtIndex(arr2, i);
+                            if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
+                                continue;
+                            }
+                            if let Some(sp) = read_cg_mode_spec(m) {
+                                ptrs2.push(m);
+                                cgs2.push(None);
+                                specs2.push(sp);
+                            }
+                        }
+                    }
+                    if specs2.is_empty() {
+                        for (mode_num, sp) in enumerate_cgs_display_modes(did) {
+                            ptrs2.push(ptr::null());
+                            cgs2.push(Some(mode_num));
+                            specs2.push(sp);
+                        }
+                    }
+                    if let Some(idx2) = select_best_target_mode_index(
+                        chosen_spec.width,
+                        chosen_spec.height,
+                        Some(chosen_spec.is_hidpi()),
+                        &specs2,
+                    ) {
+                        let retry_res = if !ptrs2[idx2].is_null() {
+                            let ret2 = CGDisplayModeRetain(ptrs2[idx2]);
+                            let r = apply_cg_display_mode_with_option(
+                                did,
+                                ret2,
+                                K_CG_CONFIGURE_FOR_SESSION,
+                            );
+                            CGDisplayModeRelease(ret2);
+                            r
+                        } else if let Some(mnum2) = cgs2[idx2] {
+                            let rc = kuku_macos_cgs_set_display_mode(
+                                did,
+                                mnum2,
+                                K_CG_CONFIGURE_FOR_SESSION,
+                            );
+                            if rc == 0 { Ok(()) } else { Err(rc) }
+                        } else {
+                            Err(-1)
+                        };
+                        if retry_res.is_ok() {
+                            apply_res = Ok(());
+                            verified = verify_active_mode_matches(did, &specs2[idx2], strict_hi);
+                        }
+                    }
+                    if !arr2.is_null() {
+                        CFRelease(arr2);
+                    }
+                }
+            }
+            if verified.is_none() {
+                let hz = monitor.refresh_rate.clamp(30, 144);
+                let force_w = chosen_spec.width;
+                let force_h = chosen_spec.height;
+                let force_hi = i32::from(chosen_spec.is_hidpi());
+                if kuku_macos_force_virtual_display_mode(did, force_w, force_h, hz, force_hi) == 0
+                    && let Some(actual) = read_live_macos_display_mode(did)
+                {
+                    if actual.width == force_w && actual.height == force_h {
+                        apply_res = Ok(());
+                    }
+                    chosen_spec = actual;
+                }
+            } else if let Some(actual) = verified {
+                chosen_spec = actual;
+            }
+        }
+        if !retained.is_null() {
+            CGDisplayModeRelease(retained);
+        }
+        if let Err(rc) = apply_res {
+            if !is_virtual {
+                let online = CGDisplayIsOnline(did) != 0;
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "video.display",
+                    &format!(
+                        "physical display modeset failed (did={did}, req={req_w}x{req_h}, CGError={rc}, online={online})"
+                    ),
+                );
+            }
+            rollback_newly_saved();
+            return Err(format!("切换分辨率失败 (CGError {rc})"));
+        }
         applied_scale_percent = if scale_percent.is_some() {
             compute_macos_scale_catalog(
                 chosen_spec,
                 &mode_specs,
-                monitor.is_virtual,
+                is_virtual,
                 virtual_base,
                 virtual_max_bounds,
             )
@@ -1940,16 +2941,7 @@ pub fn set_monitor_display_resolution(
         } else {
             None
         };
-        let retained = CGDisplayModeRetain(mode_ptrs[best_idx]);
-        CFRelease(arr);
-
-        let apply_res = apply_cg_display_mode(did, retained, permanent && !monitor.is_virtual);
-        CGDisplayModeRelease(retained);
-        if let Err(rc) = apply_res {
-            rollback_newly_saved();
-            return Err(format!("切换分辨率失败 (CGError {rc})"));
-        }
-        if monitor.is_virtual && scale_percent.is_none() && width > 0 && height > 0 {
+        if is_virtual && scale_percent.is_none() && width > 0 && height > 0 {
             let vbase_lock = MAC_VIRTUAL_BASE_SIZES
                 .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
             if let Ok(mut g) = vbase_lock.lock() {
@@ -1963,7 +2955,7 @@ pub fn set_monitor_display_resolution(
             }
         }
         if permanent
-            && !monitor.is_virtual
+            && !is_virtual
             && let Ok(mut guard) = saved_lock.lock()
             && let Some(prev_saved) = guard.remove(&did)
         {
@@ -1992,6 +2984,7 @@ pub fn restore_all_display_resolutions() {
         }
         invalidate_monitor_topology_cache();
     }
+    wake_sleeping_macos_physical_displays_if_any();
     let Some(lock) = MAC_SAVED_MODES.get() else {
         return;
     };
@@ -2005,6 +2998,9 @@ pub fn restore_all_display_resolutions() {
     unsafe {
         let mut all_verified = true;
         for (did, saved) in &drained {
+            if CGDisplayIsOnline(*did) == 0 || CGDisplayIsAsleep(*did) != 0 {
+                continue;
+            }
             if !restore_single_macos_display(*did, saved) {
                 all_verified = false;
             }
@@ -2051,6 +3047,8 @@ extern "C" fn macos_power_will_poweroff_cb() {
 }
 
 pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
+    MAC_HAS_REMOTE_CONTROLLER.store(active_controllers > 0, std::sync::atomic::Ordering::Release);
+    crate::keep_awake::record_host_power_args(listening, active_controllers);
     if cfg!(test) {
         return;
     }
@@ -2060,6 +3058,7 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
             macos_power_did_wake_cb,
             macos_power_will_poweroff_cb,
         );
+        kuku_macos_install_display_reconfig_observer(macos_display_reconfig_cb);
     }
     if kuku_remote::cloud::is_host_power_suspended() {
         unsafe {
@@ -2067,9 +3066,10 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
         }
         return;
     }
+    let effective_listening = listening || crate::keep_awake::is_keep_awake_forced();
     let active_i32 = active_controllers.min(i32::MAX as usize) as i32;
     unsafe {
-        kuku_macos_sync_power_assertion(i32::from(listening), active_i32);
+        kuku_macos_sync_power_assertion(i32::from(effective_listening), active_i32);
     }
 }
 
@@ -2116,32 +3116,63 @@ pub fn stop_relative_mouse_monitor() {
     }
 }
 
-static MONITOR_TOPOLOGY_CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, u64)>> =
-    std::sync::OnceLock::new();
+static MONITOR_TOPOLOGY_INVALIDATION_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+struct MonitorTopologyCacheEntry {
+    updated_at: std::time::Instant,
+    invalidation_gen: u64,
+    epoch_sig: u64,
+}
+
+static MONITOR_TOPOLOGY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<MonitorTopologyCacheEntry>>,
+> = std::sync::OnceLock::new();
 
 fn invalidate_monitor_topology_cache() {
-    if let Some(lk) = MONITOR_TOPOLOGY_CACHE.get()
-        && let Ok(mut g) = lk.lock()
+    MONITOR_TOPOLOGY_INVALIDATION_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+fn monitor_topology_epoch_with(
+    cache: &std::sync::Mutex<Option<MonitorTopologyCacheEntry>>,
+    invalidation_gen: &std::sync::atomic::AtomicU64,
+    ttl: std::time::Duration,
+    compute_sig: impl FnOnce() -> u64,
+) -> u64 {
+    let gen_before = invalidation_gen.load(std::sync::atomic::Ordering::Acquire);
+    if let Ok(g) = cache.lock()
+        && let Some(entry) = *g
+        && entry.invalidation_gen == gen_before
+        && entry.updated_at.elapsed() < ttl
     {
-        g.0 = std::time::Instant::now()
-            .checked_sub(std::time::Duration::from_secs(10))
-            .unwrap_or_else(std::time::Instant::now);
+        return entry.epoch_sig;
     }
+    let sig = compute_sig();
+    if let Ok(mut g) = cache.lock() {
+        let should_store = match *g {
+            Some(existing) => existing.invalidation_gen <= gen_before,
+            None => true,
+        };
+        if should_store {
+            *g = Some(MonitorTopologyCacheEntry {
+                updated_at: std::time::Instant::now(),
+                invalidation_gen: gen_before,
+                epoch_sig: sig,
+            });
+        }
+    }
+    sig
 }
 
 pub fn monitor_topology_epoch() -> u64 {
-    let lk = MONITOR_TOPOLOGY_CACHE.get_or_init(|| {
-        let init_sig = super::hash_monitor_topology(&list_monitors());
-        std::sync::Mutex::new((std::time::Instant::now(), init_sig))
-    });
-    if let Ok(mut g) = lk.lock() {
-        if g.0.elapsed() >= std::time::Duration::from_millis(1200) {
-            g.0 = std::time::Instant::now();
-            g.1 = super::hash_monitor_topology(&list_monitors());
-        }
-        return g.1;
-    }
-    1
+    let lk = MONITOR_TOPOLOGY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    monitor_topology_epoch_with(
+        lk,
+        &MONITOR_TOPOLOGY_INVALIDATION_GEN,
+        std::time::Duration::from_millis(1200),
+        || super::hash_monitor_topology(&list_monitors()),
+    )
 }
 
 static MAC_SINGLE_INSTANCE_LOCK: std::sync::OnceLock<std::sync::Mutex<Option<std::fs::File>>> =
@@ -2231,23 +3262,308 @@ pub fn core_capture_input_permissions() -> (bool, bool) {
     )
 }
 
+struct MacBundleInfo {
+    exe_path: String,
+    bundle_path: Option<String>,
+    translocated: bool,
+    in_dmg: bool,
+    in_applications: bool,
+    outside_applications: bool,
+}
+
+fn inspect_macos_bundle_location_from_path(exe: &std::path::Path) -> MacBundleInfo {
+    let exe_path = exe.to_string_lossy().into_owned();
+    let bundle_path = exe
+        .ancestors()
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+        .map(|p| p.to_string_lossy().into_owned());
+    let check_path = bundle_path.as_deref().unwrap_or(exe_path.as_str());
+    let translocated = check_path.contains("/AppTranslocation/");
+    let in_dmg = check_path.starts_with("/Volumes/");
+    let home_applications_match = std::env::var_os("HOME")
+        .map(|h| {
+            let mut base = h.to_string_lossy().into_owned();
+            if !base.ends_with('/') {
+                base.push('/');
+            }
+            base.push_str("Applications/");
+            check_path.starts_with(&base)
+        })
+        .unwrap_or(false)
+        || check_path
+            .strip_prefix("/Users/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(user, tail)| !user.is_empty() && tail.starts_with("Applications/"));
+    let in_applications = !translocated
+        && !in_dmg
+        && (check_path.starts_with("/Applications/") || home_applications_match);
+    let outside_applications = !in_applications;
+    MacBundleInfo {
+        exe_path,
+        bundle_path,
+        translocated,
+        in_dmg,
+        in_applications,
+        outside_applications,
+    }
+}
+
+fn inspect_macos_bundle_location() -> MacBundleInfo {
+    match std::env::current_exe() {
+        Ok(exe) => inspect_macos_bundle_location_from_path(&exe),
+        Err(_) => MacBundleInfo {
+            exe_path: String::new(),
+            bundle_path: None,
+            translocated: false,
+            in_dmg: false,
+            in_applications: false,
+            outside_applications: true,
+        },
+    }
+}
+
+fn collect_codesign_summary(target: &str) -> String {
+    let mut parts = Vec::new();
+    match Command::new("/usr/bin/codesign")
+        .args(["-dvvv", target])
+        .output()
+    {
+        Ok(out) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let mut authorities = 0usize;
+            for line in text.lines() {
+                let t = line.trim();
+                if t.starts_with("Identifier=")
+                    || t.starts_with("CDHash=")
+                    || t.starts_with("Signature=")
+                {
+                    parts.push(t.to_owned());
+                } else if t.starts_with("Authority=") && authorities < 2 {
+                    authorities += 1;
+                    parts.push(t.to_owned());
+                }
+            }
+            if !out.status.success() {
+                parts.push(format!("dvvv_exit={}", out.status));
+            }
+        }
+        Err(e) => {
+            parts.push(format!("dvvv_err={e}"));
+        }
+    }
+    match Command::new("/usr/bin/codesign")
+        .args(["-dr", "-", target])
+        .output()
+    {
+        Ok(out) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if let Some(line) = text.lines().find(|l| l.contains("designated =>")) {
+                parts.push(line.trim().to_owned());
+            } else if !out.status.success() {
+                parts.push(format!("dr_exit={}", out.status));
+            }
+        }
+        Err(e) => {
+            parts.push(format!("dr_err={e}"));
+        }
+    }
+    if parts.is_empty() {
+        "none".to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn build_macos_permission_hint(
+    info: &MacBundleInfo,
+    screen_ok: bool,
+    input_ok: bool,
+) -> Option<String> {
+    if screen_ok && input_ok {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if info.translocated {
+        parts.push("App Translocation detected: move KuKu Remote.app to /Applications and relaunch so macOS TCC permissions persist");
+    } else if info.in_dmg {
+        parts.push("Running directly from a mounted DMG (/Volumes): move KuKu Remote.app to /Applications and relaunch");
+    } else if info.outside_applications {
+        parts.push("Running outside /Applications: move KuKu Remote.app to /Applications so macOS TCC permissions remain bound to a stable bundle path");
+    }
+    if !screen_ok {
+        parts.push("grant Screen Recording in System Settings -> Privacy & Security -> Screen Recording");
+    }
+    if !input_ok {
+        parts.push("grant Accessibility in System Settings -> Privacy & Security -> Accessibility");
+    }
+    Some(parts.join("; "))
+}
+
+pub fn log_macos_tcc_boot_diagnostics() {
+    if cfg!(test) {
+        return;
+    }
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("kuku-macos-tcc-diag".into())
+            .spawn(|| {
+                let info = inspect_macos_bundle_location();
+                let (cg_preflight, ax_trusted) = core_capture_input_permissions();
+                let target = info.bundle_path.as_deref().unwrap_or(info.exe_path.as_str());
+                let cs_summary = if !target.is_empty() {
+                    collect_codesign_summary(target)
+                } else {
+                    "target=unknown".to_owned()
+                };
+                let bundle_disp = info.bundle_path.as_deref().unwrap_or("<none>");
+                let msg = format!(
+                    "exe={} bundle={} translocated={} in_dmg={} in_applications={} cg_preflight={} ax_trusted={} codesign=[{}]",
+                    info.exe_path,
+                    bundle_disp,
+                    info.translocated,
+                    info.in_dmg,
+                    info.in_applications,
+                    cg_preflight,
+                    ax_trusted,
+                    cs_summary
+                );
+                kuku_proto::record_diag(kuku_proto::DiagLevel::Info, "macos.tcc", &msg);
+                if (info.translocated || info.in_dmg || info.outside_applications)
+                    && (!cg_preflight || !ax_trusted)
+                {
+                    let warn_msg = format!(
+                        "TCC grant missing while running from non-standard location (translocated={} in_dmg={} outside_applications={} cg_preflight={} ax_trusted={} bundle={})",
+                        info.translocated,
+                        info.in_dmg,
+                        info.outside_applications,
+                        cg_preflight,
+                        ax_trusted,
+                        bundle_disp
+                    );
+                    kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "macos.tcc", &warn_msg);
+                }
+            });
+    });
+}
+
 pub fn permission_status() -> DesktopPermissionStatus {
     let (screen_capture_granted, input_control_granted) = core_capture_input_permissions();
+    let info = inspect_macos_bundle_location();
+    let permission_hint =
+        build_macos_permission_hint(&info, screen_capture_granted, input_control_granted);
     DesktopPermissionStatus {
         supported: true,
         platform: "macos".into(),
         screen_capture_granted,
         input_control_granted,
         is_elevated: true,
+        service_bridge_ready: false,
         firewall_ready: true,
         virtual_display_ready: true,
         session_type: None,
-        permission_hint: None,
+        permission_hint,
         capture_backend: None,
         input_backend: None,
         wayland_restore_token_saved: None,
         portal_session_active: None,
+        macos_bundle_path: info.bundle_path,
+        macos_app_translocated: info.translocated,
+        macos_outside_applications: info.outside_applications,
     }
+}
+
+fn resolve_macos_bundle_id() -> String {
+    let mut buf = [0u8; 256];
+    let n = unsafe {
+        kuku_macos_copy_bundle_identifier(
+            buf.as_mut_ptr() as *mut std::ffi::c_char,
+            buf.len(),
+        )
+    };
+    if n > 0 {
+        let len = (n as usize).min(buf.len().saturating_sub(1));
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    if crate::ops::is_lite_edition() {
+        "com.kukuvm.remote.lite".to_owned()
+    } else {
+        "com.kukuvm.remote".to_owned()
+    }
+}
+
+pub fn reset_macos_tcc_permissions() -> Result<DesktopPermissionStatus, String> {
+    let bundle_id = resolve_macos_bundle_id();
+    let mut outcomes = Vec::new();
+    for service in ["ScreenCapture", "Accessibility"] {
+        match Command::new("/usr/bin/tccutil")
+            .args(["reset", service, &bundle_id])
+            .output()
+        {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let outcome = if out.status.success() {
+                    format!("{service}=ok")
+                } else {
+                    format!("{service}=err({}, {stderr})", out.status)
+                };
+                outcomes.push(outcome);
+            }
+            Err(e) => {
+                outcomes.push(format!("{service}=spawn_err({e})"));
+            }
+        }
+    }
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "macos.tcc",
+        &format!("tccutil reset {bundle_id}: {}", outcomes.join("; ")),
+    );
+
+    unsafe { kuku_macos_reset_permission_probe_state() };
+
+    let screen_ok = unsafe { kuku_macos_request_screen_capture() != 0 };
+    let ax_ok = unsafe { kuku_macos_prompt_accessibility() != 0 };
+
+    if !screen_ok {
+        let mut cmd = Command::new("open");
+        cmd.arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
+        spawn_reaped_macos_child(cmd);
+    }
+    if !ax_ok {
+        let mut cmd = Command::new("open");
+        cmd.arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
+        spawn_reaped_macos_child(cmd);
+    }
+
+    Ok(permission_status())
+}
+
+pub fn register_disconnect_hotkey(keycode: u32, mods: u32, cb: extern "C" fn()) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    unsafe { kuku_macos_register_disconnect_hotkey(keycode, mods, cb) == 0 }
+}
+
+pub fn unregister_disconnect_hotkey() {
+    if cfg!(test) {
+        return;
+    }
+    unsafe { kuku_macos_unregister_disconnect_hotkey() };
 }
 
 pub fn request_screen_capture_tcc_once() {
@@ -2333,6 +3649,7 @@ pub fn request_permission(kind: &str) -> bool {
             }
             ok
         }
+        "macos_tcc_reset" => reset_macos_tcc_permissions().is_ok(),
         _ => false,
     }
 }
@@ -2408,6 +3725,7 @@ struct MacAllCompShared {
     worker_alive: std::sync::atomic::AtomicBool,
     last_poll_ms: std::sync::atomic::AtomicU64,
     latest_rgba_seq: std::sync::atomic::AtomicU32,
+    last_rgba_poll_ms: std::sync::atomic::AtomicU64,
     latest_h264_seq: std::sync::atomic::AtomicU32,
     mu: std::sync::Mutex<MacAllCompProtected>,
     cv: std::sync::Condvar,
@@ -2429,6 +3747,7 @@ fn mac_all_comp() -> &'static std::sync::Arc<MacAllCompShared> {
             worker_alive: std::sync::atomic::AtomicBool::new(false),
             last_poll_ms: std::sync::atomic::AtomicU64::new(0),
             latest_rgba_seq: std::sync::atomic::AtomicU32::new(0),
+            last_rgba_poll_ms: std::sync::atomic::AtomicU64::new(0),
             latest_h264_seq: std::sync::atomic::AtomicU32::new(0),
             mu: std::sync::Mutex::new(MacAllCompProtected {
                 rgba_frame: None,
@@ -2491,6 +3810,9 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
         per_display_cache.retain(|did, _| active_mons.iter().any(|m| m.native_id as u32 == *did));
 
         for m in &active_mons {
+            if shared.stop_requested.load(Ordering::Acquire) {
+                break;
+            }
             let did = m.native_id as u32;
             unsafe {
                 if kuku_macos_capture_is_active_for_display(did) == 0 {
@@ -2575,20 +3897,6 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
                     &mut canvas_rgba,
                 )
             {
-                let mut next_rgba_seq = 0u32;
-                if any_dirty || shared.latest_rgba_seq.load(Ordering::Acquire) == 0 {
-                    next_rgba_seq = shared
-                        .latest_rgba_seq
-                        .fetch_add(1, Ordering::AcqRel)
-                        .wrapping_add(1);
-                    if next_rgba_seq == 0 {
-                        next_rgba_seq = shared
-                            .latest_rgba_seq
-                            .fetch_add(1, Ordering::AcqRel)
-                            .wrapping_add(1);
-                    }
-                }
-
                 let mut encoded_slot: Option<MacEncodedVideoSlot> = None;
                 if want_h264 {
                     let bps = shared
@@ -2638,6 +3946,27 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
                     }
                 }
 
+                let now_ms = now_monotonic_ms();
+                let rgba_poll_ms = shared.last_rgba_poll_ms.load(Ordering::Acquire);
+                let need_rgba_store = !want_h264
+                    || encoded_slot.is_none()
+                    || (rgba_poll_ms > 0 && now_ms.saturating_sub(rgba_poll_ms) <= 1_500);
+                let mut next_rgba_seq = 0u32;
+                if need_rgba_store
+                    && (any_dirty || shared.latest_rgba_seq.load(Ordering::Acquire) == 0)
+                {
+                    next_rgba_seq = shared
+                        .latest_rgba_seq
+                        .fetch_add(1, Ordering::AcqRel)
+                        .wrapping_add(1);
+                    if next_rgba_seq == 0 {
+                        next_rgba_seq = shared
+                            .latest_rgba_seq
+                            .fetch_add(1, Ordering::AcqRel)
+                            .wrapping_add(1);
+                    }
+                }
+
                 if (next_rgba_seq != 0 || encoded_slot.is_some())
                     && let Ok(mut g) = shared.mu.lock()
                 {
@@ -2665,7 +3994,7 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
     }
 }
 
-fn ensure_mac_all_displays_compositor_started(fps: u32) -> bool {
+fn ensure_mac_all_displays_compositor_started(fps: u32, check_gen: Option<u64>) -> bool {
     use std::sync::atomic::Ordering;
     let mons = list_monitors();
     let active_mons: Vec<DesktopMonitorInfo> = mons
@@ -2680,6 +4009,11 @@ fn ensure_mac_all_displays_compositor_started(fps: u32) -> bool {
     let comp_fps = fps.clamp(15, 144);
     let mut started_any = false;
     for m in &active_mons {
+        if let Some(generation) = check_gen
+            && !is_mac_capture_start_generation_current(generation)
+        {
+            return false;
+        }
         let did = m.native_id as u32;
         let rc = unsafe {
             start_macos_capture_checked(did, 1920, 1200, comp_fps, i32::from(m.is_primary))
@@ -2689,6 +4023,11 @@ fn ensure_mac_all_displays_compositor_started(fps: u32) -> bool {
         }
     }
     if !started_any {
+        return false;
+    }
+    if let Some(generation) = check_gen
+        && !is_mac_capture_start_generation_current(generation)
+    {
         return false;
     }
 
@@ -2735,10 +4074,19 @@ fn ensure_mac_all_displays_compositor_started(fps: u32) -> bool {
 fn take_mac_all_comp_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
     use std::sync::atomic::Ordering;
     let shared = mac_all_comp();
-    shared.last_poll_ms.store(now_monotonic_ms(), Ordering::Release);
-    if !shared.worker_alive.load(Ordering::Acquire) {
+    let now_ms = now_monotonic_ms();
+    shared.last_poll_ms.store(now_ms, Ordering::Release);
+    shared.last_rgba_poll_ms.store(now_ms, Ordering::Release);
+    if !shared.worker_alive.load(Ordering::Acquire) && has_screen_capture_permission_fast() {
         let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 144);
-        let _ = ensure_mac_all_displays_compositor_started(fps);
+        let _ = schedule_mac_capture_start(
+            MacCaptureStartRequest {
+                target: MacCaptureTargetKey::AllDisplays,
+                fps,
+                force_resync: false,
+            },
+            None,
+        );
     }
 
     let guard = shared.mu.lock().ok()?;
@@ -2806,10 +4154,19 @@ fn take_mac_all_comp_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
 fn take_mac_all_comp_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
     use std::sync::atomic::Ordering;
     let shared = mac_all_comp();
-    shared.last_poll_ms.store(now_monotonic_ms(), Ordering::Release);
-    if !shared.worker_alive.load(Ordering::Acquire) {
+    let now_ms = now_monotonic_ms();
+    shared.last_poll_ms.store(now_ms, Ordering::Release);
+    shared.last_rgba_poll_ms.store(now_ms, Ordering::Release);
+    if !shared.worker_alive.load(Ordering::Acquire) && has_screen_capture_permission_fast() {
         let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 144);
-        let _ = ensure_mac_all_displays_compositor_started(fps);
+        let _ = schedule_mac_capture_start(
+            MacCaptureStartRequest {
+                target: MacCaptureTargetKey::AllDisplays,
+                fps,
+                force_resync: false,
+            },
+            None,
+        );
     }
     let guard = shared.mu.lock().ok()?;
     let (w, h, seq, ref rgba) = *guard.rgba_frame.as_ref()?;
@@ -2829,12 +4186,430 @@ pub(super) fn on_cursor_capture_changed(enabled: bool) {
     }
 }
 
+const MAC_CAPTURE_START_RETRY_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_millis(1_500);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacCaptureTargetKey {
+    SingleDisplay(u32),
+    AllDisplays,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MacCaptureStartRequest {
+    target: MacCaptureTargetKey,
+    fps: u32,
+    force_resync: bool,
+}
+
+impl MacCaptureStartRequest {
+    fn subsumed_by(&self, existing: &Self) -> bool {
+        self.target == existing.target
+            && self.fps == existing.fps
+            && (!self.force_resync || existing.force_resync)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacCaptureInFlight {
+    Stop,
+    Start {
+        generation: u64,
+        req: MacCaptureStartRequest,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacCaptureWorkItem {
+    Stop,
+    Start {
+        generation: u64,
+        req: MacCaptureStartRequest,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacCaptureEnqueueOutcome {
+    Coalesced,
+    CooldownSuppressed,
+    QueuedOnRunningWorker,
+    SpawnWorker,
+}
+
+#[derive(Default)]
+struct MacCaptureStartState {
+    in_flight: bool,
+    active_op: Option<MacCaptureInFlight>,
+    pending_stop: bool,
+    pending_start: Option<(u64, MacCaptureStartRequest)>,
+    last_error: Option<String>,
+    last_failed_at: Option<std::time::Instant>,
+    last_failed_target: Option<MacCaptureTargetKey>,
+    generation: u64,
+}
+
+impl MacCaptureStartState {
+    fn next_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation
+    }
+
+    fn request_start(
+        &mut self,
+        req: MacCaptureStartRequest,
+        now: std::time::Instant,
+    ) -> MacCaptureEnqueueOutcome {
+        if let Some((_, existing)) = self.pending_start
+            && req.subsumed_by(&existing)
+        {
+            return MacCaptureEnqueueOutcome::Coalesced;
+        }
+        if !self.pending_stop
+            && self.pending_start.is_none()
+            && let Some(MacCaptureInFlight::Start { req: existing, .. }) = self.active_op
+            && req.subsumed_by(&existing)
+        {
+            return MacCaptureEnqueueOutcome::Coalesced;
+        }
+        if !req.force_resync
+            && let (Some(failed_at), Some(failed_target)) =
+                (self.last_failed_at, self.last_failed_target)
+            && failed_target == req.target
+            && now.saturating_duration_since(failed_at) < MAC_CAPTURE_START_RETRY_COOLDOWN
+        {
+            return MacCaptureEnqueueOutcome::CooldownSuppressed;
+        }
+
+        let generation = self.next_generation();
+        // Preserve any `pending_stop` ahead of this start so stop -> start executes strictly FIFO.
+        self.pending_start = Some((generation, req));
+        if self.in_flight {
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        } else {
+            self.in_flight = true;
+            MacCaptureEnqueueOutcome::SpawnWorker
+        }
+    }
+
+    fn request_stop(&mut self) -> MacCaptureEnqueueOutcome {
+        let _ = self.next_generation();
+        // Fresh disconnect clears retry cooldown so the next reconnect starts immediately.
+        self.last_failed_at = None;
+        self.last_failed_target = None;
+        self.last_error = None;
+        let had_pending_start = self.pending_start.take().is_some();
+        if !had_pending_start
+            && !self.pending_stop
+            && matches!(self.active_op, Some(MacCaptureInFlight::Stop))
+        {
+            return MacCaptureEnqueueOutcome::Coalesced;
+        }
+        self.pending_stop = true;
+        if self.in_flight {
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        } else {
+            self.in_flight = true;
+            MacCaptureEnqueueOutcome::SpawnWorker
+        }
+    }
+
+    fn take_next_work(&mut self) -> Option<MacCaptureWorkItem> {
+        if self.pending_stop {
+            self.pending_stop = false;
+            self.active_op = Some(MacCaptureInFlight::Stop);
+            return Some(MacCaptureWorkItem::Stop);
+        }
+        if let Some((generation, req)) = self.pending_start.take() {
+            self.active_op = Some(MacCaptureInFlight::Start { generation, req });
+            return Some(MacCaptureWorkItem::Start { generation, req });
+        }
+        self.active_op = None;
+        self.in_flight = false;
+        None
+    }
+
+    fn is_generation_current(&self, generation: u64) -> bool {
+        self.generation == generation && !self.pending_stop && self.pending_start.is_none()
+    }
+
+    fn has_pending_or_active_stop(&self) -> bool {
+        self.pending_stop || matches!(self.active_op, Some(MacCaptureInFlight::Stop))
+    }
+
+    fn finish_start_ok(&mut self, generation: u64) {
+        if self.is_generation_current(generation) {
+            self.last_error = None;
+            self.last_failed_at = None;
+            self.last_failed_target = None;
+        }
+    }
+
+    fn finish_start_err(
+        &mut self,
+        generation: u64,
+        target: MacCaptureTargetKey,
+        err: String,
+        now: std::time::Instant,
+    ) {
+        if self.is_generation_current(generation) {
+            self.last_error = Some(err);
+            self.last_failed_at = Some(now);
+            self.last_failed_target = Some(target);
+        }
+    }
+}
+
+fn mac_capture_start_state() -> &'static std::sync::Mutex<MacCaptureStartState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<MacCaptureStartState>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(MacCaptureStartState::default()))
+}
+
+fn mac_capture_has_pending_stop() -> bool {
+    mac_capture_start_state()
+        .lock()
+        .map(|s| s.has_pending_or_active_stop())
+        .unwrap_or(false)
+}
+
+fn is_mac_capture_start_generation_current(generation: u64) -> bool {
+    mac_capture_start_state()
+        .lock()
+        .map(|s| s.is_generation_current(generation))
+        .unwrap_or(false)
+}
+
+fn spawn_mac_capture_lifecycle_worker() {
+    if let Err(err) = std::thread::Builder::new()
+        .name("kuku-mac-cap-start".into())
+        .spawn(run_mac_capture_lifecycle_worker)
+    {
+        let mut st = mac_capture_start_state()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.in_flight = false;
+        st.active_op = None;
+        st.pending_stop = false;
+        st.pending_start = None;
+        st.last_error = Some(format!("failed to spawn macOS capture worker: {err}"));
+        if let Some(msg) = st.last_error.as_deref() {
+            warn_macos_capture_blocked_throttled(msg);
+        }
+    }
+}
+
+fn schedule_mac_capture_start(
+    req: MacCaptureStartRequest,
+    active_target_override: Option<u64>,
+) -> MacCaptureEnqueueOutcome {
+    let outcome = {
+        let mut st = mac_capture_start_state()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let outcome = st.request_start(req, std::time::Instant::now());
+        if let Some(target_code) = active_target_override
+            && !matches!(outcome, MacCaptureEnqueueOutcome::CooldownSuppressed)
+        {
+            set_active_mac_target(target_code);
+        }
+        outcome
+    };
+    if matches!(outcome, MacCaptureEnqueueOutcome::SpawnWorker) {
+        spawn_mac_capture_lifecycle_worker();
+    }
+    outcome
+}
+
+fn schedule_mac_capture_stop() {
+    let outcome = {
+        let mut st = mac_capture_start_state()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        set_active_mac_target(0);
+        st.request_stop()
+    };
+    if matches!(outcome, MacCaptureEnqueueOutcome::SpawnWorker) {
+        spawn_mac_capture_lifecycle_worker();
+    }
+}
+
+fn run_mac_capture_lifecycle_worker() {
+    struct WorkerPanicResetGuard {
+        completed: bool,
+    }
+    impl Drop for WorkerPanicResetGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                let mut st = mac_capture_start_state()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                st.in_flight = false;
+                st.active_op = None;
+            }
+        }
+    }
+    let mut guard = WorkerPanicResetGuard { completed: false };
+
+    loop {
+        let next = {
+            let mut st = mac_capture_start_state()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let item = st.take_next_work();
+            if matches!(item, Some(MacCaptureWorkItem::Stop)) && st.pending_start.is_none() {
+                set_active_mac_target(0);
+            }
+            item
+        };
+        let Some(work) = next else {
+            guard.completed = true;
+            return;
+        };
+        match work {
+            MacCaptureWorkItem::Stop => {
+                unsafe { kuku_macos_capture_stop() };
+            }
+            MacCaptureWorkItem::Start { generation, req } => {
+                let res = execute_mac_capture_start_off_tokio(generation, req);
+                let warn_msg = {
+                    let mut st = mac_capture_start_state()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    match res {
+                        Ok(()) => {
+                            st.finish_start_ok(generation);
+                            None
+                        }
+                        Err(err) => {
+                            st.finish_start_err(
+                                generation,
+                                req.target,
+                                err,
+                                std::time::Instant::now(),
+                            );
+                            st.last_error.clone()
+                        }
+                    }
+                };
+                if let Some(msg) = warn_msg {
+                    warn_macos_capture_blocked_throttled(&msg);
+                }
+            }
+        }
+    }
+}
+
+fn execute_mac_capture_start_off_tokio(
+    generation: u64,
+    req: MacCaptureStartRequest,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    if !is_mac_capture_start_generation_current(generation) {
+        return Ok(());
+    }
+    if !has_screen_capture_permission_fast() {
+        request_screen_capture_tcc_once();
+        return Err("macOS screen capture permission not granted".to_owned());
+    }
+    unsafe { kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled()) };
+
+    match req.target {
+        MacCaptureTargetKey::AllDisplays => {
+            let _ = ensure_displays_awake_for_capture(0);
+            if !is_mac_capture_start_generation_current(generation) {
+                return Ok(());
+            }
+            if ensure_mac_all_displays_compositor_started(req.fps, Some(generation)) {
+                let st = mac_capture_start_state()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if st.is_generation_current(generation) {
+                    set_active_mac_target(MAC_TARGET_ALL_DISPLAYS);
+                }
+                return Ok(());
+            }
+            if !is_mac_capture_start_generation_current(generation) {
+                return Ok(());
+            }
+            let mons = list_monitors();
+            if let Some(first) = mons
+                .iter()
+                .find(|m| m.id != super::ALL_MONITORS_TARGET_ID && m.native_id != 0)
+            {
+                let did = ensure_displays_awake_for_capture(first.native_id as u32);
+                if did == 0 {
+                    return Err("macOS all-displays fallback found no active display".to_owned());
+                }
+                {
+                    let st = mac_capture_start_state()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if !st.is_generation_current(generation) {
+                        return Ok(());
+                    }
+                    set_active_mac_target(u64::from(did));
+                }
+                LAST_CAPTURE_SPEC.store(
+                    (u64::from(did) << 32) | u64::from(req.fps),
+                    Ordering::Release,
+                );
+                let rc = unsafe { start_macos_capture_checked(did, 1920, 1200, req.fps, 1) };
+                if rc == 0 {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "macOS all-displays fallback capture start failed (display_id={did}, rc={rc})"
+                ));
+            }
+            Err("macOS all-displays capture start found no available monitors".to_owned())
+        }
+        MacCaptureTargetKey::SingleDisplay(initial_did) => {
+            let did = ensure_displays_awake_for_capture(initial_did);
+            if did == 0 {
+                return Err("macOS capture start found no active display".to_owned());
+            }
+            {
+                let st = mac_capture_start_state()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !st.is_generation_current(generation) {
+                    return Ok(());
+                }
+                set_active_mac_target(u64::from(did));
+            }
+            LAST_CAPTURE_SPEC.store(
+                (u64::from(did) << 32) | u64::from(req.fps),
+                Ordering::Release,
+            );
+            if !req.force_resync && unsafe { kuku_macos_capture_is_active_for_display(did) != 0 } {
+                unsafe { kuku_macos_capture_request_h264_keyframe_for_display(did) };
+                return Ok(());
+            }
+            let rc = unsafe { start_macos_capture_checked(did, 1920, 1200, req.fps, 1) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "macOS screen capture start failed (display_id={did}, rc={rc})"
+                ))
+            }
+        }
+    }
+}
+
 fn ensure_capture_alive_if_permitted() {
     if cfg!(test) {
         return;
     }
     let active_target = current_active_mac_target();
     if active_target == MAC_TARGET_ALL_DISPLAYS {
+        if mac_all_comp()
+            .worker_alive
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !mac_capture_has_pending_stop()
+        {
+            return;
+        }
         if !has_screen_capture_permission_fast() {
             return;
         }
@@ -2845,13 +4620,21 @@ fn ensure_capture_alive_if_permitted() {
             .target_fps
             .load(std::sync::atomic::Ordering::Acquire)
             .clamp(15, 144);
-        let _ = ensure_mac_all_displays_compositor_started(fps);
+        let _ = schedule_mac_capture_start(
+            MacCaptureStartRequest {
+                target: MacCaptureTargetKey::AllDisplays,
+                fps,
+                force_resync: false,
+            },
+            None,
+        );
         return;
     }
     unsafe {
         let target_did = active_target as u32;
         if target_did != 0 {
-            if kuku_macos_capture_is_active_for_display(target_did) != 0
+            if (kuku_macos_capture_is_active_for_display(target_did) != 0
+                && !mac_capture_has_pending_stop())
                 || !has_screen_capture_permission_fast()
             {
                 return;
@@ -2863,10 +4646,19 @@ fn ensure_capture_alive_if_permitted() {
             } else {
                 60
             };
-            let _ = start_macos_capture_checked(target_did, 1920, 1200, fps, 1);
+            let _ = schedule_mac_capture_start(
+                MacCaptureStartRequest {
+                    target: MacCaptureTargetKey::SingleDisplay(target_did),
+                    fps,
+                    force_resync: false,
+                },
+                None,
+            );
             return;
         }
-        if kuku_macos_capture_is_active() != 0 || !has_screen_capture_permission_fast() {
+        if (kuku_macos_capture_is_active() != 0 && !mac_capture_has_pending_stop())
+            || !has_screen_capture_permission_fast()
+        {
             return;
         }
         kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled());
@@ -2881,7 +4673,16 @@ fn ensure_capture_alive_if_permitted() {
         } else {
             (CGMainDisplayID(), 60)
         };
-        let _ = start_macos_capture_checked(did, 1920, 1200, fps, 1);
+        if did != 0 {
+            let _ = schedule_mac_capture_start(
+                MacCaptureStartRequest {
+                    target: MacCaptureTargetKey::SingleDisplay(did),
+                    fps,
+                    force_resync: false,
+                },
+                None,
+            );
+        }
     }
 }
 
@@ -2889,9 +4690,28 @@ fn ensure_displays_awake_for_capture(preferred_did: u32) -> u32 {
     let mut ids = [0u32; 16];
     let mut count = 0u32;
     let st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    let active_probes: Vec<MacDisplayHealthProbe> = if st == 0 && count > 0 {
+        ids.iter()
+            .take(count as usize)
+            .map(|&d| probe_macos_display_health(d))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let preferred_unusable = preferred_did != 0
+        && active_probes
+            .iter()
+            .find(|p| p.display_id == preferred_did)
+            .is_some_and(|&p| is_macos_unusable_for_resolution_control(p));
+    let all_unusable = !active_probes.is_empty()
+        && active_probes
+            .iter()
+            .all(|&p| is_macos_unusable_for_resolution_control(p));
     let needs_wake = st != 0
         || count == 0
-        || (preferred_did != 0 && unsafe { CGDisplayIsAsleep(preferred_did) != 0 });
+        || (preferred_did != 0 && unsafe { CGDisplayIsAsleep(preferred_did) != 0 })
+        || preferred_unusable
+        || all_unusable;
     if !needs_wake {
         return if preferred_did != 0 {
             preferred_did
@@ -2924,40 +4744,47 @@ fn ensure_displays_awake_for_capture(preferred_did: u32) -> u32 {
     let final_st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
     if final_st == 0 && count > 0 {
         let active_slice = &ids[..count as usize];
-        if preferred_did != 0
-            && active_slice.contains(&preferred_did)
-            && unsafe { CGDisplayIsAsleep(preferred_did) == 0 }
-        {
+        let final_probes: Vec<MacDisplayHealthProbe> = active_slice
+            .iter()
+            .map(|&d| probe_macos_display_health(d))
+            .collect();
+        let is_usable = |did: u32| -> bool {
+            final_probes
+                .iter()
+                .find(|p| p.display_id == did)
+                .is_some_and(|&p| !is_macos_unusable_for_resolution_control(p))
+        };
+        if preferred_did != 0 && active_slice.contains(&preferred_did) && is_usable(preferred_did) {
             return preferred_did;
         }
         let main_id = unsafe { CGMainDisplayID() };
-        if main_id != 0
-            && active_slice.contains(&main_id)
-            && unsafe { CGDisplayIsAsleep(main_id) == 0 }
-        {
+        if main_id != 0 && active_slice.contains(&main_id) && is_usable(main_id) {
             return main_id;
         }
-        if let Some(&awake_did) = active_slice
+        if let Some(usable) = final_probes
             .iter()
-            .find(|&&d| unsafe { CGDisplayIsAsleep(d) == 0 })
+            .find(|&&p| !is_macos_unusable_for_resolution_control(p))
         {
-            return awake_did;
+            return usable.display_id;
         }
-        return active_slice[0];
     }
 
-    // Only fall back to headless virtual display if still 0 active displays after wake timeout.
+    // Fall back to headless virtual display if no usable awake display exists (either 0 active
+    // displays, all asleep, or only synthetic single-mode 1920x1080 headless fallback).
     if ensure_headless_virtual_display_inner(true) {
+        let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+        if auto_did != 0 {
+            return auto_did;
+        }
         count = 0;
         if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } == 0
             && count > 0
         {
             return ids[0];
         }
-        let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
-        if auto_did != 0 {
-            return auto_did;
-        }
+    }
+    if final_st == 0 && count > 0 {
+        return ids[0];
     }
     if preferred_did != 0 {
         preferred_did
@@ -2967,37 +4794,37 @@ fn ensure_displays_awake_for_capture(preferred_did: u32) -> u32 {
 }
 
 pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
+    use std::sync::atomic::Ordering;
     if cfg!(test) {
         return false;
     }
+    // Keep TCC Screen Recording permission check strictly synchronous so missing-permission errors
+    // surface immediately without spawning background work.
     if !has_screen_capture_permission_fast() {
         request_screen_capture_tcc_once();
+        return false;
     }
     unsafe { kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled()) };
     let desired_fps = fps.max(monitor.refresh_rate.clamp(30, 144)).clamp(30, 144);
     if monitor.id == super::ALL_MONITORS_TARGET_ID {
-        let _ = ensure_displays_awake_for_capture(0);
-        if ensure_mac_all_displays_compositor_started(desired_fps) {
-            set_active_mac_target(MAC_TARGET_ALL_DISPLAYS);
+        if current_active_mac_target() == MAC_TARGET_ALL_DISPLAYS
+            && mac_all_comp().worker_alive.load(Ordering::Acquire)
+            && !mac_capture_has_pending_stop()
+        {
+            let shared = mac_all_comp();
+            shared.target_fps.store(desired_fps, Ordering::Release);
+            shared.cv.notify_all();
             return true;
         }
-        let mons = list_monitors();
-        if let Some(first) = mons
-            .iter()
-            .find(|m| m.id != super::ALL_MONITORS_TARGET_ID && m.native_id != 0)
-        {
-            let did = ensure_displays_awake_for_capture(first.native_id as u32);
-            if did == 0 {
-                return false;
-            }
-            set_active_mac_target(u64::from(did));
-            LAST_CAPTURE_SPEC.store(
-                (u64::from(did) << 32) | u64::from(desired_fps),
-                std::sync::atomic::Ordering::Release,
-            );
-            return unsafe { start_macos_capture_checked(did, 1920, 1200, desired_fps, 1) == 0 };
-        }
-        return false;
+        let outcome = schedule_mac_capture_start(
+            MacCaptureStartRequest {
+                target: MacCaptureTargetKey::AllDisplays,
+                fps: desired_fps,
+                force_resync: false,
+            },
+            Some(MAC_TARGET_ALL_DISPLAYS),
+        );
+        return !matches!(outcome, MacCaptureEnqueueOutcome::CooldownSuppressed);
     }
 
     let initial_did = if monitor.native_id != 0 {
@@ -3005,22 +4832,53 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
     } else {
         unsafe { CGMainDisplayID() }
     };
-    let did = ensure_displays_awake_for_capture(initial_did);
-    if did == 0 {
+    if initial_did == 0 {
         return false;
     }
-    set_active_mac_target(u64::from(did));
+    let (eff_w, eff_h) = monitor.effective_pixel_resolution();
+    let packed_dims = (u64::from(eff_w) << 32) | u64::from(eff_h);
+    let prev_dims = LAST_CAPTURE_DIMS.load(Ordering::Acquire);
+    let prev_dims_did = LAST_CAPTURE_DIMS_DID.load(Ordering::Acquire);
+    let dims_changed =
+        prev_dims != 0 && prev_dims_did == initial_did && prev_dims != packed_dims;
+
+    let already_active = unsafe { kuku_macos_capture_is_active_for_display(initial_did) != 0 };
+    if already_active && !dims_changed && !mac_capture_has_pending_stop() {
+        let switched_display = current_active_mac_target() != u64::from(initial_did);
+        set_active_mac_target(u64::from(initial_did));
+        LAST_CAPTURE_SPEC.store(
+            (u64::from(initial_did) << 32) | u64::from(desired_fps),
+            Ordering::Release,
+        );
+        LAST_CAPTURE_DIMS.store(packed_dims, Ordering::Release);
+        LAST_CAPTURE_DIMS_DID.store(initial_did, Ordering::Release);
+        if switched_display {
+            unsafe { kuku_macos_capture_request_h264_keyframe_for_display(initial_did) };
+        }
+        return true;
+    }
+
     LAST_CAPTURE_SPEC.store(
-        (u64::from(did) << 32) | u64::from(desired_fps),
-        std::sync::atomic::Ordering::Release,
+        (u64::from(initial_did) << 32) | u64::from(desired_fps),
+        Ordering::Release,
     );
-    let rc = unsafe { start_macos_capture_checked(did, 1920, 1200, desired_fps, 1) };
-    rc == 0
+    LAST_CAPTURE_DIMS.store(packed_dims, Ordering::Release);
+    LAST_CAPTURE_DIMS_DID.store(initial_did, Ordering::Release);
+    let outcome = schedule_mac_capture_start(
+        MacCaptureStartRequest {
+            target: MacCaptureTargetKey::SingleDisplay(initial_did),
+            fps: desired_fps,
+            force_resync: already_active && dims_changed,
+        },
+        Some(u64::from(initial_did)),
+    );
+    !matches!(outcome, MacCaptureEnqueueOutcome::CooldownSuppressed)
 }
 
 pub fn stop_capture() {
     use std::sync::atomic::Ordering;
-    set_active_mac_target(0);
+    LAST_CAPTURE_DIMS.store(0, Ordering::Release);
+    LAST_CAPTURE_DIMS_DID.store(0, Ordering::Release);
     if let Some(shared) = MAC_ALL_COMP.get() {
         shared.stop_requested.store(true, Ordering::Release);
         shared.latest_rgba_seq.store(0, Ordering::Release);
@@ -3041,7 +4899,11 @@ pub fn stop_capture() {
         st.diag.last_stage = 0;
         st.diag.last_poll_ms = 0;
     }
-    unsafe { kuku_macos_capture_stop() };
+    if cfg!(test) {
+        set_active_mac_target(0);
+        return;
+    }
+    schedule_mac_capture_stop();
 }
 
 pub fn take_user_stopped_capture() -> bool {
@@ -3165,21 +5027,22 @@ pub fn take_captured_video_with_dirty(
     let mut seq = 0u32;
     let mut is_key = 0u8;
     let mut is_hevc = 0u8;
-    let mut ptr_out: *mut u8 = ptr::null_mut();
     let mut len_out: usize = 0;
     let mut dirty_cols = 0u8;
     let mut dirty_buf = [0u8; 1024];
     let mut dirty_len = 0usize;
-    let ok = unsafe {
-        kuku_macos_capture_take_video_with_dirty_for_display(
+    let mut data: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut rc = unsafe {
+        kuku_macos_capture_take_video_into_for_display(
             did,
             after_seq,
+            data.as_mut_ptr(),
+            data.capacity(),
             &mut w,
             &mut h,
             &mut seq,
             &mut is_key,
             &mut is_hevc,
-            &mut ptr_out,
             &mut len_out,
             &mut dirty_cols,
             dirty_buf.as_mut_ptr(),
@@ -3187,11 +5050,31 @@ pub fn take_captured_video_with_dirty(
             &mut dirty_len,
         )
     };
-    if ok != 1 || ptr_out.is_null() || len_out == 0 {
+    if rc == 2 && len_out > 0 && len_out <= 32 * 1024 * 1024 {
+        data.reserve(len_out);
+        rc = unsafe {
+            kuku_macos_capture_take_video_into_for_display(
+                did,
+                after_seq,
+                data.as_mut_ptr(),
+                data.capacity(),
+                &mut w,
+                &mut h,
+                &mut seq,
+                &mut is_key,
+                &mut is_hevc,
+                &mut len_out,
+                &mut dirty_cols,
+                dirty_buf.as_mut_ptr(),
+                dirty_buf.len(),
+                &mut dirty_len,
+            )
+        };
+    }
+    if rc != 1 || len_out == 0 || len_out > data.capacity() {
         return None;
     }
-    let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
-    unsafe { kuku_macos_free_buffer(ptr_out) };
+    unsafe { data.set_len(len_out) };
     let dirty_opt = if dirty_cols > 0 && dirty_len > 0 && dirty_len <= dirty_buf.len() {
         Some((dirty_cols, dirty_buf[..dirty_len].to_vec()))
     } else {
@@ -3621,6 +5504,37 @@ fn decode_macos_cg_wheel_phases(phase_flags: u8) -> (i64, i64) {
         _ => 0,
     };
     (cg_scroll_phase, cg_momentum_phase)
+}
+
+/// Returns the CoreGraphics event tap for synthetic remote scroll wheel events.
+/// Uses `kCGSessionEventTap` (1) instead of `kCGHIDEventTap` (0) so HID-level scroll
+/// smoothers/interceptors (`Mos`, `LinearMouse`, `SmoothScroll`) do not intercept and
+/// swallow already-quantized remote scroll events.
+const fn macos_scroll_wheel_event_tap() -> u32 {
+    K_CG_SESSION_EVENT_TAP
+}
+
+/// Computes a non-zero signed line delta for `kCGScrollWheelEventDeltaAxis1/2` when posting
+/// non-continuous (`is_continuous == false`) scroll events:
+/// - `K_CG_SCROLL_UNIT_LINE`: `raw_delta` is already expressed in lines.
+/// - `K_CG_SCROLL_UNIT_PIXEL`: CoreGraphics truncates `raw_delta / 10` toward zero, which turns
+///   micro-deltas (`|raw_delta| < 10`, e.g. Mos/SmoothScroll or small unphased deltas) into `0`.
+///   Round `raw_delta / 10.0` and clamp any non-zero input to at least `±1`.
+fn compute_macos_discrete_scroll_line_delta(unit: u32, raw_delta: i32) -> i64 {
+    if raw_delta == 0 {
+        return 0;
+    }
+    if unit == K_CG_SCROLL_UNIT_LINE {
+        return i64::from(raw_delta);
+    }
+    let lines = (f64::from(raw_delta) / 10.0).round() as i64;
+    if lines != 0 {
+        lines
+    } else if raw_delta > 0 {
+        1
+    } else {
+        -1
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4127,6 +6041,21 @@ pub fn dispatch_input(
                 "macOS Accessibility permission not granted (AXIsProcessTrusted=false); remote mouse/keyboard events will be ignored by macOS until granted",
             );
         }
+        let should_reject = !matches!(
+            packet,
+            KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0,
+                ..
+            } | KrpInputPacket::ReleaseAll
+                | KrpInputPacket::TargetBind { .. }
+        );
+        if should_reject {
+            return Err(
+                "macOS Accessibility permission not granted — please re-authorize KuKu Remote in System Settings -> Privacy & Security -> Accessibility"
+                    .to_owned(),
+            );
+        }
     }
     match packet {
         KrpInputPacket::PointerMouse {
@@ -4282,6 +6211,24 @@ pub fn dispatch_input(
                         rel_delta,
                         cg_flags,
                     );
+                } else if (cur & 0x08) != 0 {
+                    post_mouse_event_with_flags(
+                        K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                        pt,
+                        K_CG_MOUSE_BUTTON_X1,
+                        None,
+                        rel_delta,
+                        cg_flags,
+                    );
+                } else if (cur & 0x10) != 0 {
+                    post_mouse_event_with_flags(
+                        K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                        pt,
+                        K_CG_MOUSE_BUTTON_X2,
+                        None,
+                        rel_delta,
+                        cg_flags,
+                    );
                 } else {
                     post_mouse_event_with_flags(
                         K_CG_EVENT_MOUSE_MOVED,
@@ -4363,17 +6310,37 @@ pub fn dispatch_input(
                                 K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
                                 params.fixed_dx,
                             );
-                        } else if params.unit == K_CG_SCROLL_UNIT_PIXEL {
-                            CGEventSetDoubleValueField(
-                                ev,
-                                K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
-                                params.fixed_dy,
-                            );
-                            CGEventSetDoubleValueField(
-                                ev,
-                                K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
-                                params.fixed_dx,
-                            );
+                        } else {
+                            if params.unit == K_CG_SCROLL_UNIT_PIXEL {
+                                CGEventSetDoubleValueField(
+                                    ev,
+                                    K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
+                                    params.fixed_dy,
+                                );
+                                CGEventSetDoubleValueField(
+                                    ev,
+                                    K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
+                                    params.fixed_dx,
+                                );
+                            }
+                            let line_dy =
+                                compute_macos_discrete_scroll_line_delta(params.unit, params.wy);
+                            let line_dx =
+                                compute_macos_discrete_scroll_line_delta(params.unit, params.wx);
+                            if line_dy != 0 {
+                                CGEventSetIntegerValueField(
+                                    ev,
+                                    K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
+                                    line_dy,
+                                );
+                            }
+                            if line_dx != 0 {
+                                CGEventSetIntegerValueField(
+                                    ev,
+                                    K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
+                                    line_dx,
+                                );
+                            }
                         }
                         if cg_scroll_phase != 0 {
                             CGEventSetIntegerValueField(
@@ -4390,7 +6357,7 @@ pub fn dispatch_input(
                             );
                         }
                         CGEventSetFlags(ev, flags);
-                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CGEventPost(macos_scroll_wheel_event_tap(), ev);
                         CFRelease(ev.cast());
                     }
                 }
@@ -4785,6 +6752,9 @@ pub fn get_clipboard() -> Result<String, String> {
             }
             Err(_) => String::from_utf8_lossy(&buf).into_owned(),
         };
+        if super::looks_like_binary_png_text(&text) {
+            return Ok(String::new());
+        }
         return Ok(text);
     }
     let status = child
@@ -4793,7 +6763,11 @@ pub fn get_clipboard() -> Result<String, String> {
     if !status.success() {
         return Err(format!("pbpaste exited with status {status}"));
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if super::looks_like_binary_png_text(&text) {
+        return Ok(String::new());
+    }
+    Ok(text)
 }
 
 #[cfg_attr(test, allow(unreachable_code))]
@@ -4975,7 +6949,7 @@ pub fn read_local_clipboard_bundle_ex(
             image_sha256: None,
         });
     }
-    if !parsed.text.is_empty() {
+    if !parsed.text.is_empty() && !super::looks_like_binary_png_text(&parsed.text) {
         return Ok(super::LocalClipboardBundle {
             kind: "text".into(),
             text: parsed.text,
@@ -4988,10 +6962,19 @@ pub fn read_local_clipboard_bundle_ex(
         });
     }
     if !parsed.image_png_base64.is_empty()
-        && parsed.image_png_base64.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN
-        && let Some(png_bytes) = kuku_remote::base64_decode(&parsed.image_png_base64)
+        && parsed.image_png_base64.len() <= 24 * 1024 * 1024
+        && let Some(raw_png_bytes) = kuku_remote::base64_decode(&parsed.image_png_base64)
+        && let Some(png_bytes) = super::fit_clipboard_png_bytes(raw_png_bytes)
         && super::is_valid_png_bytes(&png_bytes)
     {
+        let image_png_base64 =
+            if parsed.image_png_base64.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN
+                && png_bytes.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES
+            {
+                parsed.image_png_base64
+            } else {
+                kuku_remote::base64_encode(&png_bytes)
+            };
         return Ok(super::LocalClipboardBundle {
             kind: "image".into(),
             text: String::new(),
@@ -4999,7 +6982,7 @@ pub fn read_local_clipboard_bundle_ex(
             seq: parsed.seq,
             updated_at_ms,
             age_ms,
-            image_png_base64: Some(parsed.image_png_base64),
+            image_png_base64: Some(image_png_base64),
             image_sha256: Some(super::sha256_hex_bytes(&png_bytes)),
         });
     }
@@ -5712,6 +7695,64 @@ mod macos_host_tests {
     }
 
     #[test]
+    fn macos_scroll_uses_session_tap_and_nonzero_discrete_line_deltas() {
+        // Remote scroll events must target kCGSessionEventTap (1) to bypass HID-level smoothers
+        // like Mos / LinearMouse / SmoothScroll that otherwise swallow synthetic wheel events.
+        assert_eq!(macos_scroll_wheel_event_tap(), K_CG_SESSION_EVENT_TAP);
+        assert_eq!(macos_scroll_wheel_event_tap(), 1);
+
+        // Zero stays zero.
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, 0),
+            0
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_LINE, 0),
+            0
+        );
+
+        // Mos/SmoothScroll micro-deltas (`|wy| < 10` in pixel units) must never collapse to 0.
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, -1),
+            -1
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, -5),
+            -1
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, -9),
+            -1
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, 1),
+            1
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, 4),
+            1
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, -37),
+            -4
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, 25),
+            3
+        );
+
+        // Line-unit deltas pass through unchanged.
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_LINE, -3),
+            -3
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_LINE, 2),
+            2
+        );
+    }
+
+    #[test]
     fn macos_cursor_shape_query_and_scroll_dispatch_succeed_cleanly() {
         let sync = current_cursor_shape();
         if sync.shape == CursorShapeKind::Hidden {
@@ -5725,6 +7766,8 @@ mod macos_host_tests {
             name: "Display 1".into(),
             width: 1920,
             height: 1200,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 120,
@@ -5854,6 +7897,8 @@ mod macos_host_tests {
             name: "Display 2 (Left-Top)".into(),
             width: 2560,
             height: 1440,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: -2560,
             origin_y: -1440,
             refresh_rate: 120,
@@ -6241,6 +8286,8 @@ mod macos_host_tests {
             name: "Main".into(),
             width: 1920,
             height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 60,
@@ -6371,6 +8418,326 @@ mod macos_host_tests {
     }
 
     #[test]
+    fn macos_headless_fallback_detection_distinguishes_monitor_off_from_real_displays() {
+        let real_ext = MacDisplayHealthProbe {
+            display_id: 2,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: 0x4d79,
+            screen_mm_w: 602,
+            screen_mm_h: 330,
+            cur_width: 2560,
+            cur_height: 1440,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 15,
+        };
+        assert!(!is_macos_synthetic_headless_fallback(real_ext));
+        assert!(!should_spawn_macos_headless_display(&[real_ext], false));
+
+        // Built-in MacBook display even with 1 mode is never treated as a synthetic headless fallback.
+        let builtin_single = MacDisplayHealthProbe {
+            display_id: 1,
+            is_kuku_virtual: false,
+            is_builtin: true,
+            is_asleep: false,
+            vendor_id: K_MAC_VENDOR_APPLE,
+            screen_mm_w: 300,
+            screen_mm_h: 200,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 1,
+        };
+        assert!(!is_macos_synthetic_headless_fallback(builtin_single));
+        assert!(!should_spawn_macos_headless_display(
+            &[builtin_single],
+            false
+        ));
+
+        // KuKu virtual display even with 1 mode is never a fallback and prevents duplicate spawning.
+        let kuku_virt = MacDisplayHealthProbe {
+            display_id: 99,
+            is_kuku_virtual: true,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: 0x4b55,
+            screen_mm_w: 600,
+            screen_mm_h: 338,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 1,
+        };
+        assert!(!is_macos_synthetic_headless_fallback(kuku_virt));
+        assert!(!should_spawn_macos_headless_display(&[kuku_virt], true));
+
+        // Apple Silicon headless 1920x1080 single-mode fallback (unknown vendor or cached vendor).
+        let fallback_unkn = MacDisplayHealthProbe {
+            display_id: 3,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: K_MAC_VENDOR_UNKNOWN,
+            screen_mm_w: 0,
+            screen_mm_h: 0,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 1,
+        };
+        let fallback_cached_vendor = MacDisplayHealthProbe {
+            vendor_id: 0x4d79,
+            screen_mm_w: 600,
+            screen_mm_h: 338,
+            ..fallback_unkn
+        };
+        assert!(is_macos_synthetic_headless_fallback(fallback_unkn));
+        assert!(is_macos_synthetic_headless_fallback(fallback_cached_vendor));
+        assert!(should_spawn_macos_headless_display(&[fallback_unkn], false));
+        assert!(should_spawn_macos_headless_display(
+            &[fallback_cached_vendor],
+            false
+        ));
+
+        // Powered-off monitor with zero usable modes.
+        let zero_modes = MacDisplayHealthProbe {
+            display_id: 4,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: 0x4d79,
+            screen_mm_w: 602,
+            screen_mm_h: 330,
+            cur_width: 2560,
+            cur_height: 1440,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 0,
+        };
+        assert!(is_macos_synthetic_headless_fallback(zero_modes));
+        assert!(should_spawn_macos_headless_display(&[zero_modes], false));
+
+        // Asleep multi-mode physical monitor or asleep BetterDisplay virtual display: wake first
+        // before spawning a duplicate headless display, unlike dead synthetic headless fallback.
+        let asleep_real = MacDisplayHealthProbe {
+            is_asleep: true,
+            ..real_ext
+        };
+        let asleep_fallback = MacDisplayHealthProbe {
+            is_asleep: true,
+            ..fallback_unkn
+        };
+        assert!(!is_macos_synthetic_headless_fallback(asleep_real));
+        assert!(should_wake_before_headless_fallback(asleep_real));
+        assert!(!should_wake_before_headless_fallback(real_ext));
+        assert!(!should_wake_before_headless_fallback(fallback_unkn));
+        assert!(!should_wake_before_headless_fallback(asleep_fallback));
+        assert!(!should_wake_before_headless_fallback(kuku_virt));
+        assert!(!should_wake_before_headless_fallback(builtin_single));
+        assert!(!should_spawn_macos_headless_display(&[asleep_real], false));
+        assert!(should_spawn_macos_headless_display(&[asleep_real], true));
+        assert!(should_spawn_macos_headless_display(&[], false));
+    }
+
+    #[test]
+    fn macos_headless_takeover_filter_hides_dead_fallback_but_keeps_real_awake_monitor() {
+        let fallback_1920 = MacDisplayHealthProbe {
+            display_id: 3,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: K_MAC_VENDOR_UNKNOWN,
+            screen_mm_w: 0,
+            screen_mm_h: 0,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 1,
+        };
+        let real_awake_2k = MacDisplayHealthProbe {
+            display_id: 2,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: 0x4d79,
+            screen_mm_w: 602,
+            screen_mm_h: 330,
+            cur_width: 2560,
+            cur_height: 1440,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 15,
+        };
+        let auto_headless = MacDisplayHealthProbe {
+            display_id: 99,
+            is_kuku_virtual: true,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: 0x4b55,
+            screen_mm_w: 600,
+            screen_mm_h: 338,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 8,
+        };
+
+        assert_eq!(
+            filter_displays_during_headless_takeover(&[fallback_1920, auto_headless], 99),
+            vec![99]
+        );
+        assert_eq!(
+            filter_displays_during_headless_takeover(&[real_awake_2k, auto_headless], 99),
+            vec![2, 99]
+        );
+        assert_eq!(
+            filter_displays_during_headless_takeover(&[fallback_1920], 0),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn macos_auto_headless_reclaims_on_physical_return_and_skips_idle_spawn() {
+        let kuku_virt = MacDisplayHealthProbe {
+            display_id: 116,
+            is_kuku_virtual: true,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: 0x4b55,
+            screen_mm_w: 600,
+            screen_mm_h: 338,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 8,
+        };
+        let fallback_unkn = MacDisplayHealthProbe {
+            display_id: 115,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: K_MAC_VENDOR_UNKNOWN,
+            screen_mm_w: 0,
+            screen_mm_h: 0,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 1,
+        };
+        let real_asleep = MacDisplayHealthProbe {
+            display_id: 2,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: true,
+            vendor_id: 0x4d79,
+            screen_mm_w: 602,
+            screen_mm_h: 330,
+            cur_width: 2560,
+            cur_height: 1440,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 112,
+        };
+        let real_awake = MacDisplayHealthProbe {
+            is_asleep: false,
+            ..real_asleep
+        };
+
+        assert!(!should_reclaim_macos_auto_headless_display(
+            &[real_awake, kuku_virt],
+            0
+        ));
+        assert!(!should_reclaim_macos_auto_headless_display(
+            &[kuku_virt, fallback_unkn],
+            116
+        ));
+        assert!(!should_reclaim_macos_auto_headless_display(
+            &[kuku_virt, real_asleep],
+            116
+        ));
+        assert!(should_reclaim_macos_auto_headless_display(
+            &[real_awake, kuku_virt],
+            116
+        ));
+
+        // Idle monitor-off on a Mac that previously had a real physical monitor must NOT churn
+        // virtual displays with no controller attached; headless Macs and active sessions still spawn.
+        assert!(should_skip_idle_headless_spawn_on_mac(true, false, false));
+        assert!(!should_skip_idle_headless_spawn_on_mac(false, false, false));
+        assert!(!should_skip_idle_headless_spawn_on_mac(true, true, false));
+        assert!(!should_skip_idle_headless_spawn_on_mac(true, false, true));
+    }
+
+    #[test]
+    fn macos_physical_mode_selection_preserves_current_refresh_and_default_flag() {
+        let modes = [
+            MacDisplayModeSpec {
+                width: 1920,
+                height: 1080,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                refresh_rate_milli: 165_000,
+                io_flags: 0x0000_0003,
+            },
+            MacDisplayModeSpec {
+                width: 1920,
+                height: 1080,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                refresh_rate_milli: 120_000,
+                io_flags: 0x0000_0003,
+            },
+            MacDisplayModeSpec {
+                width: 1920,
+                height: 1080,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                refresh_rate_milli: 120_000,
+                io_flags: 0x0000_0003 | K_DISPLAY_MODE_DEFAULT_FLAG,
+            },
+        ];
+        assert_eq!(
+            select_best_target_mode_index_preserving_refresh(
+                1920,
+                1080,
+                Some(false),
+                Some(120_000),
+                &modes
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            select_best_target_mode_index_preserving_refresh(
+                1920,
+                1080,
+                Some(false),
+                Some(165_000),
+                &modes
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn macos_virtual_display_preset_merge_exposes_full_catalog_within_max_bounds() {
+        let mut caps_4k = std::collections::HashMap::new();
+        caps_4k.insert((1920, 1080), (false, true));
+        merge_virtual_display_preset_modes(&mut caps_4k, 3840, 2160);
+        assert_eq!(caps_4k.get(&(3840, 2160)), Some(&(false, true)));
+        assert_eq!(caps_4k.get(&(2560, 1440)), Some(&(false, true)));
+        assert_eq!(caps_4k.get(&(1920, 1080)), Some(&(true, true)));
+        assert_eq!(caps_4k.get(&(1600, 900)), Some(&(true, true)));
+        assert_eq!(caps_4k.get(&(1440, 900)), Some(&(true, true)));
+        assert_eq!(caps_4k.get(&(1280, 720)), Some(&(true, true)));
+
+        let mut caps_2k = std::collections::HashMap::new();
+        caps_2k.insert((1920, 1080), (false, true));
+        merge_virtual_display_preset_modes(&mut caps_2k, 2560, 1440);
+        assert!(!caps_2k.contains_key(&(3840, 2160)));
+        assert!(!caps_2k.contains_key(&(2560, 1600)));
+        assert_eq!(caps_2k.get(&(2560, 1440)), Some(&(false, true)));
+        assert_eq!(caps_2k.get(&(1280, 720)), Some(&(true, true)));
+    }
+
+    #[test]
     fn macos_audio_planar_f32_sbuf_pushes_frame_without_early_drop() {
         let mut pushed = 0u32;
         let mut drops = 0u32;
@@ -6444,5 +8811,372 @@ mod macos_host_tests {
         for h in handles {
             h.join().expect("clipboard worker thread panicked");
         }
+    }
+
+    #[test]
+    fn resolve_macos_monitor_pixel_dims_handles_hidpi_1x_fallback_and_clamp() {
+        let mode = |w: u32, h: u32, pw: u32, ph: u32| {
+            Some(MacDisplayModeSpec {
+                width: w,
+                height: h,
+                pixel_width: pw,
+                pixel_height: ph,
+                refresh_rate_milli: 60_000,
+                io_flags: 0,
+            })
+        };
+
+        // 4K Retina (1920x1080 logical -> 3840x2160 pixel)
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1920, 1080, mode(1920, 1080, 3840, 2160)),
+            (3840, 2160)
+        );
+        // MBP 14" (1512x982 logical -> 3024x1964 pixel)
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1512, 982, mode(1512, 982, 3024, 1964)),
+            (3024, 1964)
+        );
+        // 1x non-HiDPI (1920x1080 -> 1920x1080)
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1920, 1080, mode(1920, 1080, 1920, 1080)),
+            (1920, 1080)
+        );
+        // None fallback -> logical dims
+        assert_eq!(resolve_macos_monitor_pixel_dims(1920, 1080, None), (1920, 1080));
+        // Smaller than logical fallback -> logical dims
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1920, 1080, mode(1920, 1080, 1280, 720)),
+            (1920, 1080)
+        );
+        // Out-of-range clamp (> 16_384) -> logical dims
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1920, 1080, mode(1920, 1080, 16_385, 2160)),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1920, 1080, mode(1920, 1080, 3840, 16_385)),
+            (1920, 1080)
+        );
+        // 90°-rotated 4K Retina (logical=1080x1920, mode=1920x1080, px=3840x2160 -> 2160x3840)
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1080, 1920, mode(1920, 1080, 3840, 2160)),
+            (2160, 3840)
+        );
+        // 90°-rotated ultrawide (logical=1080x2560, mode=2560x1080, px=5120x2160 -> 2160x5120)
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1080, 2560, mode(2560, 1080, 5120, 2160)),
+            (2160, 5120)
+        );
+    }
+
+    #[test]
+    fn hash_monitor_topology_detects_hidpi_change_while_virtual_bounds_stay_logical() {
+        let m1_1x = DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "Display 1 (Primary)".into(),
+            width: 1920,
+            height: 1080,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: false,
+            native_id: 1,
+        };
+        let m1_2x = DesktopMonitorInfo {
+            pixel_width: 3840,
+            pixel_height: 2160,
+            ..m1_1x.clone()
+        };
+        let m2 = DesktopMonitorInfo {
+            id: "display-1".into(),
+            name: "Display 2".into(),
+            width: 1440,
+            height: 900,
+            pixel_width: 2880,
+            pixel_height: 1800,
+            origin_x: 1920,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: false,
+            is_virtual: false,
+            native_id: 2,
+        };
+
+        assert_ne!(
+            super::hash_monitor_topology(std::slice::from_ref(&m1_1x)),
+            super::hash_monitor_topology(std::slice::from_ref(&m1_2x))
+        );
+        assert_eq!(m1_1x.effective_pixel_resolution(), (1920, 1080));
+        assert_eq!(m1_2x.effective_pixel_resolution(), (3840, 2160));
+
+        let bounds = super::compute_virtual_desktop_bounds(&[m1_2x, m2])
+            .expect("2 monitors produce virtual bounds");
+        assert_eq!((bounds.width, bounds.height), (3360, 1080));
+        assert_eq!((bounds.pixel_width, bounds.pixel_height), (0, 0));
+    }
+
+    #[test]
+    fn monitor_topology_epoch_never_deadlocks_under_ab_ba_lock_order() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let cache = Arc::new(Mutex::new(None));
+        let inv_gen = Arc::new(AtomicU64::new(1));
+        let secondary = Arc::new(Mutex::new(10u64));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let cache_a = Arc::clone(&cache);
+        let inv_a = Arc::clone(&inv_gen);
+        let sec_a = Arc::clone(&secondary);
+        let done_a = Arc::clone(&done);
+        let th_a = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let _ = monitor_topology_epoch_with(
+                    &cache_a,
+                    &inv_a,
+                    Duration::from_millis(1),
+                    || *sec_a.lock().unwrap(),
+                );
+                std::thread::yield_now();
+            }
+            done_a.store(true, Ordering::Release);
+        });
+
+        let inv_b = Arc::clone(&inv_gen);
+        let sec_b = Arc::clone(&secondary);
+        let th_b = std::thread::spawn(move || {
+            for i in 1..=200u64 {
+                let mut g = sec_b.lock().unwrap();
+                *g = 10 + i;
+                inv_b.fetch_add(1, Ordering::AcqRel);
+                drop(g);
+                std::thread::yield_now();
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !done.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        th_a.join().expect("thread A should not panic or deadlock");
+        th_b.join().expect("thread B should not panic or deadlock");
+        assert!(done.load(Ordering::Acquire), "thread A must complete without deadlocking");
+
+        let final_epoch = monitor_topology_epoch_with(
+            &cache,
+            &inv_gen,
+            Duration::from_secs(60),
+            || *secondary.lock().unwrap(),
+        );
+        assert_eq!(final_epoch, 210);
+    }
+
+    #[test]
+    fn monitor_topology_epoch_preserves_invalidation_during_compute() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        let cache = Mutex::new(None);
+        let inv_gen = AtomicU64::new(1);
+        let calls = AtomicU64::new(0);
+
+        let first = monitor_topology_epoch_with(&cache, &inv_gen, Duration::from_secs(60), || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            // Simulate a concurrent display reconfig invalidation while compute_sig runs.
+            inv_gen.fetch_add(1, Ordering::AcqRel);
+            100
+        });
+        assert_eq!(first, 100);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Next call must notice invalidation_gen mismatch and recompute instead of serving 100.
+        let second = monitor_topology_epoch_with(&cache, &inv_gen, Duration::from_secs(60), || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            200
+        });
+        assert_eq!(second, 200);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Subsequent call within TTL and same invalidation_gen hits cache.
+        let third = monitor_topology_epoch_with(&cache, &inv_gen, Duration::from_secs(60), || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            300
+        });
+        assert_eq!(third, 200);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn mac_capture_start_state_coalesces_serializes_stop_start_and_cancels_stale_generations() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let req_d1 = MacCaptureStartRequest {
+            target: MacCaptureTargetKey::SingleDisplay(1),
+            fps: 60,
+            force_resync: false,
+        };
+        let req_d2 = MacCaptureStartRequest {
+            target: MacCaptureTargetKey::SingleDisplay(2),
+            fps: 60,
+            force_resync: false,
+        };
+        let req_d1_resync = MacCaptureStartRequest {
+            target: MacCaptureTargetKey::SingleDisplay(1),
+            fps: 60,
+            force_resync: true,
+        };
+
+        // 1. Rapid stop -> start(d1) -> start(d2) -> stop before worker picks up work:
+        //    Only a single Stop runs; neither d1 nor d2 starts.
+        let mut st = MacCaptureStartState::default();
+        assert_eq!(st.request_stop(), MacCaptureEnqueueOutcome::SpawnWorker);
+        assert_eq!(
+            st.request_start(req_d1, t0),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        assert_eq!(
+            st.request_start(req_d2, t0),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        assert_eq!(
+            st.request_stop(),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        assert_eq!(st.take_next_work(), Some(MacCaptureWorkItem::Stop));
+        assert_eq!(st.take_next_work(), None);
+        assert!(!st.in_flight);
+
+        // 2. Strict FIFO: stop -> start(d1) -> start(d1) (coalesced) -> start(d2) (supersedes d1):
+        //    Worker executes Stop first, then ONLY Start(d2).
+        assert_eq!(st.request_stop(), MacCaptureEnqueueOutcome::SpawnWorker);
+        assert_eq!(st.take_next_work(), Some(MacCaptureWorkItem::Stop));
+        // Duplicate stop while Stop is already running with no pending start coalesces.
+        assert_eq!(st.request_stop(), MacCaptureEnqueueOutcome::Coalesced);
+        assert_eq!(
+            st.request_start(req_d1, t0),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        assert_eq!(
+            st.request_start(req_d1, t0),
+            MacCaptureEnqueueOutcome::Coalesced
+        );
+        assert_eq!(
+            st.request_start(req_d2, t0),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        let gen_d2 = match st.take_next_work() {
+            Some(MacCaptureWorkItem::Start { generation, req }) => {
+                assert_eq!(req, req_d2);
+                generation
+            }
+            other => panic!("expected Start(d2), got {other:?}"),
+        };
+        assert!(st.is_generation_current(gen_d2));
+
+        // Polling the same in-flight start coalesces without bumping generation.
+        assert_eq!(
+            st.request_start(req_d2, t0),
+            MacCaptureEnqueueOutcome::Coalesced
+        );
+        assert!(st.is_generation_current(gen_d2));
+
+        // 3. Disconnect while Start(d2) is in flight invalidates gen_d2 and queues Stop;
+        //    reconnecting to d2 right away queues Start(d2) strictly AFTER that Stop.
+        assert_eq!(
+            st.request_stop(),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        assert!(!st.is_generation_current(gen_d2));
+        // A stale failure from gen_d2 must NOT poison retry cooldown after stop().
+        st.finish_start_err(gen_d2, req_d2.target, "cancelled".into(), t0);
+        assert!(st.last_error.is_none());
+
+        assert_eq!(
+            st.request_start(req_d2, t0),
+            MacCaptureEnqueueOutcome::QueuedOnRunningWorker
+        );
+        assert_eq!(st.take_next_work(), Some(MacCaptureWorkItem::Stop));
+        let gen_d2_reconnected = match st.take_next_work() {
+            Some(MacCaptureWorkItem::Start { generation, req }) => {
+                assert_eq!(req, req_d2);
+                assert_ne!(generation, gen_d2);
+                generation
+            }
+            other => panic!("expected reconnected Start(d2), got {other:?}"),
+        };
+        st.finish_start_ok(gen_d2_reconnected);
+        assert_eq!(st.take_next_work(), None);
+        assert!(!st.in_flight);
+
+        // 4. Transient failure enforces 1.5s retry cooldown on the same target,
+        //    allows immediate switch to another target or force_resync, and clears after cooldown
+        //    or stop().
+        assert_eq!(
+            st.request_start(req_d1, t0),
+            MacCaptureEnqueueOutcome::SpawnWorker
+        );
+        let gen_fail = match st.take_next_work() {
+            Some(MacCaptureWorkItem::Start { generation, .. }) => generation,
+            other => panic!("expected Start(d1), got {other:?}"),
+        };
+        st.finish_start_err(gen_fail, req_d1.target, "rc=-2".into(), t0);
+        assert_eq!(st.take_next_work(), None);
+        assert_eq!(st.last_error.as_deref(), Some("rc=-2"));
+
+        assert_eq!(
+            st.request_start(req_d1, t0 + Duration::from_millis(500)),
+            MacCaptureEnqueueOutcome::CooldownSuppressed
+        );
+        assert!(!st.in_flight);
+
+        // Explicit force_resync bypasses cooldown.
+        assert_eq!(
+            st.request_start(req_d1_resync, t0 + Duration::from_millis(500)),
+            MacCaptureEnqueueOutcome::SpawnWorker
+        );
+        let gen_resync = match st.take_next_work() {
+            Some(MacCaptureWorkItem::Start { generation, req }) => {
+                assert!(req.force_resync);
+                generation
+            }
+            other => panic!("expected Start(d1_resync), got {other:?}"),
+        };
+        st.finish_start_err(
+            gen_resync,
+            req_d1.target,
+            "rc=-5".into(),
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(st.take_next_work(), None);
+
+        // Switching to a different display bypasses d1's cooldown immediately.
+        assert_eq!(
+            st.request_start(req_d2, t0 + Duration::from_millis(700)),
+            MacCaptureEnqueueOutcome::SpawnWorker
+        );
+        let gen_d2_ok = match st.take_next_work() {
+            Some(MacCaptureWorkItem::Start { generation, .. }) => generation,
+            other => panic!("expected Start(d2), got {other:?}"),
+        };
+        st.finish_start_ok(gen_d2_ok);
+        assert_eq!(st.take_next_work(), None);
+        assert!(st.last_error.is_none());
+
+        // After full cooldown expires, d1 retries cleanly.
+        assert_eq!(
+            st.request_start(req_d1, t0 + Duration::from_millis(2_100)),
+            MacCaptureEnqueueOutcome::SpawnWorker
+        );
+        assert!(matches!(
+            st.take_next_work(),
+            Some(MacCaptureWorkItem::Start { req, .. }) if req == req_d1
+        ));
+        assert_eq!(st.take_next_work(), None);
     }
 }

@@ -703,17 +703,21 @@ export async function demoInvoke<T>(
   cmd: string,
   args: Record<string, unknown> = {}
 ): Promise<T> {
-  switch (cmd) {
-    case "get_hot_ui_boot_descriptor":
-      return {
-        active: false,
-        version: DEMO_APP_VERSION,
-        nativeVersion: DEMO_APP_VERSION,
-        baseUrl: "",
-        entryJs: "",
-        cssFiles: [],
-      } as unknown as T;
+  if (
+    !(typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) &&
+    cmd === "get_hot_ui_boot_descriptor"
+  ) {
+    return {
+      active: false,
+      version: DEMO_APP_VERSION,
+      nativeVersion: DEMO_APP_VERSION,
+      baseUrl: "",
+      entryJs: "",
+      cssFiles: [],
+    } as unknown as T;
+  }
 
+  switch (cmd) {
     case "confirm_hot_ui_healthy":
     case "report_hot_ui_boot_failure":
     case "confirm_app_boot_healthy":
@@ -1165,7 +1169,11 @@ export async function demoInvoke<T>(
     }
 
     case "get_relay_sync_passphrase":
+    case "get_session_prefs_sync_passphrase":
       return null as unknown as T;
+
+    case "set_session_prefs_sync_passphrase":
+      return undefined as unknown as T;
 
     case "list_self_hosted_relays":
       return [...selfHostedRelaysState] as unknown as T;
@@ -1331,6 +1339,10 @@ export async function demoInvoke<T>(
         changelog: null,
         detail: "Up to date",
       } as unknown as T;
+
+    case "export_remote_host_diagnostic_logs_zip":
+    case "fetch_remote_host_diagnostic_log_summary":
+      throw new Error("remote_diag_export_unsupported");
 
     case "fetch_official_announcements":
       return demoAnnouncements() as unknown as T;

@@ -1,5 +1,6 @@
 //! Controlled Host (`本机被控`) & Security Management view for `kuku-remote-lite`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use cpui::{IconName, Ui};
@@ -8,6 +9,16 @@ use kuku_remote_backend::ops;
 use crate::state::{short_id, LiteAppState, LiteMsg};
 #[cfg(feature = "cloud")]
 use crate::state::localize_lite_error;
+
+static PENDING_RESUME_HOSTING_AFTER_PERM: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn mark_pending_resume_hosting_after_perm() {
+    PENDING_RESUME_HOSTING_AFTER_PERM.store(true, Ordering::Release);
+}
+
+pub(crate) fn take_pending_resume_hosting_after_perm() -> bool {
+    PENDING_RESUME_HOSTING_AFTER_PERM.swap(false, Ordering::AcqRel)
+}
 
 pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
@@ -44,20 +55,52 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         if let Some(ref perm) = state.permissions {
             let needs_screen = !perm.screen_capture_granted;
             let needs_input = !perm.input_control_granted;
-            let needs_admin = cfg!(target_os = "windows") && !perm.is_elevated;
+            let needs_admin =
+                cfg!(target_os = "windows") && !perm.is_elevated && !perm.service_bridge_ready;
             let is_linux_wayland =
                 perm.platform == "linux" && perm.session_type.as_deref() == Some("wayland");
+            let wayland_missing_restore_token = is_linux_wayland
+                && perm.portal_session_active == Some(true)
+                && perm.wayland_restore_token_saved == Some(false);
             let linux_prelogin_snap = state.linux_prelogin.clone();
-            if needs_screen || needs_input || needs_admin {
+            if needs_screen || needs_input || needs_admin || wayland_missing_restore_token {
                 ui.card().w_fill().children(|ui| {
                     ui.column().w_fill().gap(8).children(|ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.icon(IconName::Warning).size(18).text_color(theme.warning);
-                            ui.heading(lang.pick(
-                                "系统权限或提权未就绪（可能无法点击/操作本机）",
-                                "OS Permissions or Elevation Required",
-                            ));
+                            if !needs_screen && !needs_input && !needs_admin && wayland_missing_restore_token {
+                                ui.heading(lang.pick(
+                                    "Wayland 未签发持久化 RestoreToken（建议安装 Root 守护服务）",
+                                    "Wayland RestoreToken Not Persisted (Root Service Recommended)",
+                                ));
+                            } else {
+                                ui.heading(lang.pick(
+                                    "系统权限或提权未就绪（可能无法点击/操作本机）",
+                                    "OS Permissions or Elevation Required",
+                                ));
+                            }
                         });
+                        let can_show_install_root_btn = perm.platform == "linux"
+                            && linux_prelogin_snap.as_ref().is_some_and(|ls| {
+                                ls.supported
+                                    && (!ls.service_installed || !ls.service_running)
+                                    && !ls.is_appimage
+                            });
+                        if wayland_missing_restore_token && !needs_screen && !needs_input {
+                            ui.text(if can_show_install_root_btn {
+                                lang.pick(
+                                    "当前 Wayland 桌面未签发持久化 RestoreToken，重启后将无法自动静默恢复被控。点击下方安装隔离的 Root DRM/KMS 守护服务，即可支持重启自动恢复与锁屏/登录界面被控（UI 保持普通用户权限，仅通过 SO_PEERCRED 本地 IPC 通信）。",
+                                    "This Wayland desktop did not issue a persistent RestoreToken, so hosting cannot silently restore after restart. Install the isolated Root DRM/KMS daemon to enable automatic restart recovery and lockscreen/login-screen hosting (UI stays unprivileged via SO_PEERCRED IPC).",
+                                )
+                            } else {
+                                lang.pick(
+                                    "当前 Wayland 桌面未签发持久化 RestoreToken，重启后将无法自动静默恢复被控。如需重启自动恢复或锁屏被控，请在支持 systemd 的系统中使用 .deb 安装包部署隔离的 Root DRM/KMS 守护服务。",
+                                    "This Wayland desktop did not issue a persistent RestoreToken, so hosting cannot silently restore after restart. Use a .deb installation on a systemd host to deploy the isolated Root DRM/KMS daemon for unattended restart and lockscreen hosting.",
+                                )
+                            })
+                            .text_sm()
+                            .muted();
+                        }
                         if needs_screen || needs_input {
                             if perm.platform == "linux" {
                                 ui.row().gap(6).flex_wrap().children(|ui| {
@@ -90,6 +133,47 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         )
                                     }
                                 }))
+                                .text_sm()
+                                .muted();
+                            } else if perm.platform == "macos" {
+                                ui.text(lang.pick(
+                                    "KuKu Remote Lite (com.kukuvm.remote.lite) 需单独授权系统录屏与辅助功能/输入控制权限，否则远控连接后无法看到画面或无法点击/键盘操作。",
+                                    "KuKu Remote Lite requires separate Screen Recording and Accessibility/Input Control permissions; otherwise remote clicks and keyboard input will be blocked.",
+                                ))
+                                .text_sm()
+                                .muted();
+                                if perm.macos_app_translocated || perm.macos_outside_applications {
+                                    let reason_zh = if perm.macos_app_translocated {
+                                        "检测到应用正从 macOS 随机隔离路径 (App Translocation) 运行"
+                                    } else {
+                                        "检测到应用不在 /Applications 目录中"
+                                    };
+                                    let reason_en = if perm.macos_app_translocated {
+                                        "App is running from a macOS App Translocation path"
+                                    } else {
+                                        "App is running outside /Applications"
+                                    };
+                                    let path_suffix = perm
+                                        .macos_bundle_path
+                                        .as_deref()
+                                        .filter(|s| !s.is_empty())
+                                        .map(|p| format!(" ({p})"))
+                                        .unwrap_or_default();
+                                    ui.text(format!(
+                                        "{}{path_suffix} — {}",
+                                        lang.pick(reason_zh, reason_en),
+                                        lang.pick(
+                                            "请先将 KuKu Remote Lite 移入「应用程序 (/Applications)」并从该位置重新打开，再重新授权。",
+                                            "Move KuKu Remote Lite into /Applications and relaunch from there before granting permissions.",
+                                        )
+                                    ))
+                                    .text_sm()
+                                    .text_color(theme.warning);
+                                }
+                                ui.text(lang.pick(
+                                    "若升级后开关仍显示已勾选但实际无效，请点击「重置旧授权并重新申请」，并在系统设置中重新打开录屏与辅助功能开关后重启应用。",
+                                    "If permissions appear enabled after an update but still fail, click 'Reset TCC & Re-request', re-enable Screen Recording and Accessibility in System Settings, and relaunch.",
+                                ))
                                 .text_sm()
                                 .muted();
                             } else {
@@ -129,26 +213,6 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         )
                                     });
                                 }
-                                if let Some(ref ls) = linux_prelogin_snap
-                                    && ls.supported
-                                    && !ls.service_installed
-                                    && !ls.is_appimage
-                                    && ui
-                                        .button(lang.pick(
-                                            "安装隔离 Root 守护服务（锁屏/无人值守）",
-                                            "Install Isolated Root Service (Lockscreen)",
-                                        ))
-                                        .outline()
-                                        .small()
-                                        .clicked()
-                                {
-                                    let b = Arc::clone(&backend);
-                                    state.spawn_backend(async move {
-                                        LiteMsg::LinuxPrelogin(
-                                            ops::install_linux_prelogin_service(&b).await,
-                                        )
-                                    });
-                                }
                             } else {
                                 if needs_screen
                                     && ui
@@ -183,6 +247,50 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         )
                                     });
                                 }
+                                if perm.platform == "macos"
+                                    && (needs_screen || needs_input)
+                                    && ui
+                                        .button(lang.pick(
+                                            "重置旧授权并重新申请",
+                                            "Reset TCC & Re-request",
+                                        ))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::DesktopPermissions(
+                                            ops::request_desktop_permission(
+                                                "macos_tcc_reset".to_owned(),
+                                                &b,
+                                            )
+                                            .await,
+                                        )
+                                    });
+                                }
+                            }
+                            if perm.platform == "linux"
+                                && (needs_screen || needs_input || wayland_missing_restore_token)
+                                && let Some(ref ls) = linux_prelogin_snap
+                                && ls.supported
+                                && (!ls.service_installed || !ls.service_running)
+                                && !ls.is_appimage
+                                && ui
+                                    .button(lang.pick(
+                                        "安装隔离 Root 守护服务",
+                                        "Install Isolated Root Service",
+                                    ))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                            {
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::LinuxPrelogin(
+                                        ops::install_linux_prelogin_service(&b).await,
+                                    )
+                                });
                             }
                             if needs_admin
                                 && ui
@@ -645,9 +753,29 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .clicked()
                     {
                         let win_needs_admin = cfg!(target_os = "windows")
-                            && state.permissions.as_ref().is_some_and(|p| !p.is_elevated);
+                            && state
+                                .permissions
+                                .as_ref()
+                                .is_some_and(|p| !p.is_elevated && !p.service_bridge_ready);
+                        let linux_wayland_needs_perm = cfg!(target_os = "linux")
+                            && state.permissions.as_ref().is_some_and(|p| {
+                                p.platform == "linux"
+                                    && p.session_type.as_deref() == Some("wayland")
+                                    && (!p.screen_capture_granted || !p.input_control_granted)
+                            });
                         if win_needs_admin {
                             state.win_host_elevate_prompt_open = true;
+                        } else if linux_wayland_needs_perm {
+                            mark_pending_resume_hosting_after_perm();
+                            crate::ui_service::mark_pending_perm_feedback(
+                                crate::ui_service::PermRequestKind::All,
+                            );
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::DesktopPermissions(
+                                    ops::request_desktop_permission("all".to_owned(), &b).await,
+                                )
+                            });
                         } else {
                             let b = Arc::clone(&backend);
                             state.spawn_backend(async move {
@@ -933,6 +1061,18 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         let mut totp_policy_changed = false;
                         if ui
                             .switch(
+                                &mut state.host_totp_require_same_account_toggle,
+                                lang.pick(
+                                    "同账号设备每次连接也需校验验证器",
+                                    "Require TOTP on every same-account connection",
+                                ),
+                            )
+                            .changed()
+                        {
+                            totp_policy_changed = true;
+                        }
+                        if ui
+                            .switch(
                                 &mut state.host_totp_require_trusted_toggle,
                                 lang.pick(
                                     "已信任设备每次连接也需校验验证器",
@@ -958,10 +1098,11 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         if totp_policy_changed {
                             let req_tr = Some(state.host_totp_require_trusted_toggle);
                             let req_pv = Some(state.host_totp_require_piv_toggle);
+                            let req_sa = Some(state.host_totp_require_same_account_toggle);
                             let b = Arc::clone(&backend);
                             state.spawn_backend(async move {
                                 LiteMsg::HostTotpPolicy(ops::set_host_totp_policy(
-                                    None, req_tr, req_pv, &b,
+                                    None, req_tr, req_pv, req_sa, &b,
                                 ))
                             });
                         }
@@ -985,6 +1126,7 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     state.spawn_backend(async move {
                                         LiteMsg::HostTotpPolicy(ops::set_host_totp_policy(
                                             Some(mode),
+                                            None,
                                             None,
                                             None,
                                             &b,
@@ -1213,6 +1355,131 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         let _ = ops::set_host_hybrid_gfx_policy(allow, &backend);
                     }
                 });
+                #[cfg(target_os = "windows")]
+                {
+                    if let Some(rx) = state.win_adapters_rx.as_ref()
+                        && let Ok(list) = rx.try_recv()
+                    {
+                        state.win_video_adapters = list;
+                        state.win_adapters_rx = None;
+                        state.win_adapters_loaded = true;
+                    }
+                    let mut trigger_refresh = !state.win_adapters_loaded && state.win_adapters_rx.is_none();
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                            ui.text(lang.pick(
+                                "Windows 硬件编码后端:",
+                                "Windows Video Encoder Backend:",
+                            ))
+                            .text_sm()
+                            .muted();
+                            for (b_val, zh_lbl, en_lbl) in [
+                                (kuku_remote::win_enc::HostVideoEncoderBackendPref::Auto, "自动", "Auto"),
+                                (kuku_remote::win_enc::HostVideoEncoderBackendPref::Nvenc, "原生 NVENC", "Native NVENC"),
+                                (kuku_remote::win_enc::HostVideoEncoderBackendPref::Mft, "硬件 MFT", "Hardware MFT"),
+                                (kuku_remote::win_enc::HostVideoEncoderBackendPref::Software, "CPU 软编", "Software CPU"),
+                            ] {
+                                let active = state.win_encoder_pref.backend == b_val;
+                                let clicked = if active {
+                                    ui.button(lang.pick(zh_lbl, en_lbl)).primary().small().clicked()
+                                } else {
+                                    ui.button(lang.pick(zh_lbl, en_lbl)).outline().small().clicked()
+                                };
+                                if clicked && !active {
+                                    let mut next = state.win_encoder_pref.clone();
+                                    next.backend = b_val;
+                                    if let Ok(saved) = ops::set_host_video_encoder_preference(next, &backend) {
+                                        state.win_encoder_pref = saved;
+                                    }
+                                }
+                            }
+                            if ui
+                                .button(lang.pick("刷新显卡", "Refresh GPUs"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                trigger_refresh = true;
+                            }
+                        });
+                        if state.win_encoder_pref.backend != kuku_remote::win_enc::HostVideoEncoderBackendPref::Software {
+                            ui.row().w_fill().gap(6).items_center().flex_wrap().children(|ui| {
+                                ui.text(lang.pick("编码显卡适配器:", "Encoder GPU:"))
+                                    .text_sm()
+                                    .muted();
+                                let auto_active = state.win_encoder_pref.adapter_key.is_none();
+                                let auto_clicked = if auto_active {
+                                    ui.button(lang.pick("自动选择", "Auto")).primary().small().clicked()
+                                } else {
+                                    ui.button(lang.pick("自动选择", "Auto")).outline().small().clicked()
+                                };
+                                if auto_clicked && !auto_active {
+                                    let mut next = state.win_encoder_pref.clone();
+                                    next.adapter_key = None;
+                                    if let Ok(saved) = ops::set_host_video_encoder_preference(next, &backend) {
+                                        state.win_encoder_pref = saved;
+                                    }
+                                }
+                                for ad in state.win_video_adapters.clone() {
+                                    let active = state
+                                        .win_encoder_pref
+                                        .adapter_key
+                                        .as_deref()
+                                        .is_some_and(|k| k.eq_ignore_ascii_case(&ad.adapter_key));
+                                    let disp = if ad.has_display_output {
+                                        lang.pick("主显/VDD", "Display/VDD")
+                                    } else {
+                                        lang.pick("无显示输出", "Headless")
+                                    };
+                                    let tag = if !ad.nvenc_codecs.is_empty() {
+                                        " · NVENC"
+                                    } else {
+                                        ""
+                                    };
+                                    let lbl = format!("{} ({disp}{tag})", ad.friendly_name);
+                                    let clicked = if active {
+                                        ui.button(&lbl).primary().small().clicked()
+                                    } else {
+                                        ui.button(&lbl).outline().small().clicked()
+                                    };
+                                    if clicked && !active {
+                                        let mut next = state.win_encoder_pref.clone();
+                                        next.adapter_key = Some(ad.adapter_key);
+                                        if let Ok(saved) = ops::set_host_video_encoder_preference(next, &backend) {
+                                            state.win_encoder_pref = saved;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        if ui
+                            .switch(
+                                &mut state.win_encoder_pref.fallback_on_failure,
+                                lang.pick(
+                                    "失败自动回退保底（防黑屏）",
+                                    "Auto-fallback on failure (prevents black screen)",
+                                ),
+                            )
+                            .changed()
+                        {
+                            let next = state.win_encoder_pref.clone();
+                            if let Ok(saved) = ops::set_host_video_encoder_preference(next, &backend) {
+                                state.win_encoder_pref = saved;
+                            }
+                        }
+                    });
+                    if trigger_refresh {
+                        state.win_adapters_loaded = true;
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        state.win_adapters_rx = Some(rx);
+                        std::thread::Builder::new()
+                            .name("kuku-lite-gpu-probe".into())
+                            .spawn(move || {
+                                let _ = tx.send(ops::list_host_video_adapters());
+                            })
+                            .ok();
+                    }
+                }
                 if state.mcp_allowed_toggle {
                     ui.row().w_fill().gap(16).flex_wrap().children(|ui| {
                         if ui

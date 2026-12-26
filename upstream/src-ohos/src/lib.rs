@@ -58,7 +58,7 @@ use kuku_remote::{
     StandbySelfHostedConfig, base64_decode, base64_encode, cancel_pending_auth, clear_standby_self_hosted, connect_self_hosted_room_relay_only,
     decode_relay_bundle_code, detect_local_lan_ips, encode_relay_bundle_code,
     init_global_controller_identity, init_global_pinned_hosts, init_network_profile_cache,
-    invalidate_udp_preflight_cache, is_sealed_secret_at_rest, load_relay_sync_passphrase,
+    invalidate_local_lan_ip_cache, invalidate_udp_preflight_cache, is_sealed_secret_at_rest, load_relay_sync_passphrase,
     load_self_hosted_relays, load_standby_self_hosted, normalize_relay_connection_mode,
     normalize_relay_link_mode, normalize_self_hosted_relay_node, now_epoch_ms, open_secret_at_rest,
     probe_self_hosted_node, remove_global_pinned_host_key, reset_network_transports,
@@ -478,30 +478,32 @@ pub fn compute_targets_topology_hash(targets: &[RemoteTargetSummary]) -> u64 {
     (h & 0x001F_FFFF_FFFF_FFFF).max(1)
 }
 
-fn nic_hash_cache() -> &'static Mutex<(Instant, u64)> {
-    static CACHE: OnceLock<Mutex<(Instant, u64)>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(10), 0)))
+fn nic_hash_cache() -> &'static Mutex<Option<(Instant, u64)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, u64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 fn compute_local_nic_hash_uncached() -> u64 {
     use std::hash::{Hash, Hasher};
+    invalidate_local_lan_ip_cache();
     let mut ips = detect_local_lan_ips(0);
     ips.sort();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ips.hash(&mut h);
     let val = h.finish().max(1);
     if let Ok(mut g) = nic_hash_cache().lock() {
-        *g = (Instant::now(), val);
+        *g = Some((Instant::now(), val));
     }
     val
 }
 
 fn compute_local_nic_hash_cached() -> u64 {
     if let Ok(g) = nic_hash_cache().lock()
-        && g.0.elapsed() < Duration::from_millis(1500)
-        && g.1 != 0
+        && let Some((at, val)) = *g
+        && at.elapsed() < Duration::from_millis(1500)
+        && val != 0
     {
-        return g.1;
+        return val;
     }
     compute_local_nic_hash_uncached()
 }
@@ -1075,6 +1077,7 @@ impl OhosRemoteRuntime {
         );
 
         let (device_id, pubkey_hex) = load_or_create_device_identity(&meta.files_dir);
+        kuku_remote::client::init_global_controller_device_id(&device_id);
         let effective_name = resolve_device_name(&meta.files_dir, &meta.device_name);
         let bookmarks = load_bookmarks(&meta.files_dir);
         let account = hydrate_account_from_disk(&meta.files_dir, &device_id);
@@ -1124,6 +1127,23 @@ impl OhosRemoteRuntime {
         agent_backend.set_bound_user_id(account.user_id.clone());
 
         let clients: ClientsMap = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let clients_weak = Arc::downgrade(&clients);
+            agent_backend.set_active_outbound_client_checker(Arc::new(move |target_id: &str| {
+                let clean = target_id.trim();
+                if clean.is_empty() {
+                    return false;
+                }
+                let Some(clients_arc) = clients_weak.upgrade() else {
+                    return false;
+                };
+                let Ok(map) = clients_arc.lock() else {
+                    return false;
+                };
+                map.values()
+                    .any(|c| c.is_connected() && c.host_id.eq_ignore_ascii_case(clean))
+            }));
+        }
         let tickets = FrameWsTicketStore::new();
         let ws_port =
             spawn_frame_ws_server_on_handle(rt.handle(), Arc::clone(&clients), tickets.clone());
@@ -1884,6 +1904,7 @@ impl OhosRemoteRuntime {
 
                     ohos_migrate_legacy_standby_into_relays(&dir);
                     let (dev_id, pubkey) = load_or_create_device_identity(&dir);
+                    kuku_remote::client::init_global_controller_device_id(&dev_id);
                     let eff_name = resolve_device_name(&dir, &hw_device_name);
                     let bms = load_bookmarks(&dir);
                     let hydrated_acc = hydrate_account_from_disk(&dir, &dev_id);
@@ -2339,6 +2360,94 @@ impl OhosRemoteRuntime {
                 }
                 serde_json::to_value(updated).map_err(|e| e.to_string())
             }
+            "get_cloud_auth_context" => {
+                #[cfg(not(feature = "cloud"))]
+                return Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned());
+                #[cfg(feature = "cloud")]
+                {
+                    let cloud_url = args
+                        .get("cloudUrl")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().trim_end_matches('/'))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(DEFAULT_OFFICIAL_CLOUD_URL)
+                        .to_owned();
+                    let ctx = CloudClient::new(&cloud_url).get_auth_context().await?;
+                    serde_json::to_value(ctx).map_err(|e| e.to_string())
+                }
+            }
+            "get_cloud_auth_captcha" => {
+                #[cfg(not(feature = "cloud"))]
+                return Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned());
+                #[cfg(feature = "cloud")]
+                {
+                    let cloud_url = args
+                        .get("cloudUrl")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().trim_end_matches('/'))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(DEFAULT_OFFICIAL_CLOUD_URL)
+                        .to_owned();
+                    let cap = CloudClient::new(&cloud_url).get_auth_captcha().await?;
+                    serde_json::to_value(cap).map_err(|e| e.to_string())
+                }
+            }
+            "send_cloud_auth_email_code" => {
+                #[cfg(not(feature = "cloud"))]
+                return Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned());
+                #[cfg(feature = "cloud")]
+                {
+                    let cloud_url = args
+                        .get("cloudUrl")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().trim_end_matches('/'))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(DEFAULT_OFFICIAL_CLOUD_URL)
+                        .to_owned();
+                    let req = kuku_proto::CloudSendAuthEmailCodeRequest {
+                        purpose: args
+                            .get("purpose")
+                            .and_then(Value::as_str)
+                            .unwrap_or("register")
+                            .trim()
+                            .to_owned(),
+                        email: args
+                            .get("email")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned(),
+                        captcha_id: args
+                            .get("captchaId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        captcha_code: args
+                            .get("captchaCode")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        turnstile_token: args
+                            .get("turnstileToken")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        locale: args
+                            .get("locale")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                    };
+                    let res = CloudClient::new(&cloud_url)
+                        .send_auth_email_code(&req)
+                        .await?;
+                    serde_json::to_value(res).map_err(|e| e.to_string())
+                }
+            }
             "sign_in_pioneer_account" => {
                 let mode = args
                     .get("mode")
@@ -2404,10 +2513,33 @@ impl OhosRemoteRuntime {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                let email_code = args
+                    .get("emailCode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let turnstile_token = args
+                    .get("turnstileToken")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let login_method = args
+                    .get("loginMethod")
+                    .and_then(Value::as_str)
+                    .unwrap_or("password")
+                    .trim()
+                    .to_ascii_lowercase();
+                let is_email_code_login = mode != "register" && login_method == "email_code";
                 if mode == "register" && password.chars().count() < 6 {
                     return Err("password must be at least 6 characters".into());
                 }
-                if password.is_empty() {
+                if is_email_code_login {
+                    if email_code.is_none() {
+                        return Err("请输入发送至您邮箱的 6 位数字验证码".into());
+                    }
+                } else if password.is_empty() {
                     return Err("password is required to sign in to KuKu Cloud".into());
                 }
 
@@ -2427,31 +2559,76 @@ impl OhosRemoteRuntime {
 
                 let resp = if mode == "register" {
                     client
-                        .register(&CloudRegisterRequest {
-                            email,
-                            password,
-                            display_name: display_name.unwrap_or_default(),
-                            device_id: dev_id,
-                            device_name: dev_name,
-                            os_platform,
-                            node_kind: self.node_kind(),
-                            apk_flavor: None,
-                            public_key_hex: pubkey,
-                        })
+                        .register_with_verification(
+                            &CloudRegisterRequest {
+                                email,
+                                password,
+                                display_name: display_name.unwrap_or_default(),
+                                device_id: dev_id,
+                                device_name: dev_name,
+                                os_platform,
+                                node_kind: self.node_kind(),
+                                apk_flavor: None,
+                                public_key_hex: pubkey,
+                            },
+                            email_code.as_deref(),
+                            turnstile_token.as_deref(),
+                        )
                         .await?
+                } else if is_email_code_login {
+                    match client
+                        .login_with_email_code_mfa(
+                            &kuku_proto::CloudEmailCodeLoginRequest {
+                                email,
+                                email_code: email_code.unwrap_or_default(),
+                                device_id: dev_id,
+                                device_name: dev_name,
+                                os_platform,
+                                node_kind: self.node_kind(),
+                                apk_flavor: None,
+                                public_key_hex: pubkey,
+                            },
+                            turnstile_token.as_deref(),
+                        )
+                        .await?
+                    {
+                        kuku_proto::cloud::CloudLoginOrMfaResponse::Authenticated(login_res) => {
+                            *login_res
+                        }
+                        kuku_proto::cloud::CloudLoginOrMfaResponse::MfaRequired(challenge) => {
+                            return Err(format!(
+                                "MFA_REQUIRED:{}",
+                                serde_json::to_string(&challenge).unwrap_or_default()
+                            ));
+                        }
+                    }
                 } else {
-                    client
-                        .login(&CloudLoginRequest {
-                            email,
-                            password,
-                            device_id: dev_id,
-                            device_name: dev_name,
-                            os_platform,
-                            node_kind: self.node_kind(),
-                            apk_flavor: None,
-                            public_key_hex: pubkey,
-                        })
+                    match client
+                        .login_mfa_with_turnstile(
+                            &CloudLoginRequest {
+                                email,
+                                password,
+                                device_id: dev_id,
+                                device_name: dev_name,
+                                os_platform,
+                                node_kind: self.node_kind(),
+                                apk_flavor: None,
+                                public_key_hex: pubkey,
+                            },
+                            turnstile_token.as_deref(),
+                        )
                         .await?
+                    {
+                        kuku_proto::cloud::CloudLoginOrMfaResponse::Authenticated(login_res) => {
+                            *login_res
+                        }
+                        kuku_proto::cloud::CloudLoginOrMfaResponse::MfaRequired(challenge) => {
+                            return Err(format!(
+                                "MFA_REQUIRED:{}",
+                                serde_json::to_string(&challenge).unwrap_or_default()
+                            ));
+                        }
+                    }
                 };
 
                 let view = self.activate_login_response(
@@ -2945,8 +3122,12 @@ impl OhosRemoteRuntime {
                     .trim()
                     .to_owned();
                 if target_device_id == self.current_device_id() {
-                    return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
                 }
+                self.ensure_not_circular_control_target(&target_device_id)?;
                 let security_pin = args
                     .get("securityPin")
                     .and_then(Value::as_str)
@@ -2993,6 +3174,17 @@ impl OhosRemoteRuntime {
                     uid_opt,
                 )
                 .await?;
+                if cli.host_id == ctrl_did {
+                    cli.disconnect();
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
+                }
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    return Err(err);
+                }
                 let mut view = to_connected_host_view(&cli);
                 view.addr = format!("relay://{target_device_id}");
                 view.policy = ticket.policy;
@@ -3353,6 +3545,7 @@ impl OhosRemoteRuntime {
                     .map(str::to_owned);
                 let clean_target_ws = kuku_proto::normalize_private_node_ws_url(ws_url)
                     .unwrap_or_else(|_| ws_url.trim().to_owned());
+                self.ensure_not_circular_control_target(room_id)?;
                 let dir = self.current_files_dir();
                 let matched_saved = load_self_hosted_relays(&dir).into_iter().find(|n| {
                     kuku_proto::normalize_private_node_ws_url(&n.ws_url)
@@ -3377,7 +3570,14 @@ impl OhosRemoteRuntime {
                 .await?;
                 if cli.host_id == self.current_device_id() {
                     cli.disconnect();
-                    return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
+                }
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    return Err(err);
                 }
                 let mut view = to_connected_host_view(&cli);
                 view.transport_kind = transport_kind;
@@ -3552,6 +3752,7 @@ impl OhosRemoteRuntime {
                             .into(),
                     );
                 }
+                self.ensure_not_circular_control_target(&node.device_id)?;
                 let security_pin = args
                     .get("securityPin")
                     .and_then(Value::as_str)
@@ -3665,6 +3866,10 @@ impl OhosRemoteRuntime {
                     )
                     .await?
                 };
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    return Err(err);
+                }
                 let mut view = to_connected_host_view(&cli);
                 view.transport_kind = transport_kind;
                 self.hot_swap_connected_client(&cli).await;
@@ -3686,6 +3891,7 @@ impl OhosRemoteRuntime {
                     return Ok(json!(false));
                 }
                 self.reset_all_silent_upgrade_backoffs();
+                reset_network_transports();
                 if let Ok(mut map) = self.clients.lock() {
                     if let Some(hid) = evict_host_id
                         && let Some(prev) = map.remove(hid)
@@ -3702,7 +3908,6 @@ impl OhosRemoteRuntime {
                         }
                     });
                 }
-                reset_network_transports();
                 #[cfg(feature = "cloud")]
                 if let Ok(g) = self.cloud_handle.lock()
                     && let Some(ref h) = *g
@@ -3875,7 +4080,17 @@ impl OhosRemoteRuntime {
                     if let Some(mut p) = clean_pin {
                         zeroize_string(&mut p);
                     }
-                    return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
+                }
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    if let Some(mut p) = clean_pin {
+                        zeroize_string(&mut p);
+                    }
+                    return Err(err);
                 }
 
                 let expected_pk = pinned_pubkey_before.or_else(|| {
@@ -4078,8 +4293,13 @@ impl OhosRemoteRuntime {
                             if cli.host_id == self.current_device_id() {
                                 cli.disconnect();
                                 return Err(
-                                    "不能远程连接本机自身（已自动拦截自连死循环）".into(),
+                                    "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                                        .into(),
                                 );
+                            }
+                            if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                                cli.disconnect();
+                                return Err(err);
                             }
                             if cli.host_id != host_id {
                                 cli.disconnect();
@@ -6483,6 +6703,8 @@ impl OhosRemoteRuntime {
             "fetch_app_changelogs"
             | "fetch_official_announcements"
             | "fetch_public_announcements"
+            | "list_cloud_official_keymap_plans"
+            | "list_cloud_user_keymap_plans"
                 if !kuku_remote::CLOUD_ENABLED =>
             {
                 let _ = args;
@@ -6491,6 +6713,11 @@ impl OhosRemoteRuntime {
             "submit_app_feedback"
             | "lookup_app_feedback_tickets"
             | "followup_app_feedback"
+            | "get_cloud_keymap_plan_content"
+            | "upsert_cloud_user_keymap_plan"
+            | "delete_cloud_user_keymap_plan"
+            | "create_cloud_keymap_share_code"
+            | "import_cloud_keymap_share_code"
                 if !kuku_remote::CLOUD_ENABLED =>
             {
                 let _ = args;
@@ -6502,6 +6729,119 @@ impl OhosRemoteRuntime {
                     .fetch_public_changelogs("kuku-remote")
                     .await?;
                 serde_json::to_value(items).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "list_cloud_official_keymap_plans" => {
+                let category = args.get("category").and_then(Value::as_str);
+                let target_os = args
+                    .get("targetOs")
+                    .or_else(|| args.get("target_os"))
+                    .and_then(Value::as_str);
+                let query = args.get("query").and_then(Value::as_str);
+                let items = CloudClient::new(&self.active_cloud_url())
+                    .list_official_keymap_plans(category, target_os, query)
+                    .await?;
+                serde_json::to_value(items).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "list_cloud_user_keymap_plans" => {
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "unauthorized".to_owned())?;
+                let items = CloudClient::new(&self.active_cloud_url())
+                    .list_user_keymap_plans(&tok)
+                    .await?;
+                serde_json::to_value(items).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "get_cloud_keymap_plan_content" => {
+                let plan_id = args
+                    .get("planId")
+                    .or_else(|| args.get("plan_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty());
+                let detail = CloudClient::new(&self.active_cloud_url())
+                    .get_keymap_plan_content(plan_id, tok.as_deref())
+                    .await?;
+                serde_json::to_value(detail).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "upsert_cloud_user_keymap_plan" => {
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "unauthorized".to_owned())?;
+                let payload: kuku_proto::cloud::CloudKeymapPlanUpsertRequest =
+                    serde_json::from_value(args.get("payload").cloned().unwrap_or(args))
+                        .map_err(|e| format!("invalid keymap payload: {e}"))?;
+                let detail = CloudClient::new(&self.active_cloud_url())
+                    .upsert_user_keymap_plan(&tok, &payload)
+                    .await?;
+                serde_json::to_value(detail).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "delete_cloud_user_keymap_plan" => {
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "unauthorized".to_owned())?;
+                let plan_id = args
+                    .get("planId")
+                    .or_else(|| args.get("plan_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                CloudClient::new(&self.active_cloud_url())
+                    .delete_user_keymap_plan(&tok, plan_id)
+                    .await?;
+                Ok(Value::Null)
+            }
+            #[cfg(feature = "cloud")]
+            "create_cloud_keymap_share_code" => {
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "unauthorized".to_owned())?;
+                let payload: kuku_proto::cloud::CloudKeymapShareRequest =
+                    serde_json::from_value(args.get("payload").cloned().unwrap_or(args))
+                        .map_err(|e| format!("invalid keymap share payload: {e}"))?;
+                let resp = CloudClient::new(&self.active_cloud_url())
+                    .create_keymap_share_code(&tok, &payload)
+                    .await?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "import_cloud_keymap_share_code" => {
+                let share_code = args
+                    .get("shareCode")
+                    .or_else(|| args.get("share_code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let resp = CloudClient::new(&self.active_cloud_url())
+                    .import_keymap_by_share_code(share_code)
+                    .await?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
             }
             #[cfg(feature = "cloud")]
             "fetch_official_announcements" | "fetch_public_announcements" => {
@@ -7050,6 +7390,31 @@ impl OhosRemoteRuntime {
         Ok(to_connected_host_view(&client))
     }
 
+    fn ensure_not_circular_control_target(
+        &self,
+        target_id_or_code: &str,
+    ) -> Result<(), String> {
+        if let Some(sess) = self
+            .agent_backend
+            .is_active_controller_device_id(target_id_or_code)
+        {
+            let name = {
+                let trimmed = sess.client_name.trim();
+                if trimmed.is_empty() {
+                    sess.client_device_id
+                        .as_deref()
+                        .unwrap_or(target_id_or_code.trim())
+                } else {
+                    trimmed
+                }
+            };
+            return Err(format!(
+                "circular_control_forbidden: 不能反向控制当前正在控制本机的设备（{name}）"
+            ));
+        }
+        Ok(())
+    }
+
     async fn connect_peer_id_flow(
         &self,
         raw_peer_id: &str,
@@ -7062,7 +7427,13 @@ impl OhosRemoteRuntime {
         }
         let self_dev_id = self.current_device_id();
         if clean_code == kuku_proto::derive_peer_code(&self_dev_id) || raw_trimmed == self_dev_id {
-            return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+            return Err(
+                "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into(),
+            );
+        }
+        self.ensure_not_circular_control_target(raw_trimmed)?;
+        if !clean_code.is_empty() {
+            self.ensure_not_circular_control_target(&clean_code)?;
         }
 
         let lock_key = if clean_code.is_empty() {
@@ -7131,7 +7502,14 @@ impl OhosRemoteRuntime {
                 .await?;
                 if cli.host_id == self_dev_id {
                     cli.disconnect();
-                    return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
+                }
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    return Err(err);
                 }
                 let mut view = to_connected_host_view(&cli);
                 view.transport_kind = transport_kind;
@@ -7210,7 +7588,13 @@ impl OhosRemoteRuntime {
         .await?;
         if cli.host_id == self_dev_id {
             cli.disconnect();
-            return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+            return Err(
+                "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into(),
+            );
+        }
+        if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+            cli.disconnect();
+            return Err(err);
         }
         let mut view = to_connected_host_view(&cli);
         view.transport_kind = transport_kind;

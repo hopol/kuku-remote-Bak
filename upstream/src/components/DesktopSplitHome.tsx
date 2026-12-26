@@ -8,12 +8,16 @@ import { DeviceBadge } from "./DeviceGlyph";
 import { ConnectionPanel } from "./ConnectionPanel";
 import { remoteApi } from "../api/remote";
 import { FirstConnection, HostForm, WorkspaceHeader, WorkspaceRail } from "./WorkspaceChrome";
+import {
+  loadWorkspaceRailCollapsed,
+  saveWorkspaceRailCollapsed,
+} from "../utils/workspaceSidebarState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
-import { Lock, Plus, Search, ShieldAlert, Trash2, X } from "lucide-react";
+import { Lock, MonitorUp, Plus, Search, ShieldAlert, Trash2, X } from "lucide-react";
 import {
   dedupeBookmarks,
   extractBookmarkPeerCode,
@@ -40,6 +44,7 @@ import {
   type PersistedWallItem,
 } from "../utils/screenWallEngine";
 import { DeviceGroupManagerModal } from "./DeviceGroupManagerModal";
+import { BatchHostOtaModal } from "./BatchHostOtaModal";
 import {
   partitionOnlineOffline,
   sortDevicesByPriority,
@@ -49,7 +54,7 @@ import {
   useCustomDeviceGroups,
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
-import { GroupFolderIcon, KukuLogo, WirelessSecondDisplayIcon } from "./Icons";
+import { GroupFolderIcon, KukuLogo } from "./Icons";
 import {
   inferEndpointScope,
   isLanEndpointAddr,
@@ -58,7 +63,7 @@ import {
   resolveHostTransportSummary,
   resolveIncomingControllerTransport,
 } from "../utils/lanTransport";
-import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "./WirelessSecondDisplayModal";
+import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "../utils/secondDisplayEligibility";
 import {
   BentoDeviceHomeView,
   WorkbenchDeviceManagerView,
@@ -69,6 +74,13 @@ import {
   type WorkbenchPlatformKind,
 } from "./BentoDeviceWorkbench";
 import { hasActiveDevicePowerWebhook } from "../utils/devicePowerWebhook";
+import { usePluginEnabled, usePluginsSnapshot } from "../plugins/pluginRegistry";
+import { PluginActionSlot } from "../plugins/PluginActionSlot";
+import {
+  isEmulatorHostEnabled,
+  isKnownEmulatorHost,
+  useEmulatorSupportEnabled,
+} from "../plugins/emulatorProviders";
 import { isNodeWolConfigured } from "../utils/wolVisibility";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { DeviceRouteModeOverride } from "../utils/deviceRouteOverride";
@@ -110,9 +122,12 @@ export interface DesktopSplitHomeProps {
     | "apps"
     | "transfer"
     | "settings"
+    | "plugins"
     | "terminal"
     | "assist";
-  onChangeSection: (sec: "devices" | "wall" | "stage" | "transfer" | "terminal") => void;
+  onChangeSection: (
+    sec: "devices" | "wall" | "stage" | "apps" | "transfer" | "terminal" | "plugins"
+  ) => void;
   transferSubView?: ReactNode;
   cloudEnabled?: boolean;
   account: AccountSessionView | null;
@@ -129,6 +144,9 @@ export interface DesktopSplitHomeProps {
   onRequestCapturePerm?: () => void;
   onOpenA11yWizard?: () => void;
   onRequestWindowsAdmin?: () => void;
+  onRefreshAgentHostStatus?: () => void;
+  onResetMacosTcc?: () => void;
+  onRelaunchApp?: () => void;
   wallCount: number;
   wallPinnedItems: PersistedWallItem[];
   searchQuery: string;
@@ -180,6 +198,7 @@ export interface DesktopSplitHomeProps {
   onDisconnectHost: (hostId: string) => void;
   onHostPowerActionSent?: (hostId: string, action: "reboot" | "shutdown") => void;
   onToggleLocalHosting: (enable: boolean) => void;
+  wallFullscreen?: boolean;
   onDisconnectAllControllers: () => void;
   onUpdateHostPreferences?: (opts: {
     rememberHostingState?: boolean;
@@ -217,6 +236,8 @@ export interface DesktopSplitHomeProps {
   ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
   portMappingTotalActiveCount?: number;
+  onOpenFolderMapping?: (deviceId?: string) => void;
+  folderMappingRuleCountByDevice?: Record<string, number>;
   sshFallbackByDevice?: Record<string, DeviceSshFallbackSummary>;
   onOpenSshFallbackConfig?: (device: {
     deviceId: string;
@@ -238,6 +259,9 @@ export interface DesktopSplitHomeProps {
   terminalTargetId?: string | null;
   agentOnlyModeEnabled?: boolean;
   onOpenSecuritySettings?: () => void;
+  appLockEnabled?: boolean;
+  onLockNow?: () => void;
+  onOpenAppLockSetup?: () => void;
 }
 
 type SidebarItem = ActiveWorkbenchDeviceItem;
@@ -297,10 +321,60 @@ function formatDurationShort(connectedAtMs: number, nowMs: number): string {
   return `${mm}:${ss}`;
 }
 
+export function findCachedDirectLanOrOverlayAddr(
+  lanAddrs: string[] | undefined
+): string | null {
+  if (!lanAddrs || lanAddrs.length === 0) return null;
+  for (const raw of lanAddrs) {
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (
+      lower.startsWith("ws://") ||
+      lower.startsWith("wss://") ||
+      lower.startsWith("relay://") ||
+      lower.startsWith("peer:") ||
+      lower === "relay" ||
+      lower === "cloud-relay" ||
+      lower === "self-hosted-relay" ||
+      lower.includes("/v1/relay") ||
+      lower.includes("/v1/self-relay")
+    ) {
+      continue;
+    }
+    const withoutScheme = lower
+      .replace(/^udp:\/\//, "")
+      .replace(/^tcp:\/\//, "")
+      .replace(/^https?:\/\//, "");
+    const authority = (withoutScheme.split(/[/?]/)[0] ?? "").trim();
+    if (!authority) continue;
+    let host = authority;
+    if (host.startsWith("[")) {
+      const end = host.indexOf("]");
+      if (end > 1) {
+        host = host.slice(1, end);
+      }
+    } else {
+      const lastColon = host.lastIndexOf(":");
+      if (lastColon > 0 && host.indexOf(":") === lastColon) {
+        host = host.slice(0, lastColon);
+      }
+    }
+    if (host.startsWith("::ffff:")) {
+      host = host.slice("::ffff:".length);
+    }
+    if (!host || host.startsWith("198.18.") || host.startsWith("198.19.")) {
+      continue;
+    }
+    return trimmed;
+  }
+  return null;
+}
+
 export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const {
     t,
-    language = "zh-CN",
+    language = "en",
     themePrefs,
     deviceMetaMap,
     onSetDeviceRemark,
@@ -326,6 +400,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onOpenA11yWizard,
     onRequestWindowsAdmin,
     wallPinnedItems,
+    wallFullscreen = false,
     searchQuery,
     setSearchQuery,
     connecting,
@@ -357,6 +432,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onOpenPortMapping,
     portMappingActiveCountByDevice,
     portMappingTotalActiveCount = 0,
+    onOpenFolderMapping,
+    folderMappingRuleCountByDevice,
     sshFallbackByDevice,
     onOpenSshFallbackConfig,
     onOpenSshFallbackTerminal,
@@ -369,7 +446,12 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     terminalTargetId = null,
     agentOnlyModeEnabled = false,
     onOpenSecuritySettings,
+    onResetMacosTcc,
+    onRelaunchApp,
   } = props;
+  const powerControlEnabled = usePluginEnabled("kuku.power-control");
+  const pluginSnap = usePluginsSnapshot();
+  const emulatorSupportEnabled = useEmulatorSupportEnabled();
 
   const [paneMode, setPaneMode] = useState<"device" | "manager" | "assist" | "toolbox">("device");
   const [mgrRemarkModal, setMgrRemarkModal] = useState<{
@@ -391,6 +473,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
   const [collapsedSec, setCollapsedSec] = useState<Record<string, boolean>>({});
   const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [batchOtaOpen, setBatchOtaOpen] = useState(false);
   const {
     groups: customGroups,
     createGroup,
@@ -533,6 +616,25 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
     for (const h of liveHosts) {
       const vmHost = isVmEntry(h.targets);
+      if (
+        isKnownEmulatorHost({
+          targets: h.targets,
+          osPlatform: h.host_platform,
+          nodeKind: h.targets[0]?.capabilities.node_kind,
+          hostName: h.host_name,
+        }) &&
+        !isEmulatorHostEnabled(
+          {
+            targets: h.targets,
+            osPlatform: h.host_platform,
+            nodeKind: h.targets[0]?.capabilities.node_kind,
+            hostName: h.host_name,
+          },
+          pluginSnap
+        )
+      ) {
+        continue;
+      }
       if (vmHost) {
         for (const tg of h.targets) {
           const devId = `${h.host_id}:${tg.id}`;
@@ -636,6 +738,25 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             }
           : n;
       const vmHost = isVmEntry(effectiveNode.targets, effectiveNode.node_kind);
+      if (
+        isKnownEmulatorHost({
+          targets: effectiveNode.targets,
+          osPlatform: effectiveNode.os_platform,
+          nodeKind: effectiveNode.node_kind,
+          hostName: effectiveNode.display_name,
+        }) &&
+        !isEmulatorHostEnabled(
+          {
+            targets: effectiveNode.targets,
+            osPlatform: effectiveNode.os_platform,
+            nodeKind: effectiveNode.node_kind,
+            hostName: effectiveNode.display_name,
+          },
+          pluginSnap
+        )
+      ) {
+        continue;
+      }
       if (vmHost && effectiveNode.targets.length > 0) {
         for (const tg of effectiveNode.targets) {
           const devId = `${effectiveNode.device_id}:${tg.id}`;
@@ -693,7 +814,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       lastSeenMs: item.kind === "cloud" ? item.lastSeenMs : undefined,
       title: item.displayTitle,
     }));
-  }, [hosts, cloudNodes, discoveredById, selfDeviceId, account?.device_id, deviceMetaMap]);
+  }, [hosts, cloudNodes, discoveredById, selfDeviceId, account?.device_id, deviceMetaMap, pluginSnap]);
 
   const filteredItems = useMemo(
     () =>
@@ -976,13 +1097,27 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       return;
     }
     if (!item.online) {
-      const customEp = !item.hostDisabled && !connecting ? resolveCustomDirectEndpoint(item.deviceId) : null;
-      if (customEp) {
+      if (item.hostDisabled || connecting) return;
+      const manualCustomEp = resolveCustomDirectEndpoint(item.deviceId);
+      if (manualCustomEp) {
         onConnectAddr(
           item.displayTitle || item.rawTitle,
-          customEp.addr,
-          customEp.requiresPin,
-          customEp.pin
+          manualCustomEp.addr,
+          manualCustomEp.requiresPin,
+          manualCustomEp.pin
+        );
+        return;
+      }
+      if (findCachedDirectLanOrOverlayAddr(item.node.lan_addrs)) {
+        const isHeadlessServer = item.node.node_kind === "linux_server";
+        onEnterCloudTarget(
+          item.node,
+          preferredTarget?.id ??
+            item.target?.id ??
+            item.node.targets[0]?.id ??
+            (isHeadlessServer ? "primary" : "display-0"),
+          isHeadlessServer ? "terminal" : "window",
+          isHeadlessServer ? false : viewOnly
         );
       }
       return;
@@ -1281,8 +1416,24 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     );
   };
 
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() =>
+    loadWorkspaceRailCollapsed()
+  );
+  const toggleRailCollapsed = useCallback(() => {
+    setRailCollapsed((prev) => {
+      const next = !prev;
+      saveWorkspaceRailCollapsed(next);
+      return next;
+    });
+  }, []);
+  const effectiveWallFullscreen = Boolean(wallFullscreen && activeSection === "wall");
+
   return (
-    <div className="ku-workspace">
+    <div
+      className="ku-workspace"
+      data-rail-collapsed={railCollapsed ? "true" : undefined}
+      data-wall-fullscreen={effectiveWallFullscreen ? "true" : undefined}
+    >
       <input
         ref={apkPickerRef}
         type="file"
@@ -1294,7 +1445,17 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           if (f) void handlePickedApkFile(f);
         }}
       />
-      <WorkspaceRail model={props} pane={paneMode} setPane={setPaneMode} userTitle={userTitle}>
+      <WorkspaceRail
+        model={props}
+        pane={paneMode}
+        setPane={setPaneMode}
+        userTitle={userTitle}
+        onJumpToReceive={() => {
+          onChangeSection("devices");
+          setConnectionSide("receive");
+          setPaneMode("assist");
+        }}
+      >
         {!agentOnlyModeEnabled && !(activeSection === "devices" && paneMode === "manager") && (sidebarItems.length > 0 || customGroups.length > 0 || unconnectedBookmarks.length > 0) && <>
           <div className="mx-4 my-1"><Separator /></div>
           <div className="relative mx-4 mt-4 mb-2">
@@ -1395,7 +1556,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             </div>
 
             {/* Group 2: Virtual Devices (KuKuVM) */}
-            {vmDevices.length > 0 && (
+            {emulatorSupportEnabled && vmDevices.length > 0 && (
               <div className="kr-pro-sec">
                 <div className="kr-pro-sec-header">
                   <Button variant="ghost"
@@ -1506,10 +1667,20 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       </WorkspaceRail>
       <div className="ku-canvas">
         <WorkspaceHeader model={props} pane={paneMode}
+          railCollapsed={railCollapsed}
+          onToggleRail={toggleRailCollapsed}
           showAdd={!agentOnlyModeEnabled && activeSection === "devices" && paneMode === "device"}
           showRefresh={!agentOnlyModeEnabled && activeSection === "devices" && (paneMode === "device" || paneMode === "manager")} />
         <div className="kr-pro-split-body">
-          {(activeSection === "settings" || (!agentOnlyModeEnabled && activeSection === "wall")) && transferSubView ? transferSubView :
+          {(activeSection === "settings" ||
+            activeSection === "plugins" ||
+            (!agentOnlyModeEnabled &&
+              (activeSection === "wall" ||
+                activeSection === "transfer" ||
+                activeSection === "apps"))) &&
+          transferSubView ? (
+            transferSubView
+          ) :
         <main className="kr-pro-content kr-scroll">
           {(() => {
             const macScreenGranted = Boolean(
@@ -1532,6 +1703,14 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             ) {
               return null;
             }
+            const macPerm = desktopPermissions as typeof desktopPermissions & {
+              macos_bundle_path?: string | null;
+              macos_app_translocated?: boolean;
+              macos_outside_applications?: boolean;
+            };
+            const macOutsideApps = Boolean(
+              macPerm.macos_app_translocated || macPerm.macos_outside_applications
+            );
             const titleKey =
               !macScreenGranted && !macInputGranted
                 ? "macosPerm.homeBannerBothTitle"
@@ -1553,8 +1732,16 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   <div className="flex min-w-0 flex-1 items-start gap-2.5">
                     <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-500" />
                     <div className="min-w-0 flex-1 space-y-1">
-                      <div className="text-[13px] font-semibold">{t(titleKey)}</div>
-                      <p className="text-xs leading-relaxed text-muted-foreground">{t(descKey)}</p>
+                      <div className="text-[13px] font-semibold">
+                        {t(macOutsideApps ? "macosPerm.outsideAppsWarnTitle" : titleKey)}
+                      </div>
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        {macOutsideApps
+                          ? t("macosPerm.outsideAppsWarnDesc", {
+                              path: macPerm.macos_bundle_path || "",
+                            })
+                          : t(descKey)}
+                      </p>
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -1573,6 +1760,16 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         {t("macosPerm.openScreenBtn")}
                       </Button>
                     )}
+                    {onResetMacosTcc && (
+                      <Button type="button" variant="outline" size="sm" onClick={onResetMacosTcc}>
+                        {t("macosPerm.resetTccBtn")}
+                      </Button>
+                    )}
+                    {onRelaunchApp && (
+                      <Button type="button" variant="outline" size="sm" onClick={onRelaunchApp}>
+                        {t("macosPerm.relaunchBtn")}
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       variant="ghost"
@@ -1589,6 +1786,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           {desktopPermissions?.platform === "windows" &&
             desktopPermissions.supported &&
             !desktopPermissions.is_elevated &&
+            !desktopPermissions.service_bridge_ready &&
             Boolean(agentHostStatus?.listening) &&
             !winAdminBannerDismissed &&
             activeSection !== "transfer" &&
@@ -1736,10 +1934,23 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   </div>
                 </div>
 
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10, flexWrap: "wrap" }}>
+                  {agentHostStatus?.supported && (
+                    <Button
+                      type="button"
+                      variant={agentHostStatus.listening ? "outline" : "default"}
+                      size="default"
+                      onClick={() => props.onToggleLocalHosting(!agentHostStatus.listening)}
+                    >
+                      {agentHostStatus.listening
+                        ? t("desk.stopReceiving")
+                        : t("proHome.assistAllowBtn")}
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     size="default"
+                    variant={agentHostStatus?.supported && !agentHostStatus.listening ? "outline" : "default"}
                     onClick={() => {
                       if (onOpenSecuritySettings) {
                         onOpenSecuritySettings();
@@ -1789,19 +2000,22 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               }}
               onOpenAddModal={onOpenAddModal}
               onOpenGroupModal={() => setGroupModalOpen(true)}
+              onOpenBatchOta={() => setBatchOtaOpen(true)}
               onToggleFavorite={onToggleDeviceFavorite}
               onSetRemark={(deviceId, currentRemark, rawTitle) =>
                 setMgrRemarkModal({ deviceId, rawTitle, draft: currentRemark })
               }
               onOpenPortMapping={onOpenPortMapping}
               portMappingActiveCountByDevice={portMappingActiveCountByDevice}
+              onOpenFolderMapping={onOpenFolderMapping}
+              folderMappingRuleCountByDevice={folderMappingRuleCountByDevice}
               canDeleteDevice={(item) => Boolean(resolveRemovableDevice(item))}
               onRequestDeleteDevice={(item) => {
                 const target = resolveRemovableDevice(item);
                 if (target) setDeleteConfirmTarget(target);
               }}
               wakingDeviceId={wakingDeviceId}
-              onWakeDevice={(item) => {
+              onWakeDevice={powerControlEnabled ? (item) => {
                 if (item.kind !== "cloud" || wakingDeviceId) return;
                 const wolReady = isNodeWolConfigured(item.node);
                 const macs = wolReady ? item.node.wol_macs ?? [] : [];
@@ -1820,7 +2034,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 })
                   .catch((e) => onShowToast(localizeRemoteError(e, t)))
                   .finally(() => setWakingDeviceId(null));
-              }}
+              } : undefined}
             />
           ) : paneMode === "toolbox" ? (
             <WorkbenchToolboxView
@@ -1841,12 +2055,15 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               }}
               onOpenTransfer={() => onChangeSection("transfer")}
               onOpenWall={() => onChangeSection("wall")}
+              onOpenPlugins={() => onChangeSection("plugins")}
               onOpenSecondDisplay={() => onOpenWirelessSecondDisplay?.(selectedItem?.deviceId)}
               onInstallApk={() => void handleInstallApkQuick()}
               onOpenSettings={() => onOpenSettings("security")}
               onOpenPortMapping={onOpenPortMapping}
               portMappingTotalActiveCount={portMappingTotalActiveCount}
               portMappingActiveCountByDevice={portMappingActiveCountByDevice}
+              onOpenFolderMapping={onOpenFolderMapping}
+              folderMappingRuleCountByDevice={folderMappingRuleCountByDevice}
             />
           ) : paneMode === "assist" ? (
             <ConnectionPanel model={props} peers={unconnectedDiscovered} form={connectForm}
@@ -1912,6 +2129,20 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   });
                 }
               };
+
+              const selectedManualCustomEndpoint =
+                selectedItem.kind === "cloud" && !selectedItem.online && !selectedItem.hostDisabled
+                  ? resolveCustomDirectEndpoint(selectedItem.deviceId)
+                  : null;
+              const selectedCachedLanOrOverlayAddr =
+                selectedItem.kind === "cloud" &&
+                !selectedItem.online &&
+                !selectedItem.hostDisabled &&
+                !selectedManualCustomEndpoint
+                  ? findCachedDirectLanOrOverlayAddr(selectedItem.node.lan_addrs)
+                  : null;
+              const selectedOfflineDirectAddr =
+                selectedManualCustomEndpoint?.addr ?? selectedCachedLanOrOverlayAddr;
 
               if (themePrefs.homeLayout !== "classic") {
                 return (
@@ -1980,12 +2211,17 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       onPrimaryEnter={(item, viewOnly, preferredTarget) =>
                         handlePrimaryEnter(item, viewOnly, preferredTarget)
                       }
-                      customDirectAddr={
-                        selectedItem.kind === "cloud" && !selectedItem.online
-                          ? resolveCustomDirectEndpoint(selectedItem.deviceId)?.addr ?? null
-                          : null
-                      }
+                      customDirectAddr={selectedOfflineDirectAddr}
                       onForceDirectConnect={(addr) => {
+                        if (
+                          selectedItem.kind === "cloud" &&
+                          !selectedItem.online &&
+                          !selectedItem.hostDisabled &&
+                          !selectedManualCustomEndpoint
+                        ) {
+                          handlePrimaryEnter(selectedItem, false);
+                          return;
+                        }
                         const bm = bookmarksById.get(selectedItem.deviceId);
                         onConnectAddr(
                           selectedItem.displayTitle || selectedItem.rawTitle,
@@ -2053,6 +2289,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       onOpenWirelessSecondDisplay={onOpenWirelessSecondDisplay}
                       onOpenPortMapping={onOpenPortMapping}
                       portMappingActiveCountByDevice={portMappingActiveCountByDevice}
+                      onOpenFolderMapping={onOpenFolderMapping}
+                      folderMappingRuleCountByDevice={folderMappingRuleCountByDevice}
                       onSetDeviceRemark={onSetDeviceRemark}
                       onToggleDeviceFavorite={onToggleDeviceFavorite}
                       onOpenChangelogModal={() => {
@@ -2185,14 +2423,23 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           className="ku-classic-primary"
                           style={{ height: 38, padding: "0 20px", fontSize: 13.5 }}
                           disabled={
-                            (!selectedItem.online && !isVm) ||
+                            (!selectedItem.online && !isVm && !selectedOfflineDirectAddr) ||
                             (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
                             connecting
+                          }
+                          title={
+                            !selectedItem.online && !isVm && selectedOfflineDirectAddr
+                              ? t("proHome.forceDirectConnectHint", {
+                                  addr: selectedOfflineDirectAddr,
+                                })
+                              : undefined
                           }
                           onClick={() => handlePrimaryEnter(selectedItem, false)}
                         >
                           {isVm && !selectedItem.online
                             ? t("proHome.bootVmBtn")
+                            : !selectedItem.online && selectedOfflineDirectAddr
+                            ? t("proHome.forceDirectConnectBtn")
                             : (selectedItem.kind === "connected" &&
                                 (selectedItem.target.capabilities.node_kind === "linux_server" ||
                                   selectedItem.target.resolution[0] === 0)) ||
@@ -2208,209 +2455,122 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
                     {/* Horizontal Tool Bar (`NowDeviceToolBarView`) */}
                     <div className="kr-pro-device-toolbar">
-                      {(isDesktop ||
-                        (selectedItem.kind === "connected" &&
-                          Boolean(selectedItem.target.capabilities.terminal))) && (() => {
-                        const sshCfg = sshFallbackByDevice?.[selectedItem.deviceId];
-                        const canOpenOfflineSsh =
-                          (!selectedItem.online ||
-                            (selectedItem.kind === "cloud" && selectedItem.hostDisabled)) &&
-                          Boolean(sshCfg?.enabled && onOpenSshFallbackTerminal);
-                        const krpDisabled =
-                          connecting ||
-                          !selectedItem.online ||
-                          (selectedItem.kind === "cloud" && selectedItem.hostDisabled);
-                        return (
-                          <>
-                            <Button variant="ghost" size="xs"
-                              type="button"
-                              className="kr-pro-tool-btn"
-                              disabled={canOpenOfflineSsh ? false : krpDisabled}
-                              onClick={() => {
-                                if (canOpenOfflineSsh) {
-                                  onOpenSshFallbackTerminal?.({
-                                    deviceId: selectedItem.deviceId,
-                                    displayName: selectedItem.displayTitle,
-                                    osPlatform: osLabel,
-                                  });
-                                } else if (selectedItem.kind === "connected") {
-                                  onOpenTerminalForTarget(
-                                    selectedItem.host.host_id,
-                                    selectedItem.target.id
-                                  );
-                                } else if (selectedItem.online && !selectedItem.hostDisabled) {
-                                  onEnterCloudTarget(
-                                    selectedItem.node,
-                                    selectedItem.target?.id ?? "primary",
-                                    "terminal"
-                                  );
-                                }
-                              }}
-                            >
-                              <svg
-                                width="16"
-                                height="16"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                strokeWidth="1.85"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                              >
-                                <polyline points="4 17 10 11 4 5" />
-                                <line x1="12" y1="19" x2="20" y2="19" />
-                              </svg>
-                              <span>
-                                {canOpenOfflineSsh
-                                  ? t("sshFallback.openTerminalBtn")
-                                  : t("terminal.toolRemoteTerminal")}
-                              </span>
-                            </Button>
-                            {onOpenSshFallbackConfig && (
-                              <Button variant="ghost" size="xs"
-                                type="button"
-                                className={`kr-pro-tool-btn${sshCfg?.enabled ? " selected" : ""}`}
-                                onClick={() =>
-                                  onOpenSshFallbackConfig({
-                                    deviceId: selectedItem.deviceId,
-                                    displayName: selectedItem.displayTitle,
-                                    defaultHostHint:
-                                      selectedItem.kind === "connected"
-                                        ? selectedItem.host.addr
-                                        : selectedItem.node.lan_addrs?.[0] ||
-                                          selectedItem.node.wan_addrs?.[0] ||
-                                          "",
-                                  })
-                                }
-                              >
-                                <svg
-                                  width="16"
-                                  height="16"
-                                  viewBox="0 0 24 24"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  strokeWidth="1.85"
-                                  strokeLinecap="round"
-                                  strokeLinejoin="round"
-                                >
-                                  <rect x="3" y="4" width="18" height="16" rx="2" />
-                                  <polyline points="7 9 10 12 7 15" />
-                                  <line x1="12" y1="15" x2="17" y2="15" />
-                                </svg>
-                                <span>
-                                  {sshCfg?.enabled
-                                    ? `${t("sshFallback.configShortBtn")} · ✓`
-                                    : t("sshFallback.configShortBtn")}
-                                </span>
-                              </Button>
-                            )}
-                          </>
-                        );
-                      })()}
-
                       {isDesktop &&
-                        onOpenWirelessSecondDisplay &&
                         (selectedItem.kind === "connected"
                           ? isDesktopTargetSecondDisplayEligible(selectedItem.target)
-                          : isMeshNodeSecondDisplayEligible(selectedItem.node)) && (
-                          <Button variant="ghost" size="xs"
+                          : isMeshNodeSecondDisplayEligible(selectedItem.node)) &&
+                        onOpenWirelessSecondDisplay && (
+                          <Button
                             type="button"
+                            variant="ghost"
+                            size="sm"
                             className="kr-pro-tool-btn"
                             disabled={
                               !selectedItem.online ||
                               (selectedItem.kind === "cloud" && selectedItem.hostDisabled)
                             }
-                            onClick={() =>
-                              onOpenWirelessSecondDisplay(
-                                selectedItem.kind === "connected"
-                                  ? selectedItem.host.host_id
-                                  : selectedItem.node.device_id
-                              )
-                            }
+                            onClick={() => onOpenWirelessSecondDisplay(selectedItem.deviceId)}
                           >
-                            <WirelessSecondDisplayIcon size={16} />
+                            <MonitorUp className="size-3.5" />
                             <span>{t("secondDisplay.shortBtn")}</span>
                           </Button>
                         )}
-
-                      {onOpenPortMapping && (() => {
-                        const devId = selectedItem.deviceId;
-                        const deviceActiveCount = portMappingActiveCountByDevice?.[devId] ?? 0;
-                        const badgeCount =
-                          deviceActiveCount > 0
-                            ? deviceActiveCount
-                            : portMappingTotalActiveCount;
-                        return (
-                          <Button variant="outline" size="xs"
-                            type="button"
-                            className={`kr-pro-tool-btn${deviceActiveCount > 0 ? " selected" : ""}`}
-                            onClick={() => onOpenPortMapping(devId, { autoConnectIfOnline: true })}
-                          >
-                            <svg
-                              width="16"
-                              height="16"
-                              viewBox="0 0 24 24"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="1.85"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                            >
-                              <polyline points="17 2 21 6 17 10" />
-                              <path d="M3 6h18" />
-                              <polyline points="7 14 3 18 7 22" />
-                              <path d="M21 18H3" />
-                            </svg>
-                            <span>{t("portMapping.entryBtn")}</span>
-                            {badgeCount > 0 && (
-                              <span
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  justifyContent: "center",
-                                  minWidth: 18,
-                                  height: 18,
-                                  padding: "0 5px",
-                                  borderRadius: 999,
-                                  fontSize: 11,
-                                  fontWeight: 700,
-                                  lineHeight: 1,
-                                  background: "var(--online-soft)",
-                                  color: "var(--online-text)",
-                                  border: "1px solid var(--online-border)",
-                                }}
-                              >
-                                {badgeCount}
-                              </span>
-                            )}
-                          </Button>
-                        );
-                      })()}
-
-                      <Button variant="ghost" size="xs"
-                        type="button"
-                        className="kr-pro-tool-btn"
-                        disabled={!selectedItem.online}
-                        onClick={() => {
-                          if (selectedItem.kind === "connected") {
-                            onOpenTransferForTarget(
-                              selectedItem.host.host_id,
-                              selectedItem.target.id
-                            );
-                          } else if (selectedItem.online && !selectedItem.hostDisabled) {
-                            onEnterCloudTarget(
-                              selectedItem.node,
-                              selectedItem.target?.id ?? "display-0",
-                              "transfer"
-                            );
-                          }
+                      <PluginActionSlot
+                        slot="device.toolbar"
+                        variant="pro-toolbar"
+                        ctx={{
+                          t,
+                          deviceId: selectedItem.deviceId,
+                          deviceName: selectedItem.displayTitle,
+                          online: selectedItem.online,
+                          connected: selectedItem.kind === "connected",
+                          connecting,
+                          isDesktop,
+                          isAndroidOrVm: selectedAndroidCapable,
+                          hostDisabled:
+                            selectedItem.kind === "cloud" && selectedItem.hostDisabled,
+                          supportsTerminal:
+                            selectedItem.kind === "connected" &&
+                            Boolean(selectedItem.target.capabilities.terminal),
+                          supportsSecondDisplay:
+                            selectedItem.kind === "connected"
+                              ? isDesktopTargetSecondDisplayEligible(selectedItem.target)
+                              : isMeshNodeSecondDisplayEligible(selectedItem.node),
+                          apkInstalling,
+                          onWall,
+                          portMappingCount:
+                            portMappingActiveCountByDevice?.[selectedItem.deviceId] ?? 0,
+                          portMappingTotalCount: portMappingTotalActiveCount,
+                          sshFallbackEnabled: Boolean(
+                            sshFallbackByDevice?.[selectedItem.deviceId]?.enabled
+                          ),
+                          onOpenTerminal: () => {
+                            if (selectedItem.kind === "connected") {
+                              onOpenTerminalForTarget(
+                                selectedItem.host.host_id,
+                                selectedItem.target.id
+                              );
+                            } else if (selectedItem.online && !selectedItem.hostDisabled) {
+                              onEnterCloudTarget(
+                                selectedItem.node,
+                                selectedItem.target?.id ?? "primary",
+                                "terminal"
+                              );
+                            }
+                          },
+                          onOpenSshFallbackTerminal: onOpenSshFallbackTerminal
+                            ? () =>
+                                onOpenSshFallbackTerminal({
+                                  deviceId: selectedItem.deviceId,
+                                  displayName: selectedItem.displayTitle,
+                                  osPlatform: osLabel,
+                                })
+                            : undefined,
+                          onOpenSshFallbackConfig: onOpenSshFallbackConfig
+                            ? () =>
+                                onOpenSshFallbackConfig({
+                                  deviceId: selectedItem.deviceId,
+                                  displayName: selectedItem.displayTitle,
+                                  defaultHostHint:
+                                    selectedItem.kind === "connected"
+                                      ? selectedItem.host.addr
+                                      : selectedItem.node.lan_addrs?.[0] ||
+                                        selectedItem.node.wan_addrs?.[0] ||
+                                        "",
+                                })
+                            : undefined,
+                          onOpenSecondDisplay: onOpenWirelessSecondDisplay
+                            ? () =>
+                                onOpenWirelessSecondDisplay(
+                                  selectedItem.kind === "connected"
+                                    ? selectedItem.host.host_id
+                                    : selectedItem.node.device_id
+                                )
+                            : undefined,
+                          onOpenPortMapping: onOpenPortMapping
+                            ? () =>
+                                onOpenPortMapping(selectedItem.deviceId, {
+                                  autoConnectIfOnline: true,
+                                })
+                            : undefined,
+                          onOpenTransfer: () => {
+                            if (selectedItem.kind === "connected") {
+                              onOpenTransferForTarget(
+                                selectedItem.host.host_id,
+                                selectedItem.target.id
+                              );
+                            } else if (selectedItem.online && !selectedItem.hostDisabled) {
+                              onEnterCloudTarget(
+                                selectedItem.node,
+                                selectedItem.target?.id ?? "display-0",
+                                "transfer"
+                              );
+                            }
+                          },
+                          onToggleWallPin: toggleSelectedWallPin,
+                          onInstallApk: () => void handleInstallApkQuick(),
                         }}
-                      >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-                        </svg>
-                        <span>{t("proHome.toolFileTransfer")}</span>
-                      </Button>
+                      />
 
                       <Button variant="ghost" size="xs"
                         type="button"
@@ -2427,38 +2587,6 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         </svg>
                         <span>{t("proHome.toolViewMode")}</span>
                       </Button>
-
-                      <Button variant="ghost" size="xs"
-                        type="button"
-                        className={`kr-pro-tool-btn${onWall ? " selected" : ""}`}
-                        onClick={toggleSelectedWallPin}
-                      >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                          <rect x="3" y="3" width="8" height="8" rx="1.5" />
-                          <rect x="13" y="3" width="8" height="8" rx="1.5" />
-                          <rect x="3" y="13" width="8" height="8" rx="1.5" />
-                          <rect x="13" y="13" width="8" height="8" rx="1.5" />
-                        </svg>
-                        <span>
-                          {onWall ? t("proHome.toolOnScreenWall") : t("proHome.toolMultiScreen")}
-                        </span>
-                      </Button>
-
-                      {selectedAndroidCapable && (
-                        <Button variant="ghost" size="xs"
-                          type="button"
-                          className="kr-pro-tool-btn"
-                          disabled={selectedItem.kind !== "connected" || apkInstalling}
-                          onClick={() => void handleInstallApkQuick()}
-                        >
-                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                            <polyline points="7 10 12 15 17 10" />
-                            <line x1="12" y1="15" x2="12" y2="3" />
-                          </svg>
-                          <span>{t("proHome.toolInstallApk")}</span>
-                        </Button>
-                      )}
 
                       {isVm &&
                         selectedItem.kind === "connected" &&
@@ -3230,6 +3358,16 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         onRenameGroup={renameGroup}
         onDeleteGroup={deleteGroup}
         onToggleDeviceInGroup={toggleDeviceInGroup}
+      />
+      <BatchHostOtaModal
+        open={batchOtaOpen}
+        onClose={() => setBatchOtaOpen(false)}
+        t={t}
+        connectedHosts={hosts}
+        cloudNodes={cloudNodes}
+        bookmarks={bookmarks}
+        localDeviceId={selfDeviceId}
+        onShowToast={onShowToast}
       />
     </div>
   );

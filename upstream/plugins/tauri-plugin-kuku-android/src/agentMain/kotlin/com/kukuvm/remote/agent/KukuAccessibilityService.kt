@@ -2,6 +2,7 @@ package com.kukuvm.remote.agent
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -87,11 +88,50 @@ class KukuAccessibilityService : AccessibilityService() {
         )
     }
 
+    @Volatile
+    private var cachedDisplayW: Int = 0
+    @Volatile
+    private var cachedDisplayH: Int = 0
+    private val cachedDisplayAtMs = AtomicLong(0L)
+    private var displayListenerRegistered: Boolean = false
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) invalidateDisplaySizeCache()
+        }
+
+        override fun onDisplayRemoved(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) invalidateDisplaySizeCache()
+        }
+
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) invalidateDisplaySizeCache()
+        }
+    }
+
+    private fun invalidateDisplaySizeCache() {
+        cachedDisplayAtMs.set(0L)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        invalidateDisplaySizeCache()
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         synthesizer = AccessibilitySlotSynthesizer(this)
         instance = this
         serviceConnected.set(true)
+        if (!displayListenerRegistered) {
+            val dm = getSystemService(DISPLAY_SERVICE) as? DisplayManager
+            if (dm != null) {
+                runCatching {
+                    dm.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+                    displayListenerRegistered = true
+                }
+            }
+        }
+        invalidateDisplaySizeCache()
         pushNativeA11yStatus(true)
         if (activeRemoteSessions.get() > 0 ||
             hasActivePendingApproval() ||
@@ -112,7 +152,12 @@ class KukuAccessibilityService : AccessibilityService() {
                 synthesizer?.releaseAllPointers()
             }
             if (changed) {
-                if (!SensitiveAppPrivacyShield.isShieldActive() && activeRemoteSessions.get() > 0) {
+                val screenInteractive =
+                    (getSystemService(POWER_SERVICE) as? PowerManager)?.isInteractive != false
+                if (!SensitiveAppPrivacyShield.isShieldActive() &&
+                    activeRemoteSessions.get() > 0 &&
+                    screenInteractive
+                ) {
                     KukuMediaProjectionService.requestSyncFrame()
                 }
                 refreshOverlaysOnMain()
@@ -146,6 +191,12 @@ class KukuAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        if (displayListenerRegistered) {
+            val dm = getSystemService(DISPLAY_SERVICE) as? DisplayManager
+            runCatching { dm?.unregisterDisplayListener(displayListener) }
+            displayListenerRegistered = false
+        }
+        invalidateDisplaySizeCache()
         hideSafetyNoticeOverlayImmediate()
         SensitiveAppPrivacyShield.reset()
         hideGuardOverlay()
@@ -168,23 +219,72 @@ class KukuAccessibilityService : AccessibilityService() {
         ).toInt()
 
     private fun realDisplaySize(): Pair<Int, Int> {
+        val now = SystemClock.elapsedRealtime()
+        val cachedAt = cachedDisplayAtMs.get()
+        val cw = cachedDisplayW
+        val ch = cachedDisplayH
+        if (cw > 0 && ch > 0 && cachedAt > 0L && (now - cachedAt) < 1_000L) {
+            return cw to ch
+        }
+        val (w, h) = queryRealDisplaySize()
+        cachedDisplayW = w
+        cachedDisplayH = h
+        cachedDisplayAtMs.set(now)
+        return w to h
+    }
+
+    private fun queryRealDisplaySize(): Pair<Int, Int> {
         val dmService = getSystemService(DISPLAY_SERVICE) as? DisplayManager
         val disp = dmService?.getDisplay(Display.DEFAULT_DISPLAY)
         if (disp != null) {
-            val realMetrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            runCatching { disp.getRealMetrics(realMetrics) }
-            if (realMetrics.widthPixels > 0 && realMetrics.heightPixels > 0) {
-                return realMetrics.widthPixels.coerceAtLeast(360) to
-                    realMetrics.heightPixels.coerceAtLeast(360)
-            }
+            val rot = runCatching { disp.rotation }.getOrDefault(Surface.ROTATION_0)
+            val swapped = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
             val mode = runCatching { disp.mode }.getOrNull()
-            if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
-                val rot = runCatching { disp.rotation }.getOrDefault(Surface.ROTATION_0)
-                val swapped = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
-                val w = if (swapped) mode.physicalHeight else mode.physicalWidth
-                val h = if (swapped) mode.physicalWidth else mode.physicalHeight
-                return w.coerceAtLeast(360) to h.coerceAtLeast(360)
+            val expW = if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                if (swapped) mode.physicalHeight else mode.physicalWidth
+            } else 0
+            val expH = if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                if (swapped) mode.physicalWidth else mode.physicalHeight
+            } else 0
+
+            var rawW = 0
+            var rawH = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val displayCtx = runCatching { createDisplayContext(disp) }.getOrNull() ?: this
+                val displayWm = displayCtx.getSystemService(WINDOW_SERVICE) as? WindowManager
+                val bounds = displayWm?.let { runCatching { it.maximumWindowMetrics.bounds }.getOrNull() }
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    rawW = bounds.width()
+                    rawH = bounds.height()
+                }
+            }
+            if (rawW <= 0 || rawH <= 0) {
+                val realMetrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                runCatching { disp.getRealMetrics(realMetrics) }
+                if (realMetrics.widthPixels > 0 && realMetrics.heightPixels > 0) {
+                    rawW = realMetrics.widthPixels
+                    rawH = realMetrics.heightPixels
+                }
+            }
+            if (expW > 0 && expH > 0) {
+                if (rawW <= 0 || rawH <= 0) {
+                    rawW = expW
+                    rawH = expH
+                } else {
+                    val expLandscape = expW > expH
+                    val expPortrait = expH > expW
+                    val rawLandscape = rawW > rawH
+                    val rawPortrait = rawH > rawW
+                    if ((expLandscape && rawPortrait) || (expPortrait && rawLandscape)) {
+                        val tmp = rawW
+                        rawW = rawH
+                        rawH = tmp
+                    }
+                }
+            }
+            if (rawW > 0 && rawH > 0) {
+                return rawW.coerceAtLeast(360) to rawH.coerceAtLeast(360)
             }
         }
         val wm = getSystemService(WINDOW_SERVICE) as? WindowManager
@@ -255,11 +355,24 @@ class KukuAccessibilityService : AccessibilityService() {
         )
     }
 
+    fun lockScreen(): Boolean = performNav(GlobalNavAction.LOCK_SCREEN)
+
     fun performNav(action: GlobalNavAction): Boolean {
         if (SensitiveAppPrivacyShield.isShieldActive()) {
             return false
         }
-        return synthesizer?.performGlobalNav(action) ?: false
+        val synth = synthesizer ?: return false
+        if (action == GlobalNavAction.LOCK_SCREEN) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+                return false
+            }
+            KukuMediaProjectionService.onExplicitRemoteLockScreen()
+        }
+        val ok = synth.performGlobalNav(action)
+        if (!ok && action == GlobalNavAction.LOCK_SCREEN) {
+            KukuMediaProjectionService.clearExplicitRemoteLockScreen()
+        }
+        return ok
     }
 
     fun adjustSystemVolume(direction: Int): Boolean {
@@ -274,11 +387,14 @@ class KukuAccessibilityService : AccessibilityService() {
     fun wakeDeviceScreen(): Boolean {
         val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return false
         return runCatching {
+            KukuMediaProjectionService.onExplicitRemoteWakeScreen()
             @Suppress("DEPRECATION")
             val wl = pm.newWakeLock(
                 PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
                 "kuku:remote_a11y_wake",
-            )
+            ).apply {
+                setReferenceCounted(false)
+            }
             wl.acquire(3_000L)
             true
         }.getOrDefault(false)
@@ -507,8 +623,13 @@ class KukuAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun guardWindowFlags(): Int =
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+
     private fun showOrUpdateGuardOverlayImmediate(count: Int, peerName: String, activityText: String) {
         val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return
+        val desiredFlags = guardWindowFlags()
         val isPrivacyShieldTitle = peerName.startsWith("隐私保护中")
         val titleStr = if (isPrivacyShieldTitle) {
             peerName
@@ -522,6 +643,11 @@ class KukuAccessibilityService : AccessibilityService() {
         if (existing != null && guardOverlayMode == "active") {
             guardTitleView?.text = titleStr
             guardSubView?.text = activityText
+            val lp = guardLayoutParams
+            if (lp != null && lp.flags != desiredFlags) {
+                lp.flags = desiredFlags
+                runCatching { wm.updateViewLayout(existing, lp) }
+            }
             return
         }
         if (existing != null) {
@@ -642,8 +768,7 @@ class KukuAccessibilityService : AccessibilityService() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            desiredFlags,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -702,10 +827,17 @@ class KukuAccessibilityService : AccessibilityService() {
     private fun showOrUpdateMiniGuardOverlayImmediate(activeCount: Int, standbyOnly: Boolean) {
         val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return
         val expectedMode = if (standbyOnly) "mini_standby" else "mini_active"
-        if (guardOverlayView != null && guardOverlayMode == expectedMode) {
+        val desiredFlags = guardWindowFlags()
+        val existing = guardOverlayView
+        if (existing != null && guardOverlayMode == expectedMode) {
+            val lp = guardLayoutParams
+            if (lp != null && lp.flags != desiredFlags) {
+                lp.flags = desiredFlags
+                runCatching { wm.updateViewLayout(existing, lp) }
+            }
             return
         }
-        if (guardOverlayView != null) {
+        if (existing != null) {
             hideGuardOverlayImmediate()
         }
 
@@ -744,8 +876,7 @@ class KukuAccessibilityService : AccessibilityService() {
             sizePx,
             sizePx,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            desiredFlags,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.END

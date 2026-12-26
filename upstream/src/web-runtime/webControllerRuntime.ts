@@ -5,6 +5,7 @@
  * Implements the full `remoteApi` controller command & event contract in pure browser TypeScript
  * backed by `krpTransport.worker.ts` + `kuku_web_wasm.wasm` and 100% browser-local persistence.
  */
+import { extractRemoteDiagSummaryFromZipBytes } from "../utils/feedbackRemoteDiag.ts";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -16,6 +17,12 @@ import type {
   ClientAnnouncementItem,
   CloudFeedbackFollowUpRequest,
   CloudFeedbackFollowUpResponse,
+  CloudKeymapImportResponse,
+  CloudKeymapPlanDetail,
+  CloudKeymapPlanSummary,
+  CloudKeymapPlanUpsertRequest,
+  CloudKeymapShareRequest,
+  CloudKeymapShareResponse,
   CloudFeedbackLookupTicket,
   CloudFeedbackStatusItem,
   CloudFeedbackSubmitRequest,
@@ -27,9 +34,12 @@ import type {
   DynamicNetworkProfile,
   EntitlementPolicy,
   ExecCommandOutcome,
+  ExportedDiagnosticZip,
+  RemoteHostDiagnosticLogSummary,
   HostTotpStatusView,
   HotUiBootDescriptor,
   InputDomainEvent,
+  KeepAwakeStatus,
   KeymapProfile,
   LinuxPreloginStatus,
   MacosPreloginStatus,
@@ -67,7 +77,7 @@ import type {
 import {
   resolveStreamQualityWire,
   SELF_HOSTED_FALLBACK_CONSENT_PREFIX,
-} from "../types/remote";
+} from "../types/remote.ts";
 import {
   buildSelfHostedBridgeHostRelayUrl,
   deriveDeterministicPeerCode,
@@ -75,21 +85,21 @@ import {
   resolveActiveWebSelfHostedRelayFromParts,
   resolveWebPeerConnectPlan,
   WEB_OFFICIAL_RELAY_OVERRIDE_ID,
-} from "./webRelayRouting";
-import { logDiag } from "../utils/diagLogger";
+} from "./webRelayRouting.ts";
+import { logDiag } from "../utils/diagLogger.ts";
 import {
   decodeRelayBundleCode,
   encodeRelayBundleCode,
   sanitizeRelayNodeForBundle,
   upsertImportedRelayNodes,
-} from "../utils/relayNodeCode";
-import { CLOUD_COMPILED_IN, CLOUD_DISABLED_ERROR } from "../config/cloudFeature";
-import { loadKukuWebWasm } from "./wasmCryptoBridge";
+} from "../utils/relayNodeCode.ts";
+import { CLOUD_COMPILED_IN, CLOUD_DISABLED_ERROR } from "../config/cloudFeature.ts";
+import type { KukuWebWasmKernel } from "./wasmCryptoBridge.ts";
 import {
   buildWebSessionPopHeaders,
   calibrateWebServerClockFromEpochMs,
   calibrateWebServerClockFromHttpDate,
-} from "./webSessionPop";
+} from "./webSessionPop.ts";
 import {
   DEFAULT_CONTROL_REMOTE_URL,
   getOrCreateWebDeviceIdentity,
@@ -100,6 +110,7 @@ import {
   loadWebAuthSession,
   loadWebBookmarks,
   loadWebRelaySyncPassphrase,
+  loadWebSessionPrefsSyncPassphrase,
   loadWebUiPreferences,
   type PersistedWebAuthSession,
   PIONEER_FREE_POLICY,
@@ -110,10 +121,23 @@ import {
   saveSelfHostedRelays,
   saveWebAuthSession,
   saveWebRelaySyncPassphrase,
+  saveWebSessionPrefsSyncPassphrase,
   saveWebUiPreferences,
   updateWebDeviceName,
   upsertWebBookmark,
-} from "./webLocalStorage";
+} from "./webLocalStorage.ts";
+
+let wasmCryptoBridgeModPromise: Promise<typeof import("./wasmCryptoBridge.ts")> | null = null;
+
+function getWasm(): Promise<KukuWebWasmKernel> {
+  if (!wasmCryptoBridgeModPromise) {
+    wasmCryptoBridgeModPromise = import("./wasmCryptoBridge.ts").catch((err) => {
+      wasmCryptoBridgeModPromise = null;
+      throw err;
+    });
+  }
+  return wasmCryptoBridgeModPromise.then((mod) => mod.loadKukuWebWasm());
+}
 
 declare const __KUKU_WEB_BUILD_VERSION__: string | undefined;
 
@@ -591,6 +615,84 @@ async function cloudFetchJson<T>(
   return (await resp.json()) as T;
 }
 
+let inflightWebAuthRefresh: Promise<PersistedWebAuthSession | null> | null = null;
+
+async function refreshWebAuthSessionForRetry(
+  cur: PersistedWebAuthSession
+): Promise<PersistedWebAuthSession | null> {
+  if (!cur.refresh_token) return null;
+  const latest = loadWebAuthSession();
+  if (latest?.access_token && latest.access_token !== cur.access_token) {
+    return latest;
+  }
+  if (inflightWebAuthRefresh) {
+    return inflightWebAuthRefresh;
+  }
+  const run = (async () => {
+    try {
+      const dev = getOrCreateWebDeviceIdentity();
+      const refreshed = await cloudFetchJson<CloudLoginApiResponse>(
+        `${cur.cloud_base_url}/v1/auth/refresh`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            refresh_token: cur.refresh_token,
+            device_id: dev.device_id,
+          }),
+        }
+      );
+      persistCloudLogin(
+        cur.cloud_base_url,
+        refreshed,
+        cur.trust_mode,
+        cur.temp_idle_timeout_mins
+      );
+      return loadWebAuthSession();
+    } catch (err) {
+      if (isAuthRevokedHttpError(err)) {
+        forceSignOutWebSession("unauthorized");
+      }
+      return null;
+    }
+  })().finally(() => {
+    inflightWebAuthRefresh = null;
+  });
+  inflightWebAuthRefresh = run;
+  return run;
+}
+
+async function cloudFetchJsonAuthed<T>(
+  path: string,
+  init: RequestInit = {},
+  requireAuth = true
+): Promise<T> {
+  const cur = loadWebAuthSession();
+  if (requireAuth && !cur?.access_token) {
+    throw new Error("unauthorized");
+  }
+  const base = cur?.cloud_base_url || normalizeCloudOrigin();
+  const tok = cur?.access_token ?? null;
+  try {
+    return await cloudFetchJson<T>(`${base}${path}`, init, tok);
+  } catch (err) {
+    if (
+      err instanceof CloudHttpError &&
+      err.status === 401 &&
+      cur?.refresh_token
+    ) {
+      const next = await refreshWebAuthSessionForRetry(cur);
+      if (next?.access_token) {
+        return await cloudFetchJson<T>(
+          `${next.cloud_base_url}${path}`,
+          init,
+          next.access_token
+        );
+      }
+    }
+    throw err;
+  }
+}
+
 function buildAccountSessionView(
   persisted: PersistedWebAuthSession | null,
   cloudError: string | null = null
@@ -886,7 +988,7 @@ function randomHex(byteLen: number): string {
 
 async function getControllerPubkeyHex(): Promise<string> {
   const dev = getOrCreateWebDeviceIdentity();
-  const wasm = await loadKukuWebWasm();
+  const wasm = await getWasm();
   return wasm.ctrlPubkeyFromSeed(new Uint8Array(dev.controller_seed_32));
 }
 
@@ -1441,7 +1543,7 @@ async function streamUploadStagedFile(
   if (!file) {
     throw new Error("Staged local file not found; please re-select or drag the file again");
   }
-  const wasm = await loadKukuWebWasm();
+  const wasm = await getWasm();
   const hasher = wasm.createStreamingSha256();
   for (let off = 0; off < file.size; off += 1024 * 1024) {
     const chunkBuf = await file.slice(off, Math.min(file.size, off + 1024 * 1024)).arrayBuffer();
@@ -1654,10 +1756,56 @@ async function tryInvokeCloudCommand<T>(
   args: Record<string, unknown>
 ): Promise<{ handled: true; value: T } | { handled: false }> {
   switch (cmd) {
+    case "get_cloud_auth_context": {
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const res = await cloudFetchJson(`${base}/v1/auth/context`, { method: "GET" });
+      return { handled: true, value: res as unknown as T };
+    }
+
+    case "get_cloud_auth_captcha": {
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const res = await cloudFetchJson(`${base}/v1/auth/captcha`, { method: "GET" });
+      return { handled: true, value: res as unknown as T };
+    }
+
+    case "send_cloud_auth_email_code": {
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const body: Record<string, unknown> = {
+        purpose: String(args.purpose ?? "register"),
+        email: String(args.email ?? "").trim(),
+      };
+      if (typeof args.captchaId === "string" && args.captchaId.trim()) {
+        body.captchaId = args.captchaId.trim();
+      }
+      if (typeof args.captchaCode === "string" && args.captchaCode.trim()) {
+        body.captchaCode = args.captchaCode.trim();
+      }
+      if (typeof args.turnstileToken === "string" && args.turnstileToken.trim()) {
+        body.turnstileToken = args.turnstileToken.trim();
+      }
+      if (typeof args.locale === "string" && args.locale.trim()) {
+        body.locale = args.locale.trim();
+      }
+      const res = await cloudFetchJson(`${base}/v1/auth/email-code/send`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      return { handled: true, value: res as unknown as T };
+    }
+
     case "sign_in_pioneer_account": {
       const mode = String(args.mode ?? "login");
+      const loginMethod = String(args.loginMethod ?? "password").toLowerCase();
       const email = String(args.email ?? "").trim();
       const password = String(args.password ?? "");
+      const emailCode =
+        typeof args.emailCode === "string" && args.emailCode.trim()
+          ? args.emailCode.trim()
+          : undefined;
+      const turnstileToken =
+        typeof args.turnstileToken === "string" && args.turnstileToken.trim()
+          ? args.turnstileToken.trim()
+          : undefined;
       const displayName =
         typeof args.displayName === "string" && args.displayName.trim()
           ? args.displayName.trim()
@@ -1673,8 +1821,14 @@ async function tryInvokeCloudCommand<T>(
         };
       }
 
-      const endpoint = mode === "register" ? "/v1/auth/register" : "/v1/auth/login";
-      const body =
+      const isEmailCodeLogin = mode !== "register" && loginMethod === "email_code";
+      const endpoint =
+        mode === "register"
+          ? "/v1/auth/register"
+          : isEmailCodeLogin
+            ? "/v1/auth/login-code"
+            : "/v1/auth/login";
+      const body: Record<string, unknown> =
         mode === "register"
           ? {
               email,
@@ -1686,22 +1840,44 @@ async function tryInvokeCloudCommand<T>(
               node_kind: "mac_os_desktop",
               apk_flavor: "controller",
               public_key_hex: pubkeyHex,
+              supports_turnstile: true,
+              ...(emailCode ? { email_code: emailCode } : {}),
+              ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
             }
-          : {
-              email,
-              password,
-              device_id: dev.device_id,
-              device_name: dev.device_name,
-              os_platform: "web",
-              node_kind: "mac_os_desktop",
-              apk_flavor: "controller",
-              public_key_hex: pubkeyHex,
-              supports_mfa: true,
-            };
+          : isEmailCodeLogin
+            ? {
+                email,
+                email_code: emailCode ?? "",
+                device_id: dev.device_id,
+                device_name: dev.device_name,
+                os_platform: "web",
+                node_kind: "mac_os_desktop",
+                apk_flavor: "controller",
+                public_key_hex: pubkeyHex,
+                supports_mfa: true,
+                supports_turnstile: true,
+                ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
+              }
+            : {
+                email,
+                password,
+                device_id: dev.device_id,
+                device_name: dev.device_name,
+                os_platform: "web",
+                node_kind: "mac_os_desktop",
+                apk_flavor: "controller",
+                public_key_hex: pubkeyHex,
+                supports_mfa: true,
+                supports_turnstile: true,
+                ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
+              };
 
       const login = await cloudFetchJson<CloudLoginApiResponse>(`${base}${endpoint}`, {
         method: "POST",
-        headers: { "x-kuku-mfa-supported": "1" },
+        headers: {
+          "x-kuku-mfa-supported": "1",
+          "x-kuku-turnstile-supported": "1",
+        },
         body: JSON.stringify(body),
       });
       if (login?.mfa_required && login?.mfa_challenge_token) {
@@ -2022,7 +2198,7 @@ async function tryInvokeCloudCommand<T>(
           method: "POST",
           body: JSON.stringify({
             email: String(args.email ?? "").trim(),
-            locale: String(args.locale ?? "zh-CN"),
+            locale: String(args.locale ?? "en"),
           }),
         }
       );
@@ -2615,6 +2791,100 @@ async function tryInvokeCloudCommand<T>(
       };
     }
 
+    case "list_cloud_official_keymap_plans": {
+      const base = normalizeCloudOrigin();
+      const params = new URLSearchParams();
+      if (typeof args.category === "string" && args.category.trim()) {
+        params.set("category", args.category.trim());
+      }
+      const osVal = typeof args.targetOs === "string" ? args.targetOs : args.target_os;
+      if (typeof osVal === "string" && osVal.trim()) {
+        params.set("target_os", osVal.trim());
+      }
+      if (typeof args.query === "string" && args.query.trim()) {
+        params.set("q", args.query.trim());
+      }
+      const qs = params.toString();
+      const body = await cloudFetchJson<{ items?: CloudKeymapPlanSummary[] }>(
+        `${base}/v1/keymap-plans/official${qs ? `?${qs}` : ""}`
+      );
+      return {
+        handled: true,
+        value: (Array.isArray(body.items) ? body.items : []) as unknown as T,
+      };
+    }
+
+    case "list_cloud_user_keymap_plans": {
+      const body = await cloudFetchJsonAuthed<{ items?: CloudKeymapPlanSummary[] }>(
+        "/v1/keymap-plans/my",
+        {},
+        true
+      );
+      return {
+        handled: true,
+        value: (Array.isArray(body.items) ? body.items : []) as unknown as T,
+      };
+    }
+
+    case "get_cloud_keymap_plan_content": {
+      const planId = encodeURIComponent(String(args.planId ?? args.plan_id ?? "").trim());
+      const detail = await cloudFetchJsonAuthed<CloudKeymapPlanDetail>(
+        `/v1/keymap-plans/content/${planId}`,
+        {},
+        false
+      );
+      return { handled: true, value: detail as unknown as T };
+    }
+
+    case "upsert_cloud_user_keymap_plan": {
+      const payload = args.payload as CloudKeymapPlanUpsertRequest;
+      const detail = await cloudFetchJsonAuthed<CloudKeymapPlanDetail>(
+        "/v1/keymap-plans/my",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+        true
+      );
+      return { handled: true, value: detail as unknown as T };
+    }
+
+    case "delete_cloud_user_keymap_plan": {
+      const planId = encodeURIComponent(String(args.planId ?? args.plan_id ?? "").trim());
+      await cloudFetchJsonAuthed(
+        `/v1/keymap-plans/my/${planId}`,
+        { method: "DELETE" },
+        true
+      );
+      return { handled: true, value: undefined as unknown as T };
+    }
+
+    case "create_cloud_keymap_share_code": {
+      const payload = args.payload as CloudKeymapShareRequest;
+      const resp = await cloudFetchJsonAuthed<CloudKeymapShareResponse>(
+        "/v1/keymap-plans/share",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+        true
+      );
+      return { handled: true, value: resp as unknown as T };
+    }
+
+    case "import_cloud_keymap_share_code": {
+      const base = normalizeCloudOrigin();
+      const shareCode = String(args.shareCode ?? args.share_code ?? "").trim();
+      const resp = await cloudFetchJson<CloudKeymapImportResponse>(
+        `${base}/v1/keymap-plans/import`,
+        {
+          method: "POST",
+          body: JSON.stringify({ share_code: shareCode }),
+        }
+      );
+      return { handled: true, value: resp as unknown as T };
+    }
+
     case "fetch_official_announcements": {
       const base = normalizeCloudOrigin();
       const body = await cloudFetchJson<{ items?: ClientAnnouncementItem[] }>(
@@ -2745,18 +3015,21 @@ export async function webInvoke<T>(
     }
   }
 
-  switch (cmd) {
-    case "get_hot_ui_boot_descriptor": {
-      return {
-        active: false,
-        version: WEB_APP_VERSION,
-        nativeVersion: WEB_APP_VERSION,
-        baseUrl: "",
-        entryJs: "",
-        cssFiles: [],
-      } as unknown as T;
-    }
+  if (
+    !(typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) &&
+    cmd === "get_hot_ui_boot_descriptor"
+  ) {
+    return {
+      active: false,
+      version: WEB_APP_VERSION,
+      nativeVersion: WEB_APP_VERSION,
+      baseUrl: "",
+      entryJs: "",
+      cssFiles: [],
+    } as unknown as T;
+  }
 
+  switch (cmd) {
     case "confirm_hot_ui_healthy":
     case "report_hot_ui_boot_failure":
     case "confirm_app_boot_healthy":
@@ -2765,6 +3038,7 @@ export async function webInvoke<T>(
     case "set_mobile_keep_screen_awake":
     case "trigger_mobile_haptic":
     case "set_host_guard_collapsed":
+    case "set_host_guard_theme_layout":
     case "move_host_guard_window":
       return undefined as unknown as T;
 
@@ -3083,6 +3357,19 @@ export async function webInvoke<T>(
           ? args.passphrase.trim()
           : null;
       saveWebRelaySyncPassphrase(passphrase);
+      return undefined as unknown as T;
+    }
+
+    case "get_session_prefs_sync_passphrase": {
+      return loadWebSessionPrefsSyncPassphrase() as unknown as T;
+    }
+
+    case "set_session_prefs_sync_passphrase": {
+      const passphrase =
+        typeof args.passphrase === "string" && args.passphrase.trim()
+          ? args.passphrase.trim()
+          : null;
+      saveWebSessionPrefsSyncPassphrase(passphrase);
       return undefined as unknown as T;
     }
 
@@ -3717,7 +4004,7 @@ export async function webInvoke<T>(
       const path = String(args.path ?? "");
       const file = stagedBrowserFiles.get(path);
       if (!file) throw new Error("Local APK/APKS file handle expired; please re-select");
-      const wasm = await loadKukuWebWasm();
+      const wasm = await getWasm();
       const bytes = new Uint8Array(await file.arrayBuffer());
       return wasm.inspectApkBytes(bytes, file.name, path) as unknown as T;
     }
@@ -4027,6 +4314,8 @@ export async function webInvoke<T>(
     case "fetch_app_changelogs":
     case "fetch_official_announcements":
     case "lookup_app_feedback_tickets":
+    case "list_cloud_official_keymap_plans":
+    case "list_cloud_user_keymap_plans":
       return [] as unknown as T;
 
     case "get_diagnostic_log_snapshot": {
@@ -4049,6 +4338,20 @@ export async function webInvoke<T>(
     case "clear_diagnostic_logs": {
       diagLines.length = 0;
       return undefined as unknown as T;
+    }
+
+    case "export_remote_host_diagnostic_logs_zip": {
+      return (await exportRemoteHostDiagnosticLogsZip(
+        String(args.hostId ?? ""),
+        args.includeCrashReports !== false
+      )) as unknown as T;
+    }
+
+    case "fetch_remote_host_diagnostic_log_summary": {
+      return (await fetchRemoteHostDiagnosticLogSummary(
+        String(args.hostId ?? ""),
+        typeof args.maxLines === "number" ? args.maxLines : 250
+      )) as unknown as T;
     }
 
     case "get_pending_crash_report":
@@ -4104,6 +4407,7 @@ export async function webInvoke<T>(
         recovery_codes_remaining: 0,
         require_totp_for_trusted: false,
         require_totp_even_with_piv: false,
+        require_totp_for_same_account: false,
       } satisfies HostTotpStatusView as unknown as T;
 
     case "setup_host_totp":
@@ -4149,6 +4453,19 @@ export async function webInvoke<T>(
         filevault_active: false,
         authrestart_supported: false,
       } satisfies MacosPreloginStatus as unknown as T;
+
+    case "get_keep_awake_status":
+    case "set_keep_awake_preferences":
+      return {
+        supported: false,
+        enabled: false,
+        active: false,
+        prevent_lid_sleep: false,
+        lid_sleep_supported: false,
+        platform: "web",
+        method: "idle",
+        detail: "web controller runtime",
+      } satisfies KeepAwakeStatus as unknown as T;
 
     case "get_windows_prelogin_status":
       return {
@@ -4599,6 +4916,135 @@ export async function webInvoke<T>(
       pushWebDiag("WARN", `Unhandled webInvoke command: ${cmd}`);
       throw new Error(`Unsupported command in Web Controller mode (${cmd})`);
   }
+}
+
+const MAX_REMOTE_DIAG_ZIP_BYTES = 2 * 1024 * 1024;
+const MAX_REMOTE_DIAG_ZIP_BASE64_LEN = 2_796_204;
+
+function sanitizeRemoteDiagZipFileName(raw: unknown): string {
+  const s = typeof raw === "string" ? raw : "";
+  const base = s.split(/[\\/]/).pop() ?? "";
+  let cleaned = base.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^[._-]+/, "");
+  if (!cleaned) {
+    cleaned = "kuku-host-diag.zip";
+  }
+  if (!cleaned.toLowerCase().endsWith(".zip")) {
+    cleaned = `${cleaned}.zip`;
+  }
+  if (cleaned.length > 120) {
+    cleaned = `${cleaned.slice(0, 116)}.zip`;
+  }
+  return cleaned;
+}
+
+export async function exportRemoteHostDiagnosticLogsZip(
+  hostId: string,
+  includeCrashReports = true
+): Promise<ExportedDiagnosticZip> {
+  const bundle = (await callWorker("export_remote_host_diagnostic_logs_zip", {
+    hostId,
+    includeCrashReports,
+  })) as Record<string, unknown>;
+
+  const zipBase64 = typeof bundle?.zip_base64 === "string" ? bundle.zip_base64.trim() : "";
+  if (!zipBase64) {
+    throw new Error("diag_export_invalid_base64: missing diagnostic zip payload");
+  }
+  if (zipBase64.length > MAX_REMOTE_DIAG_ZIP_BASE64_LEN) {
+    throw new Error(
+      `diag_export_too_large: base64 payload exceeds ${MAX_REMOTE_DIAG_ZIP_BASE64_LEN} chars`
+    );
+  }
+
+  let bytes: Uint8Array;
+  try {
+    bytes = base64ToBytes(zipBase64);
+  } catch {
+    throw new Error("diag_export_invalid_base64: failed to decode diagnostic zip payload");
+  }
+
+  if (bytes.byteLength > MAX_REMOTE_DIAG_ZIP_BYTES) {
+    throw new Error(
+      `diag_export_too_large: decoded archive exceeds ${MAX_REMOTE_DIAG_ZIP_BYTES} bytes`
+    );
+  }
+  if (
+    bytes.byteLength < 4 ||
+    bytes[0] !== 0x50 ||
+    bytes[1] !== 0x4b ||
+    bytes[2] !== 0x03 ||
+    bytes[3] !== 0x04
+  ) {
+    throw new Error("diag_export_invalid_zip: decoded archive does not start with PK\\x03\\x04");
+  }
+
+  const fileName = sanitizeRemoteDiagZipFileName(bundle.file_name);
+
+  if (typeof document !== "undefined") {
+    const cleanAb = bytes.buffer.slice(
+      bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength
+    ) as ArrayBuffer;
+    const blob = new Blob([cleanAb], { type: "application/zip" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+      a.remove();
+    }, 1000);
+  }
+
+  return {
+    zip_path: fileName,
+    file_name: fileName,
+    size_bytes: bytes.byteLength,
+    entries_count: typeof bundle.entries_count === "number" ? bundle.entries_count : 0,
+    host_id: hostId,
+    host_version: typeof bundle.host_version === "string" ? bundle.host_version : undefined,
+    host_os: typeof bundle.host_os === "string" ? bundle.host_os : undefined,
+    host_arch: typeof bundle.host_arch === "string" ? bundle.host_arch : undefined,
+  };
+}
+
+export async function fetchRemoteHostDiagnosticLogSummary(
+  hostId: string,
+  maxLines = 250
+): Promise<RemoteHostDiagnosticLogSummary> {
+  const bundle = (await callWorker("export_remote_host_diagnostic_logs_zip", {
+    hostId,
+    includeCrashReports: false,
+  })) as Record<string, unknown>;
+
+  const zipBase64 = typeof bundle?.zip_base64 === "string" ? bundle.zip_base64.trim() : "";
+  if (!zipBase64) {
+    throw new Error("diag_export_invalid_base64: missing diagnostic zip payload");
+  }
+  if (zipBase64.length > MAX_REMOTE_DIAG_ZIP_BASE64_LEN) {
+    throw new Error(
+      `diag_export_too_large: base64 payload exceeds ${MAX_REMOTE_DIAG_ZIP_BASE64_LEN} chars`
+    );
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = base64ToBytes(zipBase64);
+  } catch {
+    throw new Error("diag_export_invalid_base64: failed to decode diagnostic zip payload");
+  }
+  return extractRemoteDiagSummaryFromZipBytes(
+    hostId,
+    {
+      host_version: typeof bundle.host_version === "string" ? bundle.host_version : undefined,
+      host_os: typeof bundle.host_os === "string" ? bundle.host_os : undefined,
+      host_arch: typeof bundle.host_arch === "string" ? bundle.host_arch : undefined,
+    },
+    bytes,
+    maxLines
+  );
 }
 
 export type { HotUiBootDescriptor };

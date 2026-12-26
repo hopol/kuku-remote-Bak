@@ -39,18 +39,131 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::remote_session::ActiveRemoteSession;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lang {
-    Zh,
     En,
+    ZhCn,
+    Ja,
+    Es,
+    De,
+    PtBr,
+    Ru,
+    Ko,
+    ZhTw,
+    Fr,
 }
 
 impl Lang {
-    pub fn pick<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+    pub const ALL: [Lang; 10] = [
+        Lang::En,
+        Lang::ZhCn,
+        Lang::ZhTw,
+        Lang::Ja,
+        Lang::Es,
+        Lang::De,
+        Lang::PtBr,
+        Lang::Ru,
+        Lang::Ko,
+        Lang::Fr,
+    ];
+
+    pub const fn code(self) -> &'static str {
         match self {
-            Lang::Zh => zh,
-            Lang::En => en,
+            Lang::En => "en",
+            Lang::ZhCn => "zh-CN",
+            Lang::Ja => "ja",
+            Lang::Es => "es",
+            Lang::De => "de",
+            Lang::PtBr => "pt-BR",
+            Lang::Ru => "ru",
+            Lang::Ko => "ko",
+            Lang::ZhTw => "zh-TW",
+            Lang::Fr => "fr",
         }
+    }
+
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Lang::En => "English",
+            Lang::ZhCn => "简体中文",
+            Lang::Ja => "日本語",
+            Lang::Es => "Español",
+            Lang::De => "Deutsch",
+            Lang::PtBr => "Português (Brasil)",
+            Lang::Ru => "Русский",
+            Lang::Ko => "한국어",
+            Lang::ZhTw => "繁體中文",
+            Lang::Fr => "Français",
+        }
+    }
+
+    pub const fn cjk_tag(self) -> &'static str {
+        match self {
+            Lang::ZhCn => "zh-CN",
+            Lang::ZhTw => "zh-TW",
+            Lang::Ja => "ja",
+            Lang::Ko => "ko",
+            Lang::En | Lang::Es | Lang::De | Lang::PtBr | Lang::Ru | Lang::Fr => "en",
+        }
+    }
+
+    /// Normalizes a BCP-47 / POSIX locale tag into one of the 10 canonical languages.
+    /// Any unsupported, empty, or unknown tag strictly falls back to `Lang::En`.
+    pub fn from_tag(raw: Option<&str>) -> Lang {
+        let Some(raw) = raw else {
+            return Lang::En;
+        };
+        let base = raw.trim().split(['.', '@']).next().unwrap_or_default();
+        if base.is_empty() {
+            return Lang::En;
+        }
+        let norm = base.replace('_', "-").to_ascii_lowercase();
+        if norm == "zh-tw"
+            || norm.starts_with("zh-tw-")
+            || norm == "zh-hk"
+            || norm.starts_with("zh-hk-")
+            || norm == "zh-mo"
+            || norm.starts_with("zh-mo-")
+            || norm == "zh-hant"
+            || norm.starts_with("zh-hant-")
+        {
+            Lang::ZhTw
+        } else if norm == "zh"
+            || norm == "cn"
+            || norm == "zh-cn"
+            || norm.starts_with("zh-cn-")
+            || norm == "zh-sg"
+            || norm.starts_with("zh-sg-")
+            || norm == "zh-hans"
+            || norm.starts_with("zh-hans-")
+        {
+            Lang::ZhCn
+        } else if norm == "ja" || norm.starts_with("ja-") {
+            Lang::Ja
+        } else if norm == "es" || norm.starts_with("es-") {
+            Lang::Es
+        } else if norm == "de" || norm.starts_with("de-") {
+            Lang::De
+        } else if norm == "pt" || norm.starts_with("pt-") {
+            Lang::PtBr
+        } else if norm == "ru" || norm.starts_with("ru-") {
+            Lang::Ru
+        } else if norm == "ko" || norm.starts_with("ko-") {
+            Lang::Ko
+        } else if norm == "fr" || norm.starts_with("fr-") {
+            Lang::Fr
+        } else {
+            // `en`, `en-*`, and any unsupported/unknown tag strictly fall back to `Lang::En`.
+            Lang::En
+        }
+    }
+
+    pub fn cpui_locale(self) -> cpui::Locale {
+        cpui::Locale::for_language(self.cjk_tag()).unwrap_or_else(cpui::Locale::en)
+    }
+
+    pub fn pick<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+        crate::i18n::lookup(self, zh, en)
     }
 }
 
@@ -117,9 +230,12 @@ fn save_lite_endpoint_prefs(
             .map(|(k, v)| (k.clone(), v.as_str().to_owned()))
             .collect(),
     };
-    if let Ok(json) = serde_json::to_vec_pretty(&payload) {
+    if let Ok(json) = serde_json::to_string_pretty(&payload) {
         let _ = std::fs::create_dir_all(data_dir);
-        let _ = std::fs::write(data_dir.join(LITE_DEVICE_ENDPOINTS_FILE), json);
+        let _ = kuku_remote::vault::atomic_write_string(
+            &data_dir.join(LITE_DEVICE_ENDPOINTS_FILE),
+            &json,
+        );
     }
 }
 
@@ -141,6 +257,7 @@ pub fn is_switchable_lite_connect_error(err: &str) -> bool {
         "totp",
         "kicked_by_host_user",
         "self_connection_forbidden",
+        "circular_control_forbidden",
         "agent_shield_paused",
         "manual_approval",
         "manual_rejected",
@@ -185,10 +302,22 @@ pub struct PendingToast {
     pub is_error: bool,
 }
 
+pub struct DebugClientRef(pub Arc<kuku_remote::KrpRemoteClient>);
+
+impl std::fmt::Debug for DebugClientRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DebugClientRef")
+            .field("host_id", &self.0.host_id)
+            .field("addr", &self.0.addr)
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub enum LiteMsg {
     RefreshAll,
     HostStatus(Result<AgentHostStatusView, String>),
+    BootHostRestoreDone(AgentHostStatusView),
     AccountUpdated(Result<AccountSessionView, String>),
     #[cfg(feature = "cloud")]
     SessionSignedOutRemotely(AccountSessionView),
@@ -202,6 +331,16 @@ pub enum LiteMsg {
     QrPolled(Result<DesktopQrLoginChallengeView, String>),
     #[cfg(feature = "cloud")]
     AppSsoChallenge(Result<AppSsoChallengeView, String>),
+    #[cfg(feature = "cloud")]
+    AuthContextLoaded(Result<kuku_proto::CloudAuthContextResponse, String>),
+    #[cfg(feature = "cloud")]
+    EmailCodeSent(Result<kuku_proto::CloudSendAuthEmailCodeResponse, String>),
+    #[cfg(feature = "cloud")]
+    TotpStatusLoaded(Result<kuku_proto::cloud::TotpStatusResponse, String>),
+    #[cfg(feature = "cloud")]
+    SessionPrefsDecryptDone { updated_at_ms: u64, unlocked: bool },
+    #[cfg(feature = "cloud")]
+    SessionPrefsCloudSynced(Result<(AccountSessionView, String), String>),
     #[cfg(feature = "cloud")]
     OfficialRelays(Result<Vec<OfficialRelayNodeCert>, String>),
     RelayRtts(Vec<(String, Option<u32>)>),
@@ -229,6 +368,13 @@ pub enum LiteMsg {
         host_id: String,
         reason: String,
     },
+    RemoteUpgraded {
+        host_id: String,
+        session_uid: u64,
+        new_client: DebugClientRef,
+        transport_kind: kuku_proto::TransportPathKind,
+        probe_node: Option<MeshNodeSummary>,
+    },
     RemoteHybridGfxAck {
         host_id: String,
         target_id: String,
@@ -236,6 +382,10 @@ pub enum LiteMsg {
         fallback_reason: Option<kuku_proto::HybridGfxFallbackReason>,
     },
     RemoteClipboardPulled(Result<String, String>),
+    Toast {
+        message: String,
+        is_error: bool,
+    },
     RemoteDisplayModes {
         host_id: String,
         target_id: String,
@@ -576,6 +726,7 @@ pub struct LiteAppState {
     pub host_totp_last_recovery_codes: Vec<String>,
     pub host_totp_require_trusted_toggle: bool,
     pub host_totp_require_piv_toggle: bool,
+    pub host_totp_require_same_account_toggle: bool,
     pub host_min_direct_encryption_mode: String,
     pub allow_terminal_toggle: bool,
     pub allow_power_toggle: bool,
@@ -583,6 +734,15 @@ pub struct LiteAppState {
     pub win_host_elevate_prompt_open: bool,
     pub mcp_allowed_toggle: bool,
     pub allow_host_hybrid_gfx_toggle: bool,
+    #[cfg(target_os = "windows")]
+    pub win_encoder_pref: kuku_remote::win_enc::HostVideoEncoderPreference,
+    #[cfg(target_os = "windows")]
+    pub win_video_adapters: Vec<kuku_remote::win_enc::HostVideoAdapterInfo>,
+    #[cfg(target_os = "windows")]
+    pub win_adapters_loaded: bool,
+    #[cfg(target_os = "windows")]
+    pub win_adapters_rx:
+        Option<std::sync::mpsc::Receiver<Vec<kuku_remote::win_enc::HostVideoAdapterInfo>>>,
     pub mcp_exec_toggle: bool,
     pub mcp_read_toggle: bool,
     pub mcp_write_toggle: bool,
@@ -601,6 +761,16 @@ pub struct LiteAppState {
     #[cfg(feature = "cloud")]
     pub display_name_input: String,
     #[cfg(feature = "cloud")]
+    pub auth_context: Option<kuku_proto::CloudAuthContextResponse>,
+    #[cfg(feature = "cloud")]
+    pub auth_context_loaded: bool,
+    #[cfg(feature = "cloud")]
+    pub email_code_input: String,
+    #[cfg(feature = "cloud")]
+    pub login_with_email_code: bool,
+    #[cfg(feature = "cloud")]
+    pub email_code_cooldown_until_ms: u64,
+    #[cfg(feature = "cloud")]
     pub mfa_challenge_token: Option<String>,
     #[cfg(feature = "cloud")]
     pub mfa_email_hint: String,
@@ -618,6 +788,22 @@ pub struct LiteAppState {
     pub app_sso_challenge: Option<AppSsoChallengeView>,
     #[cfg(feature = "cloud")]
     pub qr_poll_shutdown: Option<tokio::sync::watch::Sender<bool>>,
+    #[cfg(feature = "cloud")]
+    pub account_totp_enabled: Option<bool>,
+    #[cfg(feature = "cloud")]
+    pub account_totp_loading: bool,
+    #[cfg(feature = "cloud")]
+    pub session_prefs_sync_totp_code_input: String,
+    #[cfg(feature = "cloud")]
+    pub session_prefs_sync_totp_use_recovery: bool,
+    #[cfg(feature = "cloud")]
+    pub session_prefs_sync_passphrase_input: String,
+    #[cfg(feature = "cloud")]
+    pub session_prefs_sync_needs_unlock: bool,
+    #[cfg(feature = "cloud")]
+    pub last_merged_session_prefs_ts: u64,
+    #[cfg(feature = "cloud")]
+    pub session_prefs_decrypt_inflight_ts: u64,
     #[cfg(feature = "cloud")]
     pub qr_poll_active_id: Option<String>,
 
@@ -668,17 +854,20 @@ pub struct LiteAppState {
     pub direct_pin_input: String,
     pub peer_code_input: String,
     pub selected_relay_idx: usize,
-    pub active_remote: Option<ActiveRemoteSession>,
+    pub remote_sessions: Vec<ActiveRemoteSession>,
+    pub active_remote_host_id: Option<String>,
     pub preferred_endpoints: HashMap<String, String>,
     pub device_route_overrides: HashMap<String, kuku_remote::p2p_config::ConnectionRouteMode>,
     pub endpoint_probes: HashMap<String, Vec<kuku_remote::DirectEndpointProbeResult>>,
     pub endpoint_probing: HashSet<String>,
     pub last_mesh_connect_attempt: Option<(MeshNodeSummary, Option<String>)>,
     pub failed_connect_ctx: Option<FailedConnectContext>,
+    pub connecting_target_key: Option<String>,
     pub custom_endpoint_draft: String,
     pub prev_mouse_buttons: u8,
     pub prev_mouse_norm: Option<(i32, i32)>,
     pub remote_fullscreen: bool,
+    pub remote_view_show_hub: bool,
     pub remote_hud_hidden: bool,
     pub remote_hud_hover_revealed: bool,
     pub remote_hud_popover_open: bool,
@@ -701,6 +890,37 @@ pub struct LiteAppState {
     pub demo_krp_port: Option<u16>,
 }
 
+/// Returns `(slot_idx, replace_existing)` when attaching a remote session tab.
+pub(crate) fn plan_remote_tab_attach(host_ids: &[&str], new_host_id: &str) -> (usize, bool) {
+    if let Some(pos) = host_ids.iter().position(|id| *id == new_host_id) {
+        (pos, true)
+    } else {
+        (host_ids.len(), false)
+    }
+}
+
+/// Returns the promoted active `host_id` after removing the session at `removed_pos`.
+pub(crate) fn next_active_host_after_remove(
+    remaining_host_ids: &[&str],
+    removed_pos: usize,
+    removed_was_active: bool,
+    current_active_host_id: Option<&str>,
+) -> Option<String> {
+    if remaining_host_ids.is_empty() {
+        return None;
+    }
+    if removed_was_active {
+        let next_idx = removed_pos.min(remaining_host_ids.len() - 1);
+        Some(remaining_host_ids[next_idx].to_owned())
+    } else if let Some(cur) = current_active_host_id
+        && remaining_host_ids.contains(&cur)
+    {
+        Some(cur.to_owned())
+    } else {
+        Some(remaining_host_ids[0].to_owned())
+    }
+}
+
 impl LiteAppState {
     pub fn new(
         rt: Arc<Runtime>,
@@ -712,10 +932,11 @@ impl LiteAppState {
         let account = ops::get_account_session(&backend);
         let ui_prefs = ops::get_ui_preferences(&backend);
         let dark_mode = ui_prefs.theme.as_deref() != Some("light");
-        let lang = match ui_prefs.language.as_deref() {
-            Some("en") | Some("en-US") => Lang::En,
-            _ => Lang::Zh,
-        };
+        let lang = ui_prefs
+            .language
+            .as_deref()
+            .map(|s| Lang::from_tag(Some(s)))
+            .unwrap_or_else(crate::i18n::detect_os_locale);
         let self_hosted_relays = ops::list_self_hosted_relays(&backend);
         let private_cloud = ops::get_private_cloud_config(&backend);
         let proxy_settings = ops::get_network_proxy_settings(&backend);
@@ -758,6 +979,7 @@ impl LiteAppState {
             host_totp_last_recovery_codes: Vec::new(),
             host_totp_require_trusted_toggle: host_status.require_totp_for_trusted,
             host_totp_require_piv_toggle: host_status.require_totp_even_with_piv,
+            host_totp_require_same_account_toggle: host_status.require_totp_for_same_account,
             host_min_direct_encryption_mode: ui_prefs.host_min_direct_encryption_mode.clone(),
             allow_terminal_toggle: host_status.allow_remote_terminal,
             allow_power_toggle: host_status.allow_guest_power_control,
@@ -769,6 +991,14 @@ impl LiteAppState {
             win_host_elevate_prompt_open: false,
             mcp_allowed_toggle: host_status.mcp_allowed,
             allow_host_hybrid_gfx_toggle: host_status.allow_host_hybrid_gfx,
+            #[cfg(target_os = "windows")]
+            win_encoder_pref: ops::get_host_video_encoder_preference(&backend),
+            #[cfg(target_os = "windows")]
+            win_video_adapters: Vec::new(),
+            #[cfg(target_os = "windows")]
+            win_adapters_loaded: false,
+            #[cfg(target_os = "windows")]
+            win_adapters_rx: None,
             mcp_exec_toggle: host_status.mcp_allow_terminal_exec,
             mcp_read_toggle: host_status.mcp_allow_file_read,
             mcp_write_toggle: host_status.mcp_allow_file_write,
@@ -785,6 +1015,16 @@ impl LiteAppState {
             password_input: String::new(),
             #[cfg(feature = "cloud")]
             display_name_input: account.display_name.clone().unwrap_or_default(),
+            #[cfg(feature = "cloud")]
+            auth_context: None,
+            #[cfg(feature = "cloud")]
+            auth_context_loaded: false,
+            #[cfg(feature = "cloud")]
+            email_code_input: String::new(),
+            #[cfg(feature = "cloud")]
+            login_with_email_code: false,
+            #[cfg(feature = "cloud")]
+            email_code_cooldown_until_ms: 0,
             #[cfg(feature = "cloud")]
             mfa_challenge_token: None,
             #[cfg(feature = "cloud")]
@@ -805,6 +1045,23 @@ impl LiteAppState {
             qr_poll_shutdown: None,
             #[cfg(feature = "cloud")]
             qr_poll_active_id: None,
+            #[cfg(feature = "cloud")]
+            account_totp_enabled: None,
+            #[cfg(feature = "cloud")]
+            account_totp_loading: false,
+            #[cfg(feature = "cloud")]
+            session_prefs_sync_totp_code_input: String::new(),
+            #[cfg(feature = "cloud")]
+            session_prefs_sync_totp_use_recovery: false,
+            #[cfg(feature = "cloud")]
+            session_prefs_sync_passphrase_input: ops::get_session_prefs_sync_passphrase(&backend)
+                .unwrap_or_default(),
+            #[cfg(feature = "cloud")]
+            session_prefs_sync_needs_unlock: false,
+            #[cfg(feature = "cloud")]
+            last_merged_session_prefs_ts: 0,
+            #[cfg(feature = "cloud")]
+            session_prefs_decrypt_inflight_ts: 0,
 
             editing_relay_id: None,
             new_relay_name: String::new(),
@@ -874,17 +1131,20 @@ impl LiteAppState {
             direct_pin_input: String::new(),
             peer_code_input: String::new(),
             selected_relay_idx: 0,
-            active_remote: None,
+            remote_sessions: Vec::new(),
+            active_remote_host_id: None,
             preferred_endpoints,
             device_route_overrides,
             endpoint_probes: HashMap::new(),
             endpoint_probing: HashSet::new(),
             last_mesh_connect_attempt: None,
             failed_connect_ctx: None,
+            connecting_target_key: None,
             custom_endpoint_draft: String::new(),
             prev_mouse_buttons: 0,
             prev_mouse_norm: None,
             remote_fullscreen: false,
+            remote_view_show_hub: false,
             remote_hud_hidden: false,
             remote_hud_hover_revealed: false,
             remote_hud_popover_open: false,
@@ -943,6 +1203,8 @@ impl LiteAppState {
         };
         self.diag_snapshot = None;
         self.relay_rtts.clear();
+        self.connecting_target_key = None;
+        self.remote_view_show_hub = false;
         self.preferred_self_hosted_relay_id.clear();
         self.preferred_official_relay_id.clear();
         kuku_remote::zeroize_string(&mut self.direct_pin_input);
@@ -955,6 +1217,14 @@ impl LiteAppState {
         kuku_remote::zeroize_string(&mut self.new_relay_token);
         kuku_remote::zeroize_string(&mut self.relay_passphrase_input);
         kuku_remote::zeroize_string(&mut self.proxy_custom_url_input);
+        #[cfg(feature = "cloud")]
+        {
+            kuku_remote::zeroize_string(&mut self.session_prefs_sync_passphrase_input);
+            kuku_remote::zeroize_string(&mut self.session_prefs_sync_totp_code_input);
+            self.session_prefs_decrypt_inflight_ts = 0;
+        }
+        kuku_remote::clear_portable_ram_session_prefs_passphrase();
+        crate::host_display_prefs::clear_portable_ram_host_display_prefs();
     }
 
     pub fn is_busy(&self, key: &str) -> bool {
@@ -963,6 +1233,20 @@ impl LiteAppState {
 
     pub fn set_busy(&mut self, key: &'static str, busy: bool) {
         self.busy_flags.insert(key, busy);
+    }
+
+    pub fn begin_remote_connect(&mut self, target_key: impl Into<String>) {
+        self.busy_flags.insert("remote_connect", true);
+        self.connecting_target_key = Some(target_key.into());
+    }
+
+    pub fn clear_remote_connect_busy(&mut self) {
+        self.busy_flags.insert("remote_connect", false);
+        self.connecting_target_key = None;
+    }
+
+    pub fn is_connecting_target(&self, key: &str) -> bool {
+        self.is_busy("remote_connect") && self.connecting_target_key.as_deref() == Some(key)
     }
 
     pub fn toast(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -1054,6 +1338,145 @@ impl LiteAppState {
             let msg = task.await;
             let _ = tx.send(msg);
             ui_port.wake();
+        });
+    }
+
+    #[cfg(feature = "cloud")]
+    pub fn handle_account_session_prefs_sync_updated(&mut self) {
+        if !self.account.signed_in || self.account.trust_mode == "temporary" {
+            self.account_totp_enabled = None;
+            self.account_totp_loading = false;
+            self.session_prefs_sync_needs_unlock = false;
+            self.last_merged_session_prefs_ts = 0;
+            self.session_prefs_decrypt_inflight_ts = 0;
+            return;
+        }
+        if self.account_totp_enabled.is_none() && !self.account_totp_loading {
+            self.account_totp_loading = true;
+            let b = Arc::clone(&self.backend);
+            self.spawn_backend(async move {
+                LiteMsg::TotpStatusLoaded(ops::get_account_totp_2fa_status(&b).await)
+            });
+        }
+        if crate::host_display_prefs::load_lite_cloud_sync_opt_out(&self.backend.data_dir) {
+            return;
+        }
+        let Some(env) = crate::host_display_prefs::inspect_cloud_session_prefs_envelope(
+            self.account.client_prefs_json.as_deref(),
+        ) else {
+            self.session_prefs_sync_needs_unlock = false;
+            return;
+        };
+        if !env.enabled {
+            self.session_prefs_sync_needs_unlock = false;
+            return;
+        }
+        if env.auth_mode == "totp" {
+            self.session_prefs_sync_needs_unlock = false;
+            if let Some(ref bundle) = env.bundle
+                && env.updated_at_ms > self.last_merged_session_prefs_ts
+            {
+                self.last_merged_session_prefs_ts = env.updated_at_ms;
+                let _ = crate::host_display_prefs::merge_cloud_session_prefs_into_lite(
+                    &self.backend.data_dir,
+                    bundle,
+                );
+            }
+            return;
+        }
+        if env.auth_mode == "passphrase"
+            && let Some(enc) = env.encrypted_bundle
+        {
+            if env.updated_at_ms <= self.last_merged_session_prefs_ts
+                && !self.session_prefs_sync_needs_unlock
+            {
+                return;
+            }
+            if self.session_prefs_decrypt_inflight_ts == env.updated_at_ms {
+                return;
+            }
+            let Some(pass) = ops::get_session_prefs_sync_passphrase(&self.backend) else {
+                self.session_prefs_sync_needs_unlock = true;
+                return;
+            };
+            let updated_at_ms = env.updated_at_ms;
+            let data_dir = self.backend.data_dir.clone();
+            self.session_prefs_decrypt_inflight_ts = updated_at_ms;
+            self.spawn_backend(async move {
+                let unlocked = tokio::task::spawn_blocking(move || {
+                    let Ok(json) = kuku_remote::decrypt_session_prefs_bundle(&enc, &pass) else {
+                        return false;
+                    };
+                    let Ok(bundle) = serde_json::from_str::<
+                        crate::host_display_prefs::SyncedSessionPrefsBundleV1,
+                    >(&json) else {
+                        return false;
+                    };
+                    let _ = crate::host_display_prefs::merge_cloud_session_prefs_into_lite(
+                        &data_dir, &bundle,
+                    );
+                    true
+                })
+                .await
+                .unwrap_or(false);
+                LiteMsg::SessionPrefsDecryptDone {
+                    updated_at_ms,
+                    unlocked,
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "cloud")]
+    pub fn schedule_lite_session_prefs_cloud_push(&mut self) {
+        if !self.account.signed_in
+            || self.account.trust_mode == "temporary"
+            || self.session_prefs_sync_needs_unlock
+            || crate::host_display_prefs::load_lite_cloud_sync_opt_out(&self.backend.data_dir)
+        {
+            return;
+        }
+        let Some(env) = crate::host_display_prefs::inspect_cloud_session_prefs_envelope(
+            self.account.client_prefs_json.as_deref(),
+        ) else {
+            return;
+        };
+        if !env.enabled {
+            return;
+        }
+        let pass_opt = if env.auth_mode == "passphrase" {
+            ops::get_session_prefs_sync_passphrase(&self.backend)
+        } else {
+            None
+        };
+        if env.auth_mode == "passphrase" && pass_opt.is_none() {
+            return;
+        }
+        let prev_json = self.account.client_prefs_json.clone();
+        let auth_mode = env.auth_mode;
+        let b = Arc::clone(&self.backend);
+        self.spawn_backend(async move {
+            let data_dir = b.data_dir.clone();
+            let built = tokio::task::spawn_blocking(move || {
+                crate::host_display_prefs::build_updated_client_prefs_json_with_session_sync(
+                    prev_json.as_deref(),
+                    &data_dir,
+                    true,
+                    &auth_mode,
+                    pass_opt.as_deref(),
+                    false,
+                )
+            })
+            .await;
+            let next_json = match built {
+                Ok(Ok(j)) => j,
+                _ => return LiteMsg::SessionPrefsCloudSynced(Err("偏好打包失败".to_owned())),
+            };
+            LiteMsg::SessionPrefsCloudSynced(
+                ops::update_account_client_prefs_json(next_json, &b)
+                    .await
+                    .map(|acc| (acc, String::new())),
+            )
         });
     }
 
@@ -1362,7 +1785,11 @@ impl LiteAppState {
         if self.demo_active
             && let Some(port) = self.demo_krp_port
         {
-            self.connect_direct_addr(format!("127.0.0.1:{port}"), None);
+            self.connect_direct_addr_with_key(
+                format!("127.0.0.1:{port}"),
+                None,
+                format!("mesh:{}", node.device_id),
+            );
             return;
         }
         let eff_route = route_override.unwrap_or_else(|| {
@@ -1389,6 +1816,7 @@ impl LiteAppState {
                 self.preferred_official_relay_id
             ),
         );
+        let target_key = format!("mesh:{}", node.device_id);
         self.last_mesh_connect_attempt = Some((node.clone(), eff_pinned.clone()));
         let pin = (!self.direct_pin_input.trim().is_empty())
             .then(|| self.direct_pin_input.trim().to_owned());
@@ -1397,7 +1825,7 @@ impl LiteAppState {
         let b = Arc::clone(&self.backend);
         let ui_port = Arc::clone(&self.ui_port);
         let tx = self.tx.clone();
-        self.busy_flags.insert("remote_connect", true);
+        self.begin_remote_connect(target_key);
         self.spawn_backend(async move {
             LiteMsg::RemoteConnected(
                 crate::remote_session::connect_mesh_node(
@@ -1415,7 +1843,12 @@ impl LiteAppState {
         });
     }
 
-    pub fn connect_direct_addr(&mut self, addr: String, pin_override: Option<String>) {
+    pub fn connect_direct_addr_with_key(
+        &mut self,
+        addr: String,
+        pin_override: Option<String>,
+        target_key: String,
+    ) {
         if self.is_busy("remote_connect") {
             return;
         }
@@ -1439,7 +1872,7 @@ impl LiteAppState {
         let b = Arc::clone(&self.backend);
         let ui_port = Arc::clone(&self.ui_port);
         let tx = self.tx.clone();
-        self.busy_flags.insert("remote_connect", true);
+        self.begin_remote_connect(target_key);
         self.spawn_backend(async move {
             LiteMsg::RemoteConnected(
                 crate::remote_session::connect_direct(addr, pin, b, ui_port, tx).await,
@@ -1459,6 +1892,7 @@ impl LiteAppState {
         self.require_piv_hardware_controller_toggle = st.require_piv_hardware_controller;
         self.host_totp_require_trusted_toggle = st.require_totp_for_trusted;
         self.host_totp_require_piv_toggle = st.require_totp_even_with_piv;
+        self.host_totp_require_same_account_toggle = st.require_totp_for_same_account;
         self.allow_terminal_toggle = st.allow_remote_terminal;
         self.allow_power_toggle = st.allow_guest_power_control;
         if !st.filesystem_scope.is_empty() {
@@ -1565,8 +1999,214 @@ impl LiteAppState {
         self.scan_lan();
     }
 
+    pub fn has_any_remote(&self) -> bool {
+        !self.remote_sessions.is_empty()
+    }
+
+    pub fn active_remote_index(&self) -> Option<usize> {
+        if self.remote_sessions.is_empty() {
+            return None;
+        }
+        if let Some(ref hid) = self.active_remote_host_id
+            && let Some(pos) = self.remote_sessions.iter().position(|s| s.host_id == *hid)
+        {
+            return Some(pos);
+        }
+        Some(0)
+    }
+
+    pub fn active_remote(&self) -> Option<&ActiveRemoteSession> {
+        self.active_remote_index()
+            .and_then(|idx| self.remote_sessions.get(idx))
+    }
+
+    pub fn active_remote_mut(&mut self) -> Option<&mut ActiveRemoteSession> {
+        let idx = self.active_remote_index()?;
+        self.remote_sessions.get_mut(idx)
+    }
+
+    pub fn find_remote_mut(&mut self, host_id: &str) -> Option<&mut ActiveRemoteSession> {
+        self.remote_sessions
+            .iter_mut()
+            .find(|s| s.host_id == host_id)
+    }
+
+    pub fn take_active_remote(&mut self) -> Option<(usize, ActiveRemoteSession)> {
+        let idx = self.active_remote_index()?;
+        Some((idx, self.remote_sessions.remove(idx)))
+    }
+
+    pub fn restore_active_remote(&mut self, idx: usize, session: ActiveRemoteSession) {
+        let target = idx.min(self.remote_sessions.len());
+        self.remote_sessions.insert(target, session);
+    }
+
+    /// Attaches a newly connected remote session as the active tab.
+    /// Existing tabs for other hosts are kept connected and moved to background hibernation.
+    /// Reconnecting an already-connected `host_id` replaces that tab in place.
+    pub fn attach_connected_remote(&mut self, session: ActiveRemoteSession) {
+        let new_host_id = session.host_id.clone();
+        let (slot_idx, replace_existing) = {
+            let ids: Vec<&str> = self
+                .remote_sessions
+                .iter()
+                .map(|s| s.host_id.as_str())
+                .collect();
+            plan_remote_tab_attach(&ids, &new_host_id)
+        };
+        for (i, existing) in self.remote_sessions.iter().enumerate() {
+            if !(replace_existing && i == slot_idx) {
+                existing.set_hibernated(true, &self.rt);
+            }
+        }
+        if replace_existing {
+            let old = std::mem::replace(&mut self.remote_sessions[slot_idx], session);
+            old.shutdown();
+        } else {
+            self.remote_sessions.push(session);
+        }
+        self.active_remote_host_id = Some(new_host_id);
+        self.prev_mouse_buttons = 0;
+        self.prev_mouse_norm = None;
+        self.remote_view_show_hub = false;
+        self.remote_needs_focus = true;
+        self.remote_hud_hidden = false;
+        self.remote_hud_hover_revealed = false;
+        self.remote_hud_popover_open = false;
+        self.remote_hud_bottom_px = None;
+    }
+
+    /// Switches the active visible tab to `host_id`, resuming its stream and hibernating others.
+    pub fn switch_active_remote(&mut self, host_id: &str) -> bool {
+        if !self.remote_sessions.iter().any(|s| s.host_id == host_id) {
+            return false;
+        }
+        crate::win_key_hook::update_capture_state(false, None);
+        for s in &self.remote_sessions {
+            if s.host_id == host_id {
+                s.set_hibernated(false, &self.rt);
+            } else {
+                s.set_hibernated(true, &self.rt);
+            }
+        }
+        self.active_remote_host_id = Some(host_id.to_owned());
+        self.prev_mouse_buttons = 0;
+        self.prev_mouse_norm = None;
+        self.remote_view_show_hub = false;
+        self.remote_needs_focus = true;
+        self.remote_hud_popover_open = false;
+        self.tab = Tab::Remote;
+        if let Some(sess) = self.active_remote()
+            && sess.display_modes.is_none()
+            && !sess.display_modes_loading
+        {
+            self.refresh_active_display_modes();
+        }
+        true
+    }
+
+    /// Disconnects a single remote session tab by `host_id`, promoting a neighbor tab if active.
+    pub fn disconnect_remote_session(&mut self, host_id: &str) -> Option<String> {
+        let pos = self
+            .remote_sessions
+            .iter()
+            .position(|s| s.host_id == host_id)?;
+        let removed_was_active = self.active_remote_host_id.as_deref() == Some(host_id)
+            || (self.active_remote_host_id.is_none() && pos == 0);
+        let removed = self.remote_sessions.remove(pos);
+        let removed_name = removed.host_name.clone();
+        removed.shutdown();
+
+        let remaining_ids: Vec<&str> = self
+            .remote_sessions
+            .iter()
+            .map(|s| s.host_id.as_str())
+            .collect();
+        let next_active = next_active_host_after_remove(
+            &remaining_ids,
+            pos,
+            removed_was_active,
+            self.active_remote_host_id.as_deref(),
+        );
+        self.active_remote_host_id = next_active;
+
+        if let Some(ref next_id) = self.active_remote_host_id {
+            if removed_was_active {
+                crate::win_key_hook::update_capture_state(false, None);
+                if !self.remote_view_show_hub
+                    && let Some(next_sess) = self
+                        .remote_sessions
+                        .iter()
+                        .find(|s| s.host_id == *next_id)
+                {
+                    next_sess.set_hibernated(false, &self.rt);
+                }
+                self.prev_mouse_buttons = 0;
+                self.prev_mouse_norm = None;
+                self.remote_needs_focus = !self.remote_view_show_hub;
+                self.remote_hud_popover_open = false;
+            }
+        } else {
+            self.prev_mouse_buttons = 0;
+            self.prev_mouse_norm = None;
+            self.remote_fullscreen = false;
+            self.remote_view_show_hub = false;
+            self.remote_hud_hidden = false;
+            self.remote_hud_hover_revealed = false;
+            self.remote_hud_popover_open = false;
+            self.remote_hud_bottom_px = None;
+            self.remote_needs_focus = false;
+            crate::win_key_hook::update_capture_state(false, None);
+        }
+        Some(removed_name)
+    }
+
+    /// Recomputes `active_remote_host_id` after removing the active session out-of-band (e.g. route switch).
+    pub fn promote_next_active_after_drop(&mut self) {
+        if let Some(first) = self.remote_sessions.first() {
+            let next_id = first.host_id.clone();
+            if !self.remote_view_show_hub {
+                first.set_hibernated(false, &self.rt);
+            }
+            self.active_remote_host_id = Some(next_id);
+            self.prev_mouse_buttons = 0;
+            self.prev_mouse_norm = None;
+            self.remote_hud_popover_open = false;
+        } else {
+            self.active_remote_host_id = None;
+            self.prev_mouse_buttons = 0;
+            self.prev_mouse_norm = None;
+            self.remote_fullscreen = false;
+            self.remote_view_show_hub = false;
+            self.remote_hud_hidden = false;
+            self.remote_hud_hover_revealed = false;
+            self.remote_hud_popover_open = false;
+            self.remote_hud_bottom_px = None;
+            self.remote_needs_focus = false;
+            crate::win_key_hook::update_capture_state(false, None);
+        }
+    }
+
+    /// Disconnects and clears every remote session tab cleanly.
+    pub fn shutdown_all_remotes(&mut self) {
+        for s in self.remote_sessions.drain(..) {
+            s.shutdown();
+        }
+        self.active_remote_host_id = None;
+        self.prev_mouse_buttons = 0;
+        self.prev_mouse_norm = None;
+        self.remote_fullscreen = false;
+        self.remote_view_show_hub = false;
+        self.remote_hud_hidden = false;
+        self.remote_hud_hover_revealed = false;
+        self.remote_hud_popover_open = false;
+        self.remote_hud_bottom_px = None;
+        self.remote_needs_focus = false;
+        crate::win_key_hook::update_capture_state(false, None);
+    }
+
     pub fn refresh_active_display_modes(&mut self) {
-        let Some(ref mut session) = self.active_remote else {
+        let Some(session) = self.active_remote_mut() else {
             return;
         };
         let host_id = session.host_id.clone();
@@ -1752,7 +2392,7 @@ pub fn localize_lite_error(lang: Lang, raw: &str) -> String {
     }
     let low = trimmed.to_ascii_lowercase();
 
-    if lang == Lang::En {
+    if lang != Lang::ZhCn {
         return match trimmed {
             s if s.contains("二维码已过期") => "QR code expired; please refresh on desktop.".to_owned(),
             s if s.contains("当前密码不正确") => "Current password is incorrect.".to_owned(),
@@ -1923,8 +2563,8 @@ mod tests {
         normalize_update_version_tag, qr_status_label, save_skipped_update_version,
     };
     use super::{
-        format_active_relay_summary, localize_lite_error, resolve_effective_self_hosted_relay_id,
-        Lang,
+        format_active_relay_summary, localize_lite_error, next_active_host_after_remove,
+        plan_remote_tab_attach, resolve_effective_self_hosted_relay_id, Lang,
     };
     use kuku_proto::{OfficialRelayNodeCert, SelfHostedRelayNode};
 
@@ -1990,7 +2630,7 @@ mod tests {
         #[cfg(feature = "cloud")]
         {
             assert_eq!(
-                format_active_relay_summary(Lang::Zh, "", "", &relays, &official),
+                format_active_relay_summary(Lang::ZhCn, "", "", &relays, &official),
                 "官方中继 · 自动选优"
             );
             assert_eq!(
@@ -2001,7 +2641,7 @@ mod tests {
         #[cfg(not(feature = "cloud"))]
         {
             assert_eq!(
-                format_active_relay_summary(Lang::Zh, "", "", &relays, &official),
+                format_active_relay_summary(Lang::ZhCn, "", "", &relays, &official),
                 "自动（自建中继 / 直连）"
             );
             assert_eq!(
@@ -2010,7 +2650,7 @@ mod tests {
             );
         }
         assert_eq!(
-            format_active_relay_summary(Lang::Zh, "sh-1", "hk-1", &relays, &official),
+            format_active_relay_summary(Lang::ZhCn, "sh-1", "hk-1", &relays, &official),
             "自建中继: OfficeRelay"
         );
     }
@@ -2018,18 +2658,18 @@ mod tests {
     #[cfg(feature = "cloud")]
     #[test]
     fn qr_status_label_localizes_all_known_states() {
-        assert_eq!(qr_status_label(Lang::Zh, "pending"), "等待扫码");
+        assert_eq!(qr_status_label(Lang::ZhCn, "pending"), "等待扫码");
         assert_eq!(qr_status_label(Lang::En, "pending"), "Waiting for scan");
-        assert_eq!(qr_status_label(Lang::Zh, "scanned"), "已扫码，请在手机端确认");
+        assert_eq!(qr_status_label(Lang::ZhCn, "scanned"), "已扫码，请在手机端确认");
         assert_eq!(
             qr_status_label(Lang::En, "scanned"),
             "Scanned, confirm on mobile"
         );
-        assert_eq!(qr_status_label(Lang::Zh, "confirmed"), "已确认登录");
+        assert_eq!(qr_status_label(Lang::ZhCn, "confirmed"), "已确认登录");
         assert_eq!(qr_status_label(Lang::En, "confirmed"), "Confirmed");
-        assert_eq!(qr_status_label(Lang::Zh, "expired"), "已过期，请刷新二维码");
+        assert_eq!(qr_status_label(Lang::ZhCn, "expired"), "已过期，请刷新二维码");
         assert_eq!(qr_status_label(Lang::En, "expired"), "Expired");
-        assert_eq!(qr_status_label(Lang::Zh, "cancelled"), "已取消");
+        assert_eq!(qr_status_label(Lang::ZhCn, "cancelled"), "已取消");
         assert_eq!(qr_status_label(Lang::En, "canceled"), "Cancelled");
     }
 
@@ -2066,27 +2706,27 @@ mod tests {
     #[test]
     fn localize_lite_error_translates_common_cloud_and_network_errors() {
         assert_eq!(
-            localize_lite_error(Lang::Zh, "invalid email or password"),
+            localize_lite_error(Lang::ZhCn, "invalid email or password"),
             "邮箱或密码错误，请核对后重试"
         );
         assert_eq!(
-            localize_lite_error(Lang::Zh, "HTTP 401 Unauthorized: token expired"),
+            localize_lite_error(Lang::ZhCn, "HTTP 401 Unauthorized: token expired"),
             "登录凭证已过期或失效，请重新登录"
         );
         assert_eq!(
-            localize_lite_error(Lang::Zh, "error sending request for url (https://api.kukuvm.com)"),
+            localize_lite_error(Lang::ZhCn, "error sending request for url (https://api.kukuvm.com)"),
             "网络请求失败，请检查网络连接或代理配置"
         );
         assert_eq!(
-            localize_lite_error(Lang::Zh, "tcp connect: connection refused"),
+            localize_lite_error(Lang::ZhCn, "tcp connect: connection refused"),
             "连接被拒绝，请检查目标主机或服务端口是否可达"
         );
         assert_eq!(
-            localize_lite_error(Lang::Zh, "REMOTE_RPC_TIMED_OUT: handshake timed out"),
+            localize_lite_error(Lang::ZhCn, "REMOTE_RPC_TIMED_OUT: handshake timed out"),
             "连接或请求超时，请检查网络状况后重试"
         );
         assert_eq!(
-            localize_lite_error(Lang::Zh, "account is banned by administrator"),
+            localize_lite_error(Lang::ZhCn, "account is banned by administrator"),
             "当前账号已被禁用或受限，请联系管理员"
         );
         assert_eq!(
@@ -2097,5 +2737,40 @@ mod tests {
             localize_lite_error(Lang::En, "当前密码不正确"),
             "Current password is incorrect."
         );
+        assert_eq!(
+            localize_lite_error(Lang::Ja, "当前密码不正确"),
+            "Current password is incorrect."
+        );
+    }
+
+    #[test]
+    fn remote_tab_attach_and_remove_promote_cleanly() {
+        // Attaching new hosts appends in order; reconnecting existing host replaces in-place
+        assert_eq!(plan_remote_tab_attach(&[], "h1"), (0, false));
+        assert_eq!(plan_remote_tab_attach(&["h1"], "h2"), (1, false));
+        assert_eq!(plan_remote_tab_attach(&["h1", "h2", "h3"], "h2"), (1, true));
+
+        // Closing background tab keeps active tab unchanged
+        assert_eq!(
+            next_active_host_after_remove(&["h1", "h3"], 1, false, Some("h1")).as_deref(),
+            Some("h1")
+        );
+        // Closing active middle tab promotes right neighbor at same index
+        assert_eq!(
+            next_active_host_after_remove(&["h1", "h3"], 1, true, Some("h2")).as_deref(),
+            Some("h3")
+        );
+        // Closing active last tab promotes left neighbor
+        assert_eq!(
+            next_active_host_after_remove(&["h1", "h2"], 2, true, Some("h3")).as_deref(),
+            Some("h2")
+        );
+        // Closing active first tab promotes new first tab
+        assert_eq!(
+            next_active_host_after_remove(&["h2", "h3"], 0, true, Some("h1")).as_deref(),
+            Some("h2")
+        );
+        // Closing the final remaining tab clears active host
+        assert_eq!(next_active_host_after_remove(&[], 0, true, Some("h1")), None);
     }
 }

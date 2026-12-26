@@ -75,16 +75,36 @@ export function resolveStreamQualityWire(
         return { wirePreset: "auto", maxHeightPx: 1080 };
       }
       if (options?.forceNative1To1) {
-        return { wirePreset: "original", maxHeightPx: null };
+        return { wirePreset: "auto", maxHeightPx: null };
+      }
+      if (options?.isLan === true) {
+        return { wirePreset: "auto", maxHeightPx: null };
       }
       const tw = options?.targetWidthPx ?? 0;
       const th = options?.targetHeightPx ?? 0;
       const hostShort = tw > 0 && th > 0 ? Math.min(tw, th) : 0;
       const hostLong = tw > 0 && th > 0 ? Math.max(tw, th) : 0;
+      const explicitViewerShort =
+        typeof options?.viewerPhysicalShortPx === "number" &&
+        Number.isFinite(options.viewerPhysicalShortPx) &&
+        options.viewerPhysicalShortPx > 0
+          ? options.viewerPhysicalShortPx
+          : 0;
+      const fallbackViewerShort =
+        explicitViewerShort > 0
+          ? explicitViewerShort
+          : typeof window !== "undefined" && window.screen
+            ? Math.min(window.screen.width || 0, window.screen.height || 0) *
+              Math.max(1, window.devicePixelRatio || 1)
+            : 0;
+      const viewerPhysicalShortPx =
+        Number.isFinite(fallbackViewerShort) && fallbackViewerShort > 0
+          ? fallbackViewerShort
+          : 0;
       const rawVpShort =
         options?.stageViewportShortPx && options.stageViewportShortPx > 0
           ? options.stageViewportShortPx
-          : options?.viewerPhysicalShortPx ?? 0;
+          : viewerPhysicalShortPx;
       const rawVpLong =
         options?.stageViewportLongPx && options.stageViewportLongPx > 0
           ? options.stageViewportLongPx
@@ -101,13 +121,18 @@ export function resolveStreamQualityWire(
       // Viewport × Host native 2D balancing:
       // - 2K host (1440p) + 2K window (>= 86% of 1440p) -> 1440p crisp 1:1 immediately even over relay.
       // - 4K host (2160p) + 2K window (1440p) -> 1440p (avoids wasting bitrate/encode on unseen pixels).
+      // - Desktop host >=1080p on >=1080p viewer display -> never downscale below 1080p just for a small window.
       if (hostShort > 0 && vpShort > 0) {
         const cappedHostShort = Math.min(4320, hostShort);
         const scale =
           vpLong > 0 && hostLong > 0
             ? Math.min(1, vpShort / hostShort, vpLong / hostLong)
             : Math.min(1, vpShort / hostShort);
-        const fittedShort = Math.round(hostShort * scale);
+        const rawFittedShort = Math.round(hostShort * scale);
+        const fittedShort =
+          viewerPhysicalShortPx >= 1080 && cappedHostShort >= 1080
+            ? Math.min(cappedHostShort, Math.max(1080, rawFittedShort))
+            : rawFittedShort;
         const demandShort = Math.max(fittedShort, minShort);
         if (demandShort >= Math.round(cappedHostShort * 0.86)) {
           return { wirePreset: "auto", maxHeightPx: cappedHostShort };
@@ -299,6 +324,9 @@ export interface UiPreferencesView {
   clipboard_file_sync_enabled?: boolean;
   experimental_hybrid_gfx?: boolean;
   hybrid_gfx_max_patch_kbps?: number;
+  update_channel?: "stable" | "dev" | string;
+  update_prompt_mode?: "normal" | "quiet" | string;
+  auto_update_enabled?: boolean;
 }
 
 export type NetworkProxyMode = "system" | "custom" | "direct";
@@ -411,6 +439,36 @@ export interface OAuthBindStatusResult {
   status: "pending" | "success" | "error";
   provider?: string | null;
   error?: string | null;
+}
+
+export interface CloudAuthContextView {
+  allowMemberLogin: boolean;
+  allowMemberRegister: boolean;
+  allowOauthRegister?: boolean;
+  requireEmailCodeForRegister: boolean;
+  enableEmailCodeLogin: boolean;
+  requireCaptchaForEmailCode: boolean;
+  allowedRegistrationEmailDomains: string[];
+  smtpConfigured: boolean;
+  turnstileEnabled: boolean;
+  turnstileSiteKey: string;
+  turnstileRequireOnRegister: boolean;
+  turnstileRequireOnLogin: boolean;
+  turnstileRequireOnEmailCode: boolean;
+  turnstileEmbedUrl: string;
+}
+
+export interface CloudAuthCaptchaView {
+  captchaId: string;
+  svgDataUri: string;
+  expiresInSecs: number;
+}
+
+export interface SendAuthEmailCodeResult {
+  sent: boolean;
+  targetEmail: string;
+  cooldownSecs: number;
+  expiresInSecs: number;
 }
 
 export interface AppSsoChallengeView {
@@ -716,6 +774,7 @@ export interface DesktopPermissionStatus {
   screen_capture_granted: boolean;
   input_control_granted: boolean;
   is_elevated?: boolean;
+  service_bridge_ready?: boolean;
   firewall_ready?: boolean;
   virtual_display_ready?: boolean;
   session_type?: string | null;
@@ -724,6 +783,9 @@ export interface DesktopPermissionStatus {
   input_backend?: string | null;
   wayland_restore_token_saved?: boolean | null;
   portal_session_active?: boolean | null;
+  macos_bundle_path?: string | null;
+  macos_app_translocated?: boolean;
+  macos_outside_applications?: boolean;
 }
 
 export interface PortMappingTargetCapabilities {
@@ -849,6 +911,22 @@ export interface SavedHostBookmark {
   peer_code?: string | null;
   updated_at_ms?: number;
   endpoints?: SavedHostEndpoint[];
+}
+
+export interface PortMappingDeviceOption {
+  id: string;
+  name: string;
+  online: boolean;
+  connected: boolean;
+  platformKind?: string;
+  supportsPortMapping?: boolean;
+  guestBlocked?: boolean;
+}
+
+export interface PortMappingPrefillRequest {
+  deviceId?: string;
+  targetPort?: number;
+  name?: string;
 }
 
 /**
@@ -1156,6 +1234,7 @@ export interface ActiveControllerSessionView {
   session_id: string;
   client_name: string;
   client_platform: string;
+  client_device_id?: string | null;
   peer_addr: string;
   is_relay: boolean;
   is_lan?: boolean;
@@ -1238,6 +1317,7 @@ export interface AgentHostStatusView {
   host_totp_recovery_codes_remaining?: number;
   require_totp_for_trusted?: boolean;
   require_totp_even_with_piv?: boolean;
+  require_totp_for_same_account?: boolean;
   allow_host_hybrid_gfx?: boolean;
   allow_port_mapping?: boolean;
   port_mapping_scope?: string;
@@ -1408,6 +1488,27 @@ export interface DiagnosticLogSnapshot {
   adb_pull_hint?: string | null;
 }
 
+export interface ExportedDiagnosticZip {
+  zip_path: string;
+  file_name: string;
+  size_bytes: number;
+  entries_count: number;
+  host_id?: string;
+  host_version?: string;
+  host_os?: string;
+  host_arch?: string;
+}
+
+export interface RemoteHostDiagnosticLogSummary {
+  host_id: string;
+  host_version: string;
+  host_os: string;
+  host_arch: string;
+  total_lines: number;
+  warn_error_count: number;
+  log_text: string;
+}
+
 export interface CloudFeedbackSubmitRequest {
   product: string;
   category: string;
@@ -1493,6 +1594,61 @@ export interface CloudFeedbackFollowUpResponse {
   item: CloudFeedbackStatusItem;
 }
 
+export interface CloudKeymapPlanSummary {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  game_tag: string;
+  target_os: string;
+  is_official: boolean;
+  is_recommended: boolean;
+  sort_order?: number;
+  control_count: number;
+  download_count: number;
+  updated_at_ms: number;
+}
+
+export interface CloudKeymapPlanDetail extends CloudKeymapPlanSummary {
+  plan_json: string;
+}
+
+export interface CloudKeymapPlanUpsertRequest {
+  id?: string | null;
+  name: string;
+  description: string;
+  category: string;
+  game_tag: string;
+  target_os: string;
+  control_count: number;
+  plan_json: string;
+}
+
+export interface CloudKeymapShareRequest {
+  plan_id?: string | null;
+  plan_json?: string | null;
+  name?: string | null;
+  category?: string | null;
+  description?: string | null;
+}
+
+export interface CloudKeymapShareResponse {
+  share_code: string;
+  plan_name: string;
+  control_count: number;
+  expires_at_ms?: number | null;
+}
+
+export interface CloudKeymapImportResponse {
+  share_code: string;
+  name: string;
+  description: string;
+  category: string;
+  plan_json: string;
+  author_hint: string;
+  import_count: number;
+}
+
 export interface DynamicNetworkProfile {
   revision: number;
   profile_label: string;
@@ -1570,6 +1726,7 @@ export interface HostTotpStatusView {
   recovery_codes_remaining: number;
   require_totp_for_trusted: boolean;
   require_totp_even_with_piv: boolean;
+  require_totp_for_same_account?: boolean;
 }
 
 export interface HostTotpSetupView {
@@ -1987,4 +2144,34 @@ export interface WallThumbnailCaptureResult {
   unchanged: boolean;
   data_url?: string | null;
   dhash_hex?: string | null;
+}
+
+export interface KeepAwakeStatus {
+  supported: boolean;
+  enabled: boolean;
+  active: boolean;
+  prevent_lid_sleep: boolean;
+  lid_sleep_supported: boolean;
+  platform: string;
+  method: string;
+  detail: string;
+}
+
+export type HostVideoEncoderBackendPref = "auto" | "nvenc" | "mft" | "software";
+
+export interface HostVideoEncoderPreference {
+  backend: HostVideoEncoderBackendPref;
+  adapter_key: string | null;
+  fallback_on_failure: boolean;
+}
+
+export interface HostVideoAdapterInfo {
+  adapter_key: string;
+  friendly_name: string;
+  vendor_id: number;
+  dedicated_vram_mb: number;
+  has_display_output: boolean;
+  nvenc_codecs: string[];
+  mft_codecs: string[];
+  active_now: boolean;
 }

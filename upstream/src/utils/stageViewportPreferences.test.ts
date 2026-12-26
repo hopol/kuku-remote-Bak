@@ -36,21 +36,28 @@ import {
   detectWinToMacModifierPreset,
   hasDuplicateWinToMacModifierTargets,
   isDesktopTopBarEffectivelyPinned,
+  isManualMobileStageOrientationLocked,
   loadHostPrivacyPreferencesMap,
   loadMobileAutoHideToolbar,
   loadMobileAutoVddOnAspectMismatch,
   loadMobileEdgeShortcutsVisible,
+  loadMobileFloatingMouseVisible,
   loadMobileShowMicInQuickBar,
   loadPreferYuv444,
+  resolveMobileStageOrientationSessionKey,
+  shouldResetMobileStageOrientationLock,
+  loadVideoDecoderMode,
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
   MAX_STAGE_DISPLAY_HOST_ENTRIES,
+  mergeStageDisplayPreferencesFromCloud,
   normalizeDesktopStageWindowMode,
   normalizeFitWindowDisplayTarget,
   normalizeMobileImeShortcutBarStyle,
   normalizeMobilePcKeyboardLayout,
   normalizeStageScaleMode,
   normalizeStreamQualityPreset,
+  normalizeVideoDecoderMode,
   resolveHostPrivacyPreferences,
   resolveInitialStageDisplayPrefs,
   resolveIsStageMobile,
@@ -58,10 +65,12 @@ import {
   saveMobileAutoHideToolbar,
   saveMobileAutoVddOnAspectMismatch,
   saveMobileEdgeShortcutsVisible,
+  saveMobileFloatingMouseVisible,
   saveMobileShowMicInQuickBar,
   savePreferYuv444,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
+  saveVideoDecoderMode,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PRIVACY_PREFS_STORAGE_KEY,
   WIN_TO_MAC_MODIFIER_PRESETS,
@@ -602,9 +611,11 @@ void describe("stageViewportPreferences per-host & global stage display persiste
       assert.equal(loadMobileEdgeShortcutsVisible(), true);
       assert.equal(loadMobileAutoHideToolbar(), false);
       assert.equal(loadMobileShowMicInQuickBar(), false);
+      assert.equal(loadMobileFloatingMouseVisible(), true);
       assert.equal(saveMobileEdgeShortcutsVisible(false), false);
       assert.equal(saveMobileAutoHideToolbar(true), true);
       assert.equal(saveMobileShowMicInQuickBar(true), true);
+      assert.equal(saveMobileFloatingMouseVisible(false), false);
     } finally {
       if (prevWindowDesc) {
         Object.defineProperty(globalThis, "window", prevWindowDesc);
@@ -618,19 +629,26 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     assert.equal(loadMobileEdgeShortcutsVisible(), true);
     assert.equal(loadMobileAutoHideToolbar(), false);
     assert.equal(loadMobileShowMicInQuickBar(), false);
+    assert.equal(loadMobileFloatingMouseVisible(), true);
 
     assert.equal(saveMobileEdgeShortcutsVisible(false), false);
     assert.equal(saveMobileAutoHideToolbar(true), true);
     assert.equal(saveMobileShowMicInQuickBar(true), true);
+    assert.equal(saveMobileFloatingMouseVisible(false), false);
 
     assert.equal(loadMobileEdgeShortcutsVisible(), false);
     assert.equal(loadMobileAutoHideToolbar(), true);
     assert.equal(loadMobileShowMicInQuickBar(), true);
+    assert.equal(loadMobileFloatingMouseVisible(), false);
 
     const reloaded = loadStageShortcutPreferences();
     assert.equal(reloaded.mobileEdgeShortcutsVisible, false);
     assert.equal(reloaded.mobileAutoHideToolbar, true);
     assert.equal(reloaded.mobileShowMicInQuickBar, true);
+    assert.equal(reloaded.mobileFloatingMouseVisible, false);
+
+    assert.equal(saveMobileFloatingMouseVisible(true), true);
+    assert.equal(loadMobileFloatingMouseVisible(), true);
 
     // Corrupt non-boolean values fall back to defaults
     store.set(
@@ -639,11 +657,13 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         mobileEdgeShortcutsVisible: "invalid",
         mobileAutoHideToolbar: 1,
         mobileShowMicInQuickBar: null,
+        mobileFloatingMouseVisible: "no",
       })
     );
     assert.equal(loadMobileEdgeShortcutsVisible(), true);
     assert.equal(loadMobileAutoHideToolbar(), false);
     assert.equal(loadMobileShowMicInQuickBar(), false);
+    assert.equal(loadMobileFloatingMouseVisible(), true);
   });
 
   void it("supports cover scaleMode, mobileAutoVddOnAspectMismatch, and preferYuv444 persistence", () => {
@@ -732,6 +752,23 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     });
     assert.deepEqual(
       resolveStreamQualityWire("auto", {
+        isLan: true,
+        dataSaver: false,
+        targetWidthPx: 1512,
+        targetHeightPx: 982,
+        stageViewportShortPx: 720,
+      }),
+      {
+        wirePreset: "auto",
+        maxHeightPx: null,
+      }
+    );
+    assert.deepEqual(resolveStreamQualityWire("auto", { isLan: true, dataSaver: true }), {
+      wirePreset: "auto",
+      maxHeightPx: 1080,
+    });
+    assert.deepEqual(
+      resolveStreamQualityWire("auto", {
         dataSaver: false,
         viewerPhysicalShortPx: 1440,
         viewerPhysicalLongPx: 2560,
@@ -744,7 +781,7 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         maxHeightPx: 1440,
       }
     );
-    // forceNative1To1 promotes to "original" across LAN/P2P, Private Cloud, and Official Relay (legacy relay cap removed)
+    // forceNative1To1 keeps "auto" with maxHeightPx=null so native 1:1 resolution preserves BBR & bitrate caps (fb_2bd0fcb7)
     assert.deepEqual(
       resolveStreamQualityWire("auto", {
         forceNative1To1: true,
@@ -752,7 +789,7 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         isSelfHostedRelay: true,
       }),
       {
-        wirePreset: "original",
+        wirePreset: "auto",
         maxHeightPx: null,
       }
     );
@@ -764,7 +801,7 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         yuv444: false,
       }),
       {
-        wirePreset: "original",
+        wirePreset: "auto",
         maxHeightPx: null,
       }
     );
@@ -951,5 +988,217 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     assert.equal(reloaded.customShortcuts.toggleFullscreen, "F11");
     assert.equal(reloaded.customShortcuts.cycleMonitor, "");
     assert.equal(reloaded.customShortcuts.toggleMouseLock, "Alt+Shift+L");
+  });
+
+  void it("defaults mobilePointerAcceleration to false, round-trips booleans, and rejects corrupt values", () => {
+    const store = installMockWindow();
+    assert.equal(DEFAULT_STAGE_SHORTCUT_PREFS.mobilePointerAcceleration, false);
+    assert.equal(loadStageShortcutPreferences().mobilePointerAcceleration, false);
+
+    const enabled = saveStageShortcutPreferences({ mobilePointerAcceleration: true });
+    assert.equal(enabled.mobilePointerAcceleration, true);
+    assert.equal(loadStageShortcutPreferences().mobilePointerAcceleration, true);
+
+    const disabled = saveStageShortcutPreferences({ mobilePointerAcceleration: false });
+    assert.equal(disabled.mobilePointerAcceleration, false);
+    assert.equal(loadStageShortcutPreferences().mobilePointerAcceleration, false);
+
+    for (const bad of ["true", 1, null, {}]) {
+      store.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ mobilePointerAcceleration: bad }));
+      assert.equal(loadStageShortcutPreferences().mobilePointerAcceleration, false);
+    }
+  });
+
+  void it("defaults customRemoteCombos to empty, round-trips valid entries, and sanitizes corrupt data", () => {
+    const store = installMockWindow();
+    assert.deepEqual(DEFAULT_STAGE_SHORTCUT_PREFS.customRemoteCombos, []);
+    assert.deepEqual(loadStageShortcutPreferences().customRemoteCombos, []);
+
+    const saved = saveStageShortcutPreferences({
+      customRemoteCombos: [
+        { id: "r1", label: "SAS", combo: "Ctrl+Alt+Delete" },
+        { id: "r2", label: "", combo: "ctrl+shift" },
+        { id: "r3", label: "Task", combo: "ctrl+shift+esc" },
+      ],
+    });
+    assert.deepEqual(saved.customRemoteCombos, [
+      { id: "r1", label: "SAS", combo: "ctrl_alt_del" },
+      { id: "r2", label: "", combo: "ctrl+shift" },
+      { id: "r3", label: "Task", combo: "ctrl+shift+escape" },
+    ]);
+    assert.deepEqual(
+      loadStageShortcutPreferences().customRemoteCombos,
+      saved.customRemoteCombos
+    );
+
+    // Unrelated save preserves customRemoteCombos
+    saveStageShortcutPreferences({ mobilePointerAcceleration: true });
+    assert.deepEqual(
+      loadStageShortcutPreferences().customRemoteCombos,
+      saved.customRemoteCombos
+    );
+
+    // Corrupt entries are sanitized cleanly
+    store.set(
+      STAGE_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        customRemoteCombos: [
+          null,
+          { id: "", label: "NoId", combo: "f5" },
+          { id: "bad", label: "Bad", combo: "not_a_key_xyz" },
+          { id: "ok", label: "  Refresh  ", combo: "F5" },
+          { id: "ok", label: "Dup", combo: "F11" },
+        ],
+      })
+    );
+    assert.deepEqual(loadStageShortcutPreferences().customRemoteCombos, [
+      { id: "ok", label: "Refresh", combo: "f5" },
+    ]);
+  });
+
+  void it("defaults desktopMultiDisplayOpenMode to single, persists valid modes, and rejects corrupt values", () => {
+    const store = installMockWindow();
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "single");
+
+    const allTabs = saveStageShortcutPreferences({ desktopMultiDisplayOpenMode: "all_tabs" });
+    assert.equal(allTabs.desktopMultiDisplayOpenMode, "all_tabs");
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "all_tabs");
+
+    // Unrelated preference save preserves desktopMultiDisplayOpenMode
+    saveStageShortcutPreferences({ desktopSeparateStageWindow: false });
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "all_tabs");
+
+    const sepWin = saveStageShortcutPreferences({
+      desktopMultiDisplayOpenMode: "separate_windows",
+    });
+    assert.equal(sepWin.desktopMultiDisplayOpenMode, "separate_windows");
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "separate_windows");
+
+    // Corrupt value falls back safely to default "single"
+    store.set(
+      STAGE_PREFS_STORAGE_KEY,
+      JSON.stringify({ desktopMultiDisplayOpenMode: "invalid_mode_xyz" })
+    );
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "single");
+  });
+
+  void it("defaults defaultFitWindowResolutionOnConnect to false and persists boolean updates", () => {
+    const store = installMockWindow();
+    assert.equal(loadStageShortcutPreferences().defaultFitWindowResolutionOnConnect, false);
+
+    const enabled = saveStageShortcutPreferences({ defaultFitWindowResolutionOnConnect: true });
+    assert.equal(enabled.defaultFitWindowResolutionOnConnect, true);
+    assert.equal(loadStageShortcutPreferences().defaultFitWindowResolutionOnConnect, true);
+
+    saveStageShortcutPreferences({ desktopSeparateStageWindow: false });
+    assert.equal(loadStageShortcutPreferences().defaultFitWindowResolutionOnConnect, true);
+
+    store.set(
+      STAGE_PREFS_STORAGE_KEY,
+      JSON.stringify({ defaultFitWindowResolutionOnConnect: "yes" })
+    );
+    assert.equal(loadStageShortcutPreferences().defaultFitWindowResolutionOnConnect, false);
+  });
+
+  void it("persists local video decoder mode per host and preserves it across cloud merge", () => {
+    installMockWindow();
+    assert.equal(DEFAULT_STAGE_DISPLAY_PREFS.decoderMode, "auto");
+    assert.equal(normalizeVideoDecoderMode("software"), "software");
+    assert.equal(normalizeVideoDecoderMode("hardware"), "hardware");
+    assert.equal(normalizeVideoDecoderMode("bogus"), "auto");
+    assert.equal(loadVideoDecoderMode(null), "auto");
+
+    saveVideoDecoderMode("software", "linux-host");
+    assert.equal(loadVideoDecoderMode("linux-host"), "software");
+    assert.equal(loadVideoDecoderMode(null), "software");
+
+    saveVideoDecoderMode("hardware", "mac-host");
+    assert.equal(loadVideoDecoderMode("mac-host"), "hardware");
+    assert.equal(loadVideoDecoderMode("linux-host"), "software");
+
+    // Newer cloud update omits decoderMode; local per-host decoderMode must be preserved
+    const changed = mergeStageDisplayPreferencesFromCloud({
+      "linux-host": {
+        qualityPreset: "p1080",
+        updatedAtMs: Date.now() + 10_000,
+      },
+    });
+    assert.equal(changed, true);
+    assert.equal(resolveInitialStageDisplayPrefs("linux-host").qualityPreset, "p1080");
+    assert.equal(loadVideoDecoderMode("linux-host"), "software");
+  });
+
+  void it("preserves mobile manual orientation lock across same-host monitor switches and resets on host change or disconnect", () => {
+    const hostAMonitor1Key = resolveMobileStageOrientationSessionKey({
+      hostId: "host-a",
+      connected: true,
+    });
+    const hostAMonitor2Key = resolveMobileStageOrientationSessionKey({
+      hostId: "host-a",
+      connected: true,
+    });
+    assert.equal(hostAMonitor1Key, "host-a");
+    assert.equal(hostAMonitor2Key, "host-a");
+
+    // User manually rotated to landscape while on Host A Monitor 1
+    let manualLockKey: string | null = hostAMonitor1Key;
+
+    // Switching to Monitor 2 on Host A must NOT reset manual orientation lock
+    assert.equal(
+      shouldResetMobileStageOrientationLock({
+        previousSessionKey: hostAMonitor1Key,
+        nextSessionKey: hostAMonitor2Key,
+      }),
+      false
+    );
+    assert.equal(
+      isManualMobileStageOrientationLocked({
+        manualLockSessionKey: manualLockKey,
+        currentSessionKey: hostAMonitor2Key,
+      }),
+      true
+    );
+
+    // Switching to a different host resets the manual orientation lock
+    const hostBKey = resolveMobileStageOrientationSessionKey({
+      hostId: "host-b",
+      connected: true,
+    });
+    assert.equal(
+      shouldResetMobileStageOrientationLock({
+        previousSessionKey: hostAMonitor2Key,
+        nextSessionKey: hostBKey,
+      }),
+      true
+    );
+    assert.equal(
+      isManualMobileStageOrientationLocked({
+        manualLockSessionKey: manualLockKey,
+        currentSessionKey: hostBKey,
+      }),
+      false
+    );
+
+    // Disconnecting produces an empty key that resets and never falsely matches null/empty
+    const disconnectedKey = resolveMobileStageOrientationSessionKey({
+      hostId: "host-a",
+      connected: false,
+    });
+    assert.equal(disconnectedKey, "");
+    assert.equal(
+      shouldResetMobileStageOrientationLock({
+        previousSessionKey: hostAMonitor2Key,
+        nextSessionKey: disconnectedKey,
+      }),
+      true
+    );
+    manualLockKey = "";
+    assert.equal(
+      isManualMobileStageOrientationLocked({
+        manualLockSessionKey: manualLockKey,
+        currentSessionKey: disconnectedKey,
+      }),
+      false
+    );
   });
 });

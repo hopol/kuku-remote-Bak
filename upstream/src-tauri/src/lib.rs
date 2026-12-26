@@ -11,6 +11,7 @@ pub mod desktop_tray;
 pub mod mcp;
 pub mod pointer_lock;
 pub mod system_key_hook;
+pub mod tray_i18n;
 
 pub use kuku_remote_backend::*;
 pub use kuku_remote::SavedHostBookmark;
@@ -333,6 +334,7 @@ impl ui_port::UiPort for TauriUiPort {
 }
 
 #[cfg(not(any(
+    feature = "store-channel",
     target_os = "ios",
     all(target_os = "android", not(feature = "role-agent"))
 )))]
@@ -357,6 +359,39 @@ fn handle_kukuota_uri_request(
         b = b.header("Cache-Control", "public, max-age=31536000, immutable");
     }
     b.body(body)
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+}
+
+#[cfg(not(any(
+    feature = "store-channel",
+    target_os = "ios",
+    all(target_os = "android", not(feature = "role-agent"))
+)))]
+fn handle_kukuplugin_uri_request(
+    data_dir: &Path,
+    request: tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let host = request.uri().host().unwrap_or("");
+    let resp = kuku_remote_backend::plugin_host::resolve_kukuplugin_asset(
+        data_dir,
+        request.method().as_str(),
+        host,
+        request.uri().path(),
+    );
+    let mut b = tauri::http::Response::builder()
+        .status(resp.status)
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Content-Type", resp.content_type)
+        .header("X-Content-Type-Options", "nosniff");
+    if resp.status == 204 {
+        b = b
+            .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            .header("Access-Control-Allow-Headers", "*");
+    }
+    if let Some(csp) = resp.csp {
+        b = b.header("Content-Security-Policy", csp);
+    }
+    b.body(resp.body)
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
@@ -596,10 +631,7 @@ impl StageWindowBoundsStore {
             return;
         };
         let target = data_dir.join(STAGE_WINDOW_BOUNDS_FILE);
-        let tmp = data_dir.join(format!("{STAGE_WINDOW_BOUNDS_FILE}.tmp"));
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &target);
-        }
+        let _ = kuku_remote::atomic_write_string(&target, &json);
     }
 
     fn evict_lru_if_needed(&mut self) {
@@ -1402,6 +1434,9 @@ pub(crate) fn untrack_remote_vm_window(app: &AppHandle, label: &str) -> Vec<Untr
     let Some(st) = app.try_state::<RemoteAppState>() else {
         return Vec::new();
     };
+    if let Ok(mut viewports) = st.stage_window_viewports.write() {
+        viewports.remove(label);
+    }
     st.detach_window_display_slots_async(label);
     let stream_hid = st.clear_window_stream(label, None);
     let removed_entry = st
@@ -1851,8 +1886,9 @@ pub(crate) fn build_and_register_vm_remote_window(
 }
 
 /// Focuses the most recently active standalone remote control window, if any exist.
+/// Returns whether an existing stage window was successfully focused.
 #[cfg(not(mobile))]
-pub(crate) fn focus_most_recent_stage_window(app: &AppHandle) {
+pub(crate) fn focus_most_recent_stage_window(app: &AppHandle) -> bool {
     let target_label = app.try_state::<RemoteAppState>().and_then(|st| {
         let mut map = st.standalone_windows.lock().ok()?;
         map.retain(|lbl, e| e.building || app.get_webview_window(lbl).is_some());
@@ -1868,8 +1904,9 @@ pub(crate) fn focus_most_recent_stage_window(app: &AppHandle) {
         ensure_macos_regular_and_activate(app);
         let _ = win.show();
         let _ = win.unminimize();
-        let _ = win.set_focus();
+        return win.set_focus().is_ok();
     }
+    false
 }
 
 /// Spawns or focuses a standalone remote desktop/VM window (`remote-vm-*`).
@@ -2555,15 +2592,17 @@ fn notify_windows_webview_position_changed(window: &tauri::Window) {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 static PRELOGIN_TAKEOVER_ON_BOOT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[inline(never)]
 pub fn run() {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
     kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
 
+    #[cfg(mobile)]
     if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
         if code != 0 {
             std::process::exit(code);
@@ -2572,30 +2611,46 @@ pub fn run() {
     }
 
     #[cfg(not(mobile))]
-    {
-        let first_cli_arg = std::env::args().nth(1);
-        if matches!(
-            first_cli_arg.as_deref(),
-            Some(
-                "remote"
-                    | "mcp"
-                    | "login"
-                    | "logout"
-                    | "bind"
-                    | "enroll"
-                    | "auth"
-                    | "--help"
-                    | "-h"
-                    | "--version"
-                    | "-V"
-            )
-        ) {
-            #[cfg(target_os = "windows")]
-            attach_parent_console_on_windows();
-            let exit_code = mcp::run_embedded_cli_from_env();
-            std::process::exit(exit_code);
-        }
+    if try_run_embedded_cli() {
+        return;
     }
+
+    run_gui_app();
+}
+
+#[cfg(not(mobile))]
+#[inline(never)]
+fn try_run_embedded_cli() -> bool {
+    let first_cli_arg = std::env::args().nth(1);
+    if matches!(
+        first_cli_arg.as_deref(),
+        Some(
+            "remote"
+                | "mcp"
+                | "login"
+                | "logout"
+                | "bind"
+                | "enroll"
+                | "auth"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+        )
+    ) {
+        #[cfg(target_os = "windows")]
+        attach_parent_console_on_windows();
+        let exit_code = mcp::run_embedded_cli_from_env();
+        std::process::exit(exit_code);
+    }
+    false
+}
+
+/// Kept out-of-line (`#[inline(never)]`) so headless Windows sub-invocations (`--windows-service`,
+/// `--loginwindow-agent`, `--uac-helper`, `--crash-watchdog`, etc.) never trigger MSVC `__chkstk`
+/// for the massive Tauri builder & command-registry stack frame (`#99`).
+#[inline(never)]
+fn run_gui_app() {
 
     let StartupCliArgs {
         pkgs: cli_pkgs,
@@ -2677,10 +2732,13 @@ pub fn run() {
     {
         #[cfg(target_os = "linux")]
         {
-            if !is_crash_dialog && !kuku_remote::portable::is_portable_mode() {
-                kuku_remote_backend::linux_service::notify_prelogin_service_user_gui_ready(
+            if !is_crash_dialog
+                && !kuku_remote::portable::is_portable_mode()
+                && kuku_remote_backend::linux_service::notify_prelogin_service_user_gui_ready(
                     &boot_data_dir,
-                );
+                )
+            {
+                PRELOGIN_TAKEOVER_ON_BOOT.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             if kuku_remote::portable::is_portable_mode() {
                 let ts = kuku_remote::now_epoch_ms();
@@ -2841,6 +2899,22 @@ pub fn run() {
                     std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
                 }
             }
+            let allow_vaapidecodebin = std::env::var("KUKU_ALLOW_GST_VAAPIDECODEBIN")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let existing_gst_rank = std::env::var("GST_PLUGIN_FEATURE_RANK").ok();
+            if let Some(next_gst_rank) = compute_linux_gst_plugin_feature_rank(
+                existing_gst_rank.as_deref(),
+                allow_vaapidecodebin,
+            ) {
+                // Legacy GStreamer `vaapidecodebin` (`gstreamer-vaapi`) renders black frames at
+                // 1080p under WebKitGTK when DMA-BUF is disabled, while modern `vah264dec`/`vah265dec`
+                // and software decoders work cleanly. Demote only `vaapidecodebin` to rank 0.
+                // SAFETY: Single-threaded before GTK / WebKitGTK / Tokio initialization.
+                unsafe {
+                    std::env::set_var("GST_PLUGIN_FEATURE_RANK", next_gst_rank);
+                }
+            }
             let allow_compositing = std::env::var("KUKU_ALLOW_WEBKIT_COMPOSITING")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
@@ -2903,9 +2977,15 @@ pub fn run() {
                         "packages": cli_pkgs,
                     });
                     if let Ok(bytes) = serde_json::to_vec(&payload) {
-                        let _ = fs::write(boot_data_dir.join("wake_args.json"), bytes);
+                        let _ = kuku_remote::atomic_write_bytes(
+                            &boot_data_dir.join("wake_args.json"),
+                            &bytes,
+                        );
                     }
-                    let _ = fs::write(boot_data_dir.join("wake.signal"), b"wake");
+                    let _ = kuku_remote::atomic_write_bytes(
+                        &boot_data_dir.join("wake.signal"),
+                        b"wake",
+                    );
                 }
                 return;
             }
@@ -2934,6 +3014,7 @@ pub fn run() {
                 let tun_active = kuku_remote::discovery::is_any_tun_adapter_active();
                 let phys_egress = kuku_remote::discovery::find_primary_physical_egress_v4_if_tun_active();
                 let phys_egress_v6 = kuku_remote::discovery::find_primary_physical_egress_v6_if_tun_active();
+                kuku_remote_backend::desktop_host::log_macos_tcc_boot_diagnostics();
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Info,
                     "net.env",
@@ -2987,8 +3068,11 @@ pub fn run() {
         }
     }
     kuku_remote_backend::register_runtime_handle(tauri::async_runtime::handle().inner().clone());
-    let builder = tauri::Builder::default();
+    // Prevent `tao` from registering unused startup keyboard Raw Input (`RIDEV_DEVNOTIFY`),
+    // which can starve `WH_KEYBOARD_LL` on Windows (tauri-apps/wry#1761, KuKu #70).
+    let builder = tauri::Builder::default().device_event_filter(tauri::DeviceEventFilter::Always);
     #[cfg(not(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     )))]
@@ -3001,12 +3085,26 @@ pub fn run() {
             .unwrap_or_else(resolve_remote_data_dir);
         handle_kukuota_uri_request(&dir, request)
     });
+    #[cfg(not(any(
+        feature = "store-channel",
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    )))]
+    let builder = builder.register_uri_scheme_protocol("kukuplugin", |ctx, request| {
+        use tauri::Manager;
+        let dir = ctx
+            .app_handle()
+            .try_state::<RemoteAppState>()
+            .map(|st| st.data_dir.clone())
+            .unwrap_or_else(resolve_remote_data_dir);
+        handle_kukuplugin_uri_request(&dir, request)
+    });
     #[cfg(all(target_os = "android", feature = "role-agent"))]
     let builder = builder.plugin(init_android_agent_plugin());
     #[cfg(all(target_os = "android", feature = "role-controller"))]
     let builder = builder.plugin(init_android_controller_plugin());
 
-    let app = builder
+    let builder = builder
         .on_window_event(|window, event| {
             #[cfg(not(mobile))]
             match event {
@@ -3153,6 +3251,11 @@ pub fn run() {
                 }
                 tauri::WindowEvent::Destroyed => {
                     clear_closing_window_label(window.label());
+                    if let Some(st) = window.app_handle().try_state::<RemoteAppState>()
+                        && let Ok(mut viewports) = st.stage_window_viewports.write()
+                    {
+                        viewports.remove(window.label());
+                    }
                     #[cfg(target_os = "windows")]
                     if let Ok(hwnd) = window.hwnd()
                         && let Ok(mut set) = WIRED_UIPI_HWNDS.lock()
@@ -3284,7 +3387,7 @@ pub fn run() {
             }
 
             let state = RemoteAppState::with_data_dir(data_dir);
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             if PRELOGIN_TAKEOVER_ON_BOOT.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 state
                     .startup_handoff_armed
@@ -3305,20 +3408,15 @@ pub fn run() {
                         &state.data_dir,
                     )
                     .and_then(|r| r.env_preview.locale);
-                    let resolved_lang = ui_prefs
-                        .language
-                        .or(fallback_locale)
-                        .and_then(|s| sanitize_pref_token(&s))
-                        .unwrap_or_else(|| "en-US".to_owned());
+                    let locale = crate::tray_i18n::AppLocale::from_tag(
+                        ui_prefs.language.as_deref().or(fallback_locale.as_deref()),
+                    );
+                    let resolved_lang = locale.code();
                     let resolved_theme = ui_prefs
                         .theme
                         .and_then(|s| sanitize_pref_token(&s))
                         .unwrap_or_else(|| "light".to_owned());
-                    let title = if resolved_lang.to_ascii_lowercase().starts_with("zh") {
-                        "KuKu 远程 · 崩溃诊断与匿名上报".to_owned()
-                    } else {
-                        "KuKu Remote · Crash Guard & Anonymous Report".to_owned()
-                    };
+                    let title = crate::tray_i18n::crash_window_title(locale).to_owned();
                     let url = format!(
                         "index.html?view=crash&lang={resolved_lang}&theme={resolved_theme}"
                     );
@@ -3521,6 +3619,10 @@ pub fn run() {
             // Bind KRP 17582 and `/v1/signal` BEFORE initializing MCP HTTP, tray, or heavy WebView2
             // windows so `--handoff` restarts reach session readiness in <250ms.
             if let Some(st) = app.try_state::<RemoteAppState>() {
+                #[cfg(not(mobile))]
+                if !cli_loginwindow_agent {
+                    kuku_remote_backend::keep_awake::restore_from_disk(&st.data_dir);
+                }
                 if cli_loginwindow_agent {
                     commands::force_start_loginwindow_hosting(&st);
                 } else if kuku_remote::portable::portable_allow_host_mode() {
@@ -3553,6 +3655,7 @@ pub fn run() {
                         .map(|g| g.clone())
                         .unwrap_or_else(|_| load_ui_preferences(&st.data_dir));
                     boss_key::init(app.handle(), &boot_prefs);
+                    boss_key::init_host_disconnect_hotkey(app.handle().clone());
                 }
             }
             #[cfg(not(mobile))]
@@ -3597,11 +3700,29 @@ pub fn run() {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 let mut last_seen_clip_seq = desktop_host::poll_clipboard_seq_probe();
-                desktop_host::tick_clipboard_timestamp_watcher();
+                if last_seen_clip_seq != 0 {
+                    let _ = desktop_host::observe_clipboard_seq(last_seen_clip_seq);
+                }
                 let clip_watcher_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        let has_active_session = clip_watcher_app
+                            .try_state::<RemoteAppState>()
+                            .map(|st| {
+                                let has_client = st
+                                    .clients
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|g| g.values().any(|c| c.is_connected()));
+                                #[cfg(feature = "role-agent")]
+                                let has_controller = st.agent_backend.has_active_controller_sessions();
+                                #[cfg(not(feature = "role-agent"))]
+                                let has_controller = false;
+                                has_client || has_controller
+                            })
+                            .unwrap_or(false);
+                        let sleep_ms = if has_active_session { 250 } else { 2_500 };
+                        tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
                         tick_local_clipboard_change_watcher(
                             &clip_watcher_app,
                             &mut last_seen_clip_seq,
@@ -3681,6 +3802,11 @@ pub fn run() {
                             }
                         }
                     }
+                    if tick.is_multiple_of(15)
+                        && let Some(st) = watcher_app.try_state::<RemoteAppState>()
+                    {
+                        st.sweep_expired_transient_maps();
+                    }
                     if tick.is_multiple_of(4) {
                         #[cfg(target_os = "macos")]
                         {
@@ -3706,11 +3832,17 @@ pub fn run() {
                 });
             }
             Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![
-            commands::get_build_flavor_info,
-            commands::set_local_device_name,
+        });
+
+    macro_rules! build_invoke_handler {
+        ($($extra:path),* $(,)?) => {
+            tauri::generate_handler![
+                commands::get_build_flavor_info,
+                commands::set_local_device_name,
             commands::get_account_session,
+            cloud_commands::get_cloud_auth_context,
+            cloud_commands::get_cloud_auth_captcha,
+            cloud_commands::send_cloud_auth_email_code,
             cloud_commands::sign_in_pioneer_account,
             cloud_commands::totp_2fa_status,
             cloud_commands::totp_2fa_setup,
@@ -3747,10 +3879,14 @@ pub fn run() {
             commands::get_pending_crash_report,
             cloud_commands::submit_anonymous_crash_report,
             commands::dismiss_pending_crash_report,
+            commands::relaunch_app,
             commands::record_frontend_fatal_error,
             commands::get_diagnostic_log_snapshot,
             commands::record_diagnostic_event,
             commands::clear_diagnostic_logs,
+            commands::export_diagnostic_logs_zip,
+            commands::export_remote_host_diagnostic_logs_zip,
+            commands::fetch_remote_host_diagnostic_log_summary,
             commands::get_ui_preferences,
             commands::sync_ui_preferences,
             commands::get_boss_key_status,
@@ -3764,6 +3900,13 @@ pub fn run() {
             commands::sign_out_account,
             cloud_commands::list_cloud_mesh_nodes,
             cloud_commands::refresh_cloud_policy,
+            cloud_commands::list_cloud_official_keymap_plans,
+            cloud_commands::list_cloud_user_keymap_plans,
+            cloud_commands::get_cloud_keymap_plan_content,
+            cloud_commands::upsert_cloud_user_keymap_plan,
+            cloud_commands::delete_cloud_user_keymap_plan,
+            cloud_commands::create_cloud_keymap_share_code,
+            cloud_commands::import_cloud_keymap_share_code,
             cloud_commands::connect_cloud_relay_node,
             cloud_commands::list_official_relay_nodes,
             commands::list_self_hosted_relays,
@@ -3775,6 +3918,8 @@ pub fn run() {
             commands::import_self_hosted_relay_code,
             commands::get_relay_sync_passphrase,
             commands::set_relay_sync_passphrase,
+            commands::get_session_prefs_sync_passphrase,
+            commands::set_session_prefs_sync_passphrase,
             commands::remove_self_hosted_relay,
             commands::probe_self_hosted_relay,
             commands::connect_self_hosted_room_node,
@@ -3863,10 +4008,15 @@ pub fn run() {
             commands::set_remote_hybrid_gfx_mode,
             commands::get_host_hybrid_gfx_policy,
             commands::set_host_hybrid_gfx_policy,
+            commands::list_host_video_adapters,
+            commands::get_host_video_encoder_preference,
+            commands::set_host_video_encoder_preference,
             commands::list_remote_display_modes,
             commands::set_remote_display_resolution,
             commands::create_remote_virtual_display,
             commands::remove_remote_virtual_display,
+            commands::desktop_unlock_identity,
+            commands::desktop_unlock,
             commands::send_remote_key_combo,
             commands::submit_pending_connect_auth,
             commands::cancel_pending_connect_auth,
@@ -3939,6 +4089,8 @@ pub fn run() {
             commands::probe_stage_tab_drop_target,
             commands::cancel_stage_tab_drag,
             commands::complete_stage_tab_drop,
+            commands::set_stage_window_viewport_rect,
+            commands::route_cross_window_stage_pointer,
             commands::close_current_remote_window,
             commands::list_builtin_keymap_presets,
             commands::get_builtin_keymap_profile,
@@ -3964,6 +4116,8 @@ pub fn run() {
             commands::toggle_main_app_window,
             commands::is_main_window_visible,
             commands::set_host_guard_collapsed,
+            commands::set_host_guard_theme_layout,
+            commands::hide_host_guard_for_session,
             commands::move_host_guard_window,
             commands::set_agent_security_pin,
             commands::set_agent_security_options,
@@ -3978,6 +4132,8 @@ pub fn run() {
             commands::request_desktop_permission,
             commands::open_macos_files_privacy_settings,
             commands::get_macos_prelogin_status,
+            commands::get_keep_awake_status,
+            commands::set_keep_awake_preferences,
             commands::install_macos_prelogin_service,
             commands::uninstall_macos_prelogin_service,
             commands::trigger_macos_filevault_authrestart,
@@ -4020,7 +4176,6 @@ pub fn run() {
             cloud_commands::download_and_install_app_update,
             commands::check_remote_host_update,
             commands::trigger_remote_host_update,
-            commands::get_hot_ui_boot_descriptor,
             commands::confirm_hot_ui_healthy,
             commands::report_hot_ui_boot_failure,
             commands::confirm_app_boot_healthy,
@@ -4053,7 +4208,28 @@ pub fn run() {
             commands::resize_ssh_fallback_terminal,
             commands::signal_ssh_fallback_terminal,
             commands::poll_ssh_fallback_terminal_output,
-        ])
+            commands::get_plugin_host_snapshot,
+            commands::set_plugin_host_state,
+            commands::get_plugin_isolated_config,
+            commands::save_plugin_isolated_config,
+            commands::record_plugin_runtime_fault,
+            commands::clear_plugin_runtime_quarantine,
+            commands::sync_plugin_revocations_json,
+            commands::detect_legacy_disk_plugin_migrations,
+            cloud_commands::cloud_plugin_market_api,
+            $($extra,)*
+            ]
+        };
+    }
+    #[cfg(not(feature = "store-channel"))]
+    let builder = builder.invoke_handler(build_invoke_handler!(
+        commands::get_hot_ui_boot_descriptor,
+        commands::install_plugin_kpk_base64,
+    ));
+    #[cfg(feature = "store-channel")]
+    let builder = builder.invoke_handler(build_invoke_handler!());
+
+    let app = builder
         .build(tauri::generate_context!())
         .expect("failed to build KuKu Remote Tauri application");
 
@@ -4061,10 +4237,10 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         match &event {
             tauri::RunEvent::Reopen { .. } => {
-                ensure_macos_regular_and_activate(app_handle);
                 if boss_key::is_boss_hidden() {
+                    ensure_macos_regular_and_activate(app_handle);
                     boss_key::exit_boss_mode(app_handle);
-                } else {
+                } else if !focus_most_recent_stage_window(app_handle) {
                     desktop_tray::show_main_window(app_handle, None);
                 }
             }
@@ -4192,11 +4368,13 @@ fn probe_linux_gtk_display_ready() -> Result<(), String> {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn tick_local_clipboard_change_watcher(app: &AppHandle, last_seen_seq: &mut u64) {
-    desktop_host::tick_clipboard_timestamp_watcher();
+    let seq = desktop_host::poll_clipboard_seq_probe();
+    if seq != 0 {
+        let _ = desktop_host::observe_clipboard_seq(seq);
+    }
     if commands::is_remote_clipboard_write_in_flight() {
         return;
     }
-    let seq = desktop_host::poll_clipboard_seq_probe();
     if seq != 0 && seq != *last_seen_seq {
         *last_seen_seq = seq;
         if !commands::is_last_remote_clipboard_write_seq(seq) {
@@ -4228,6 +4406,30 @@ fn attach_parent_console_on_windows() {
 #[inline]
 fn should_disable_linux_webkit_dmabuf(allow_dmabuf: bool, has_user_override: bool) -> bool {
     !allow_dmabuf && !has_user_override
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn compute_linux_gst_plugin_feature_rank(
+    existing: Option<&str>,
+    allow_vaapidecodebin: bool,
+) -> Option<String> {
+    if allow_vaapidecodebin {
+        return None;
+    }
+    if let Some(raw) = existing {
+        for entry in raw.split(',') {
+            let feature = entry.split(':').next().unwrap_or("").trim();
+            if feature.eq_ignore_ascii_case("vaapidecodebin") {
+                return None;
+            }
+        }
+        let trimmed = raw.trim().trim_end_matches(|c: char| c == ',' || c.is_ascii_whitespace());
+        if trimmed.is_empty() {
+            return Some("vaapidecodebin:0".to_owned());
+        }
+        return Some(format!("{trimmed},vaapidecodebin:0"));
+    }
+    Some("vaapidecodebin:0".to_owned())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -5147,6 +5349,39 @@ mod tests {
         assert!(!should_disable_linux_webkit_dmabuf(true, false));
         assert!(!should_disable_linux_webkit_dmabuf(false, true));
         assert!(!should_disable_linux_webkit_dmabuf(true, true));
+
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(None, false),
+            Some("vaapidecodebin:0".to_owned())
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(Some("   "), false),
+            Some("vaapidecodebin:0".to_owned())
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(Some("vah264dec:256"), false),
+            Some("vah264dec:256,vaapidecodebin:0".to_owned())
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(Some("vah264dec:256, "), false),
+            Some("vah264dec:256,vaapidecodebin:0".to_owned())
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(Some("vaapidecodebin:256"), false),
+            None
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(Some("foo:1,VAAPIDECODEBIN:0"), false),
+            None
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(None, true),
+            None
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(Some("vah264dec:256"), true),
+            None
+        );
 
         assert_eq!(
             resolve_linux_sudo_x11_env(

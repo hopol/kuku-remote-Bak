@@ -56,17 +56,17 @@ fn apply_local_override(
     ov: &LocalNetworkProfileOverride,
 ) -> DynamicNetworkProfile {
     let ov = ov.sanitized();
-    let mut out = cloud.clone();
+    let mut out = cloud.sanitized();
     if let Some(v) = ov.lan_auto_bitrate_kbps {
-        out.lan_auto_bitrate_kbps = v;
+        out.lan_auto_bitrate_kbps = v.clamp(1_500, 100_000);
     }
     if let Some(v) = ov.wan_p2p_auto_bitrate_kbps {
-        out.wan_p2p_auto_bitrate_kbps = v;
+        out.wan_p2p_auto_bitrate_kbps = v.clamp(1_000, 80_000);
     }
     if let Some(v) = ov.relay_auto_bitrate_kbps {
-        out.relay_auto_bitrate_kbps = v;
+        out.relay_auto_bitrate_kbps = v.clamp(800, 50_000);
     }
-    out.sanitized()
+    out
 }
 
 struct NetProfileSlot {
@@ -138,10 +138,7 @@ pub fn set_local_network_profile_override(
     if let Some((path, maybe_json)) = write_target {
         match maybe_json {
             Some(json) => {
-                if let Some(parent) = path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::write(path, json);
+                let _ = crate::vault::atomic_write_string(&path, &json);
             }
             None => {
                 let _ = fs::remove_file(path);
@@ -205,10 +202,7 @@ pub fn apply_network_profile(incoming: DynamicNetworkProfile, force: bool) -> Dy
     };
 
     if let Some((path, json)) = persist_target {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(path, json);
+        let _ = crate::vault::atomic_write_string(&path, &json);
     }
     current
 }
@@ -255,10 +249,7 @@ pub fn apply_verified_endpoint_directive(
         return Err("network profile lock poisoned".into());
     };
     if let Some((path, json)) = persist_target {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(path, json);
+        let _ = crate::vault::atomic_write_string(&path, &json);
     }
     Ok(out)
 }
@@ -464,5 +455,34 @@ mod tests {
         assert_eq!(active_network_profile().lan_auto_bitrate_kbps, 25_000);
         assert!(!override_file.exists());
         let _ = apply_network_profile(DynamicNetworkProfile::default(), true);
+    }
+
+    #[test]
+    fn apply_local_override_preserves_legacy_default_numbers_without_remigrating_user_override() {
+        let uncustomized_default = DynamicNetworkProfile::default();
+        let ov = LocalNetworkProfileOverride {
+            lan_auto_bitrate_kbps: Some(20_000),
+            wan_p2p_auto_bitrate_kbps: Some(12_000),
+            relay_auto_bitrate_kbps: Some(6_000),
+        };
+        let with_ov = apply_local_override(&uncustomized_default, &ov);
+        assert_eq!(with_ov.lan_auto_bitrate_kbps, 20_000);
+        assert_eq!(with_ov.wan_p2p_auto_bitrate_kbps, 12_000);
+        assert_eq!(with_ov.relay_auto_bitrate_kbps, 6_000);
+
+        // Uncustomized legacy cloud default WITHOUT local override still migrates via cloud.sanitized().
+        let legacy_cloud = DynamicNetworkProfile {
+            revision: 1,
+            updated_at_ms: 0,
+            profile_label: "balanced_default".into(),
+            lan_auto_bitrate_kbps: 20_000,
+            wan_p2p_auto_bitrate_kbps: 12_000,
+            relay_auto_bitrate_kbps: 6_000,
+            ..Default::default()
+        };
+        let without_ov = apply_local_override(&legacy_cloud, &LocalNetworkProfileOverride::default());
+        assert_eq!(without_ov.lan_auto_bitrate_kbps, 50_000);
+        assert_eq!(without_ov.wan_p2p_auto_bitrate_kbps, 24_000);
+        assert_eq!(without_ov.relay_auto_bitrate_kbps, 10_000);
     }
 }

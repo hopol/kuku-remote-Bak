@@ -123,6 +123,8 @@ export function computeStageViewportMetrics(params: {
   displayHeight: number;
   frameWidth: number;
   frameHeight: number;
+  logicalFrameWidth?: number;
+  logicalFrameHeight?: number;
   dpr: number;
   state: StageViewportState;
   fitWindowResolution?: boolean;
@@ -154,8 +156,18 @@ export function computeStageViewportMetrics(params: {
     let rawCssHeight: number;
     if (state.scaleMode === "actual_1_1") {
       logicalScale = 1 / dpr;
-      rawCssWidth = frameWidth / dpr;
-      rawCssHeight = frameHeight / dpr;
+      const lw = params.logicalFrameWidth ?? 0;
+      const lh = params.logicalFrameHeight ?? 0;
+      const frameAspect = frameWidth / frameHeight;
+      const useLogical =
+        lw > 0 &&
+        lh > 0 &&
+        lw > frameWidth &&
+        Number.isFinite(frameAspect) &&
+        frameAspect > 0 &&
+        Math.abs(lw / lh - frameAspect) / frameAspect <= 0.03;
+      rawCssWidth = (useLogical ? lw : frameWidth) / dpr;
+      rawCssHeight = (useLogical ? lh : frameHeight) / dpr;
     } else if (state.scaleMode === "custom") {
       const phys = clampPhysicalScale(state.customPhysicalScale);
       logicalScale = phys / dpr;
@@ -526,11 +538,31 @@ export interface PendingNativeRecenterWarp {
   targetY: number;
 }
 
+export function shouldAllowUnlockedEdgeAutoPan(params: {
+  isLocked: boolean;
+  active: boolean;
+  buttons: number;
+  handToolActive: boolean;
+  spacePanHeld: boolean;
+  isMobile: boolean;
+}): boolean {
+  if (params.isLocked) return false;
+  if (!params.active) return false;
+  // Never auto-pan the stage while a mouse button is held down (e.g. dragging a window
+  // titlebar or selecting text near the viewport edge), otherwise the viewport scrolls
+  // under a stationary mouse and continuously drifts both the remote cursor and window.
+  if ((params.buttons & 0x1f) !== 0) return false;
+  if (params.handToolActive || params.spacePanHeld || params.isMobile) return false;
+  return true;
+}
+
 /**
  * Cancels the synthetic `SetCursorPos` jump vector emitted by Windows/Linux non-DOM-locked
  * `ClipCursor` recenter warps while preserving real 500Hz–1000Hz user deltas accumulated in the
  * same event frame.
  */
+export const NATIVE_RECENTER_WARP_EXPIRY_MS = 600;
+
 export function compensateNativeRecenterWarpDelta(params: {
   rawMoveX: number;
   rawMoveY: number;
@@ -548,7 +580,7 @@ export function compensateNativeRecenterWarpDelta(params: {
   if (!warp) {
     return { moveX: rawMoveX, moveY: rawMoveY, consumedWarp: false, expiredWarp: false };
   }
-  if (nowMs - warp.at >= 240) {
+  if (nowMs - warp.at >= NATIVE_RECENTER_WARP_EXPIRY_MS) {
     return { moveX: rawMoveX, moveY: rawMoveY, consumedWarp: false, expiredWarp: true };
   }
   const expDx = warp.targetX - warp.fromX;
@@ -575,9 +607,9 @@ export function compensateNativeRecenterWarpDelta(params: {
 }
 
 /**
- * Distinguishes visual-mutating remote input from passive unlocked mouse hover over a static
- * desktop (where local cursor mode emits 0 host video frames), preventing false `video.watchdog`
- * stall recovery and UDP video drought demotion.
+ * Distinguishes visual-mutating remote input from passive unlocked mouse hover or non-mutating
+ * simulated-mouse touch moves over a static desktop (where local cursor mode emits 0 host video
+ * frames), preventing false `video.watchdog` stall recovery and UDP video drought demotion.
  */
 export function isVisualMutatingDesktopPointerInput(params: {
   activeIsDesktop: boolean;
@@ -587,6 +619,7 @@ export function isVisualMutatingDesktopPointerInput(params: {
   heldButtons: number;
   relativeMouseLocked: boolean;
   remoteCursorEmbedded: boolean;
+  desktopTouchMode?: "multitouch" | "trackpad" | "touch";
 }): boolean {
   const {
     activeIsDesktop,
@@ -596,17 +629,22 @@ export function isVisualMutatingDesktopPointerInput(params: {
     heldButtons,
     relativeMouseLocked,
     remoteCursorEmbedded,
+    desktopTouchMode,
   } = params;
   if (
     activeIsDesktop &&
     phase === "move" &&
-    pointerType === "mouse" &&
     (buttons & 0x1f) === 0 &&
     (heldButtons & 0x1f) === 0 &&
     !relativeMouseLocked &&
     !remoteCursorEmbedded
   ) {
-    return false;
+    if (pointerType === "mouse") {
+      return false;
+    }
+    if (pointerType === "touch" && desktopTouchMode !== "multitouch") {
+      return false;
+    }
   }
   return true;
 }

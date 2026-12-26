@@ -4,12 +4,13 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import {
-  ArrowLeft, ArrowRightLeft, BookOpen, ChevronRight, Command, Eye, Folder,
-  Keyboard, LayoutGrid, LogOut, Maximize, Mic, Monitor, PictureInPicture2,
-  Power, RotateCw, ShieldAlert, ShieldCheck, Signal, Unplug, Volume2, VolumeX, X,
+  ArrowDown, ArrowLeft, ArrowRightLeft, ArrowUp, BookOpen, ChevronRight, Command, Download, Eye, Folder,
+  Keyboard, LayoutGrid, LogOut, Maximize, Mic, Monitor, Pencil, PictureInPicture2,
+  Plus, Power, RotateCw, ShieldAlert, ShieldCheck, Signal, Trash2, Unplug, Volume2, VolumeX, X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { capturePointerSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
+import { usePluginEnabled } from "../plugins/pluginRegistry";
 import { KrSelect } from "./KrSelect";
 import { supportsCaptureExcludedPrivacyBlackout } from "../types/remote";
 import type {
@@ -24,8 +25,15 @@ import type {
 } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import type { StageScaleMode } from "../utils/stageViewportEngine";
-import type { PreferredVideoCodec } from "../utils/stageViewportPreferences";
+import type {
+  PreferredVideoCodec,
+  VideoDecoderMode,
+} from "../utils/stageViewportPreferences";
 import { localizeRemoteError } from "../utils/errorLocalizer";
+import {
+  DEFAULT_DESKTOP_FALLBACK_MODES,
+  mergeMobileResolutionModes,
+} from "../utils/mobileDisplayResolution";
 import {
   formatCleanPeerAddr,
   formatHostEncryptionDetail,
@@ -37,9 +45,13 @@ import {
   resolveStageTransportBadge,
 } from "../utils/lanTransport";
 import {
+  type TouchKeymapPlan,
+  type TouchKeymapStoreState,
+} from "../utils/touchKeymapSchema";
+import {
   computeMatchedSecondDisplayResolution,
   shouldAutoEnableHiDpi,
-} from "./WirelessSecondDisplayModal";
+} from "../utils/secondDisplayEligibility";
 import type {
   DisplayResolutionRequestSpec,
   SavedDisplayResolutionPolicy,
@@ -55,6 +67,7 @@ import {
   getRemoteHostOtaStageLabel,
   getRemoteHostOtaTierLabel,
   hasRemoteHostOtaUpdate,
+  isExpectedHandoffDisconnectError,
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
@@ -86,6 +99,15 @@ import {
   type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
 import { isLocalMacClient } from "../utils/hidKeyMap";
+import {
+  MAX_CUSTOM_REMOTE_COMBOS,
+  deleteCustomRemoteCombo,
+  formatRemoteComboForDisplay,
+  reorderCustomRemoteCombos,
+  upsertCustomRemoteCombo,
+  type CustomRemoteComboItem,
+} from "../utils/customRemoteCombos";
+import { CustomRemoteComboEditor } from "./CustomRemoteComboEditor";
 
 export type ControlCenterPage =
   | "main"
@@ -95,11 +117,13 @@ export type ControlCenterPage =
   | "more"
   | "network"
   | "shortcuts"
-  | "host_ota";
+  | "host_ota"
+  | "touch_keymap_settings";
 
 interface MobileControlCenterProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   open: boolean;
+  initialPage?: ControlCenterPage;
   onClose: () => void;
   activeHost: ConnectedHostView;
   activeTarget: RemoteTargetSummary;
@@ -133,12 +157,15 @@ interface MobileControlCenterProps {
   preferredCodec?: PreferredVideoCodec;
   supportedCodecs?: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean };
   onChangePreferredCodec?: (codec: PreferredVideoCodec) => void;
+  videoDecoderMode?: VideoDecoderMode;
+  onChangeVideoDecoderMode?: (mode: VideoDecoderMode) => void;
   mobileNative1To1Zoom?: number;
   isMobileNative1To1?: boolean;
   onToggleMobileNative1To1?: () => void;
   mobileMatchedScreenLabel?: string;
   onMatchMobileScreenResolution?: () => Promise<void> | void;
   desktopTouchMode: DesktopTouchMode;
+  supportsDesktopMultitouch?: boolean;
   onChangeDesktopTouchMode: (mode: DesktopTouchMode) => void;
   touchVirtualMouseEnabled?: boolean;
   onToggleTouchVirtualMouse?: () => void;
@@ -193,6 +220,21 @@ interface MobileControlCenterProps {
   activeKeymap: KeymapProfile | null;
   onToggleKeymapMaster: () => void;
   onSelectPreset: (p: BuiltinKeymapSummary) => void;
+  touchKeymapStore?: TouchKeymapStoreState;
+  activeTouchKeymapPlan?: TouchKeymapPlan;
+  onToggleTouchKeymap?: () => void;
+  onSelectTouchKeymapPlan?: (planId: string) => void;
+  onChangeTouchKeymapOpacity?: (opacity: number) => void;
+  onChangeTouchKeymapSettings?: (
+    patch: Partial<
+      Pick<
+        TouchKeymapStoreState,
+        "globalOpacity" | "globalScale" | "cameraSens" | "pinchZoomEnabled" | "hapticEnabled"
+      >
+    >
+  ) => void;
+  onOpenTouchKeymapEditor?: () => void;
+  onOpenTouchKeymapPlans?: () => void;
   autoClipboard: boolean;
   onToggleAutoClipboard?: () => void;
   onPushClipboard: () => void;
@@ -221,12 +263,13 @@ interface MobileControlCenterProps {
   onResetViewport?: () => void;
   onToggleFullscreen: () => void;
   onEnterMiniWindow: () => void;
-  onOpenFileTransfer: () => void;
+  onOpenFileTransfer?: () => void;
   onOpenPortMapping?: () => void;
   portMappingActiveCount?: number;
   onOpenGestureGuide: () => void;
   onExitKeepBackground: () => void;
   onDisconnectSession: () => void;
+  handoffHold?: { newVersion: string; reconnected: boolean } | null;
   remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
   onUpdateRemoteHostUpdateStatus?: (status: RemoteHostUpdateStatus) => void;
   backHandlerRef?: { current: (() => boolean) | null };
@@ -456,12 +499,15 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     preferredCodec = "auto",
     supportedCodecs,
     onChangePreferredCodec,
+    videoDecoderMode = "auto",
+    onChangeVideoDecoderMode,
     mobileNative1To1Zoom = 1,
     isMobileNative1To1 = false,
     onToggleMobileNative1To1,
     mobileMatchedScreenLabel,
     onMatchMobileScreenResolution,
     desktopTouchMode,
+    supportsDesktopMultitouch = false,
     onChangeDesktopTouchMode,
     touchVirtualMouseEnabled = true,
     onToggleTouchVirtualMouse,
@@ -516,6 +562,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     activeKeymap,
     onToggleKeymapMaster,
     onSelectPreset,
+    touchKeymapStore,
+    activeTouchKeymapPlan,
+    onToggleTouchKeymap,
+    onSelectTouchKeymapPlan: _onSelectTouchKeymapPlan,
+    onChangeTouchKeymapOpacity,
+    onChangeTouchKeymapSettings,
+    onOpenTouchKeymapEditor,
+    onOpenTouchKeymapPlans,
     autoClipboard,
     onToggleAutoClipboard,
     onPushClipboard,
@@ -543,14 +597,56 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onOpenGestureGuide,
     onExitKeepBackground,
     onDisconnectSession,
+    handoffHold = null,
     remoteHostUpdateStatus = null,
     onUpdateRemoteHostUpdateStatus,
     backHandlerRef,
+    initialPage = "main",
   } = props;
+  const gamepadPluginEnabled = usePluginEnabled("kuku.gamepad-vigem");
 
-  const [page, setPage] = useState<ControlCenterPage>("main");
+  const [page, setPage] = useState<ControlCenterPage>(initialPage);
+  const [crcManageMode, setCrcManageMode] = useState(false);
+  const [crcEditorOpen, setCrcEditorOpen] = useState(false);
+  const [crcEditingItem, setCrcEditingItem] = useState<CustomRemoteComboItem | null>(null);
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
+  const observedHostOtaRef = useRef(false);
+  const handoffHoldRef = useRef(handoffHold);
+  handoffHoldRef.current = handoffHold;
+  const remoteHostUpdateStatusRef = useRef(remoteHostUpdateStatus);
+  remoteHostUpdateStatusRef.current = remoteHostUpdateStatus;
+  useEffect(() => {
+    if (!open || page !== "host_ota") {
+      observedHostOtaRef.current = false;
+      return;
+    }
+    if (isRemoteHostOtaActive(remoteHostUpdateStatus) || triggeringHostOta || handoffHold) {
+      observedHostOtaRef.current = true;
+      return;
+    }
+    if (observedHostOtaRef.current && isRemoteHostOtaDone(remoteHostUpdateStatus)) {
+      observedHostOtaRef.current = false;
+      setPage("main");
+      onClose();
+    }
+  }, [open, page, remoteHostUpdateStatus, triggeringHostOta, handoffHold, onClose]);
+  const [exportingHostLogs, setExportingHostLogs] = useState(false);
+  const handleExportHostLogs = () => {
+    if (exportingHostLogs || !activeHost?.connected || !activeHost?.host_id) return;
+    setExportingHostLogs(true);
+    void remoteApi
+      .exportRemoteHostDiagnosticLogsZip(activeHost.host_id, true)
+      .then((res) => {
+        onShowToast?.(
+          t("stage.exportHostDiagLogsSavedToast", {
+            path: res.zip_path || res.file_name,
+          })
+        );
+      })
+      .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+      .finally(() => setExportingHostLogs(false));
+  };
   const [qualityTab, setQualityTab] = useState<"preset" | "custom">(
     customBitrateMbps != null ? "custom" : "preset"
   );
@@ -598,14 +694,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const handleSelectRouteMode = (nextMode: DeviceRouteModeOverride) => {
     const hid = activeHost?.host_id;
     if (!hid) return;
-    setDeviceRouteModeOverride(hid, nextMode);
-    setRouteModeOverride(nextMode);
-    if (nextMode === "force_relay") {
-      setPreferredEndpoint(null);
-    }
     if (onReconnectWithRouteMode) {
       onReconnectWithRouteMode(hid, nextMode);
     } else {
+      setDeviceRouteModeOverride(hid, nextMode);
+      setRouteModeOverride(nextMode);
+      if (nextMode === "force_relay") {
+        setPreferredEndpoint(null);
+      }
       onShowToast?.(t("bento.routeModeSavedReconnectToast"));
     }
   };
@@ -672,7 +768,34 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
       .then((info) => {
         if (!cancelled) setDisplayModesInfo(info);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (cancelled) return;
+        const [cw, ch] = activeTarget.resolution;
+        const isVirt = Boolean(activeTarget.capabilities.desktop?.is_virtual);
+        const fallbackCandidates: Array<[number, number]> = [
+          [cw, ch],
+          ...DEFAULT_DESKTOP_FALLBACK_MODES.map((m) => [m.width, m.height] as [number, number]),
+        ];
+        const merged = fallbackCandidates.filter(
+          ([w, h], idx, arr) =>
+            w > 0 &&
+            h > 0 &&
+            (isVirt || (w <= cw && h <= ch)) &&
+            arr.findIndex(([x, y]) => x === w && y === h) === idx
+        );
+        setDisplayModesInfo({
+          target_id: activeTarget.id,
+          current: [cw, ch],
+          original: [cw, ch],
+          modes: merged.map(([w, h]) => ({
+            width: w,
+            height: h,
+            is_native: w === cw && h === ch,
+          })),
+          current_hi_dpi: false,
+          supports_hi_dpi: isVirt,
+        });
+      });
     return () => {
       cancelled = true;
     };
@@ -683,6 +806,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     activeHost?.host_id,
     activeHost?.connected,
     activeTarget?.id,
+    activeTarget?.capabilities.desktop?.is_virtual,
+    activeTarget?.resolution[0],
+    activeTarget?.resolution[1],
     displayModesRefreshNonce,
   ]);
 
@@ -716,11 +842,29 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     panel.current.focus({ preventScroll: true });
   }, [open, page]);
 
+  const prevOpenRef = useRef(false);
   useEffect(() => {
-    if (!open) {
+    if (open && !prevOpenRef.current) {
+      setPage(initialPage);
+      setCrcEditorOpen(false);
+      setCrcEditingItem(null);
+      setCrcManageMode(false);
+    } else if (!open && prevOpenRef.current) {
       setPage("main");
+      setCrcEditorOpen(false);
+      setCrcEditingItem(null);
+      setCrcManageMode(false);
     }
-  }, [open]);
+    prevOpenRef.current = open;
+  }, [open, initialPage]);
+
+  useEffect(() => {
+    if (page !== "shortcuts") {
+      setCrcEditorOpen(false);
+      setCrcEditingItem(null);
+      setCrcManageMode(false);
+    }
+  }, [page]);
 
   useEffect(() => {
     if (!backHandlerRef) return;
@@ -729,7 +873,15 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
       return;
     }
     backHandlerRef.current = () => {
+      if (page === "shortcuts" && crcEditorOpen) {
+        setCrcEditorOpen(false);
+        setCrcEditingItem(null);
+        return true;
+      }
       if (page !== "main") {
+        if (page === "shortcuts") {
+          setCrcManageMode(false);
+        }
         setPage(page === "network" ? "more" : "main");
         return true;
       }
@@ -738,7 +890,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     return () => {
       backHandlerRef.current = null;
     };
-  }, [backHandlerRef, open, page]);
+  }, [backHandlerRef, open, page, crcEditorOpen]);
 
   if (!open) return null;
 
@@ -919,23 +1071,23 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   : undefined
               }
               onSelect={(payload) => {
-                if (payload.forceRelay) {
-                  setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
-                  setRouteModeOverride("force_relay");
-                  setPreferredEndpoint(null);
-                } else {
-                  setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
-                  setPreferredEndpoint(payload.addr);
-                  if (routeModeOverride === "force_relay") {
-                    setRouteModeOverride("inherit");
-                  }
-                }
                 if (onReconnectWithEndpoint) {
                   onReconnectWithEndpoint(activeHost.host_id, {
                     ...payload,
                     persist: true,
                   });
                 } else {
+                  if (payload.forceRelay) {
+                    setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
+                    setRouteModeOverride("force_relay");
+                    setPreferredEndpoint(null);
+                  } else {
+                    setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
+                    setPreferredEndpoint(payload.addr);
+                    if (routeModeOverride === "force_relay") {
+                      setRouteModeOverride("inherit");
+                    }
+                  }
                   onShowToast?.(t("bento.routeModeSavedReconnectToast"));
                 }
               }}
@@ -949,7 +1101,17 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     <div className="kr-kuku-subhead">
       {page !== "main" && (
         <Button variant="ghost" size="sm" type="button" className="kr-kuku-back-btn" aria-label={t("kuku.navBack")}
-          onClick={() => setPage(backTo)}>
+          onClick={() => {
+            if (page === "shortcuts" && crcEditorOpen) {
+              setCrcEditorOpen(false);
+              setCrcEditingItem(null);
+              return;
+            }
+            if (page === "shortcuts") {
+              setCrcManageMode(false);
+            }
+            setPage(backTo);
+          }}>
           <ArrowLeft />
         </Button>
       )}
@@ -1173,33 +1335,123 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               {t("kuku.sectionControls")}
             </div>
 
-            <div className="kr-kuku-card-group">
-              <div className="kr-kuku-row-item">
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <span className="kr-kuku-keycap-badge">A</span>
-                  <span style={{ fontSize: 14, fontWeight: 600 }}>{t("kuku.enableKeymap")}</span>
+            {touchKeymapStore && onToggleTouchKeymap && (
+              <div className="kr-kuku-card-group">
+                <div className="kr-kuku-row-item">
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <span
+                      className="kr-kuku-keycap-badge"
+                      style={
+                        touchKeymapStore.enabled
+                          ? {
+                              background: "var(--accent-soft)",
+                              color: "var(--accent-text)",
+                              borderColor: "var(--accent-border)",
+                            }
+                          : undefined
+                      }
+                    >
+                      A
+                    </span>
+                    <span style={{ fontSize: 14, fontWeight: 600 }}>
+                      {t("touchKeymap.enableMapping")}
+                    </span>
+                  </div>
+                  <ToggleSwitch
+                    label={t("touchKeymap.enableMapping")}
+                    checked={touchKeymapStore.enabled}
+                    onChange={onToggleTouchKeymap}
+                  />
                 </div>
-                <ToggleSwitch label={t("kuku.enableKeymap")} checked={Boolean(activeKeymap)} onChange={onToggleKeymapMaster} />
+                {touchKeymapStore.enabled && (
+                  <>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      className="kr-kuku-nav-row"
+                      onClick={() => {
+                        onClose();
+                        onOpenTouchKeymapPlans?.();
+                      }}
+                    >
+                      <span className="kr-kuku-nav-left" style={{ flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
+                        <span>{t("touchKeymap.switchPlan")}</span>
+                        <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--muted-foreground)" }}>
+                          {t("touchKeymap.currentPlanLabel", {
+                            name: activeTouchKeymapPlan
+                              ? activeTouchKeymapPlan.nameKey
+                                ? t(activeTouchKeymapPlan.nameKey)
+                                : activeTouchKeymapPlan.name
+                              : t("touchKeymap.presetDefault"),
+                          })}
+                        </span>
+                      </span>
+                      <span className="kr-kuku-nav-right"><ChevronRight /></span>
+                    </Button>
+
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      className="kr-kuku-nav-row"
+                      onClick={() => {
+                        onClose();
+                        onOpenTouchKeymapEditor?.();
+                      }}
+                    >
+                      <span className="kr-kuku-nav-left">
+                        <span>{t("touchKeymap.editCurrentPlan")}</span>
+                      </span>
+                      <span className="kr-kuku-nav-right"><ChevronRight /></span>
+                    </Button>
+
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      className="kr-kuku-nav-row"
+                      onClick={() => setPage("touch_keymap_settings")}
+                    >
+                      <span className="kr-kuku-nav-left">
+                        <span>{t("touchKeymap.otherSettings")}</span>
+                      </span>
+                      <span className="kr-kuku-nav-right"><ChevronRight /></span>
+                    </Button>
+                  </>
+                )}
               </div>
-              {activeKeymap && presets.length > 0 && (
-                <div style={{ display: "flex", gap: 6, overflowX: "auto", padding: "0 12px 10px" }}>
-                  {presets.map((p) => {
-                    const selected = activeKeymap.package_name === `com.kukuvm.preset.${p.id}`;
-                    return (
-                      <Button variant="outline" size="sm"
-                        key={p.id}
-                        type="button"
-                        className={`kr-btn ${selected ? "primary" : ""}`}
-                        style={{ height: 28, minHeight: 28, fontSize: 11.5, flexShrink: 0 }}
-                        onClick={() => onSelectPreset(p)}
-                      >
-                        {p.name}
-                      </Button>
-                    );
-                  })}
+            )}
+
+            {!isDesktopTarget && (
+              <div className="kr-kuku-card-group">
+                <div className="kr-kuku-row-item">
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <span className="kr-kuku-keycap-badge">A</span>
+                    <span style={{ fontSize: 14, fontWeight: 600 }}>{t("kuku.enableKeymap")}</span>
+                  </div>
+                  <ToggleSwitch label={t("kuku.enableKeymap")} checked={Boolean(activeKeymap)} onChange={onToggleKeymapMaster} />
                 </div>
-              )}
-            </div>
+                {activeKeymap && presets.length > 0 && (
+                  <div style={{ display: "flex", gap: 6, overflowX: "auto", padding: "0 12px 10px" }}>
+                    {presets.map((p) => {
+                      const selected = activeKeymap.package_name === `com.kukuvm.preset.${p.id}`;
+                      return (
+                        <Button variant="outline" size="sm"
+                          key={p.id}
+                          type="button"
+                          className={`kr-btn ${selected ? "primary" : ""}`}
+                          style={{ height: 28, minHeight: 28, fontSize: 11.5, flexShrink: 0 }}
+                          onClick={() => onSelectPreset(p)}
+                        >
+                          {p.name}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             {isDesktopTarget && (
               <div className="kr-kuku-card-group" style={{ padding: 10, gap: 10 }}>
@@ -1226,8 +1478,21 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       <span className="kr-kuku-seg-indicator" aria-hidden="true" />
                     )}
                   </Button>
+                  {supportsDesktopMultitouch && (
+                    <Button variant="ghost" size="sm"
+                      type="button"
+                      aria-pressed={desktopTouchMode === "multitouch"}
+                      className={`kr-kuku-seg-btn ${desktopTouchMode === "multitouch" ? "active" : ""}`}
+                      onClick={() => onChangeDesktopTouchMode("multitouch")}
+                    >
+                      <span>{t("kuku.modeMultiTouch")}</span>
+                      {desktopTouchMode === "multitouch" && (
+                        <span className="kr-kuku-seg-indicator" aria-hidden="true" />
+                      )}
+                    </Button>
+                  )}
                 </div>
-                {desktopTouchMode === "touch" ? (
+                {desktopTouchMode === "touch" && (
                   <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
                     <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.virtualMouse")}</span>
                     <ToggleSwitch label={t("kuku.virtualMouse")}
@@ -1235,14 +1500,42 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       onChange={() => onToggleTouchVirtualMouse?.()}
                     />
                   </div>
-                ) : (
-                  <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
-                    <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.showMouseBtns")}</span>
-                    <ToggleSwitch label={t("kuku.showMouseBtns")} checked={floatingMouseVisible} onChange={onToggleFloatingMouse} />
+                )}
+                {desktopTouchMode === "trackpad" && (
+                  <>
+                    <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
+                      <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.showMouseBtns")}</span>
+                      <ToggleSwitch label={t("kuku.showMouseBtns")} checked={floatingMouseVisible} onChange={onToggleFloatingMouse} />
+                    </div>
+                    <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
+                      <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.ptrAccelTitle")}</span>
+                      <ToggleSwitch
+                        label={t("kuku.ptrAccelTitle")}
+                        checked={stagePrefs.mobilePointerAcceleration === true}
+                        onChange={() => {
+                          const next = saveStageShortcutPreferences({
+                            mobilePointerAcceleration: !stagePrefs.mobilePointerAcceleration,
+                          });
+                          setStagePrefs(next);
+                        }}
+                      />
+                    </div>
+                  </>
+                )}
+                {desktopTouchMode === "multitouch" && (
+                  <div
+                    style={{
+                      padding: "4px 6px 2px",
+                      fontSize: 12,
+                      lineHeight: 1.45,
+                      color: "var(--kr-text-muted, rgba(255,255,255,0.68))",
+                    }}
+                  >
+                    {t("kuku.modeMultiTouchHint")}
                   </div>
                 )}
 
-                {(() => {
+                {desktopTouchMode !== "multitouch" && (() => {
                   const currentLongPress = stagePrefs.mobileLongPressAction ?? "right_click";
                   const longPressOpts: Array<{ mode: "right_click" | "drag"; label: string }> = [
                     { mode: "right_click", label: t("kuku.longPressRightClick") },
@@ -1357,15 +1650,35 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       {hasRemoteHostOtaUpdate(remoteHostUpdateStatus) &&
                       remoteHostUpdateStatus?.latest_version
                         ? `v${remoteHostUpdateStatus.latest_version.replace(/^v/i, "")}`
-                        : (remoteHostUpdateStatus?.current_version || activeHost.host_app_version)
+                        : (activeHost.host_app_version || remoteHostUpdateStatus?.current_version)
                         ? `v${(
-                            remoteHostUpdateStatus?.current_version ||
                             activeHost.host_app_version ||
+                            remoteHostUpdateStatus?.current_version ||
                             ""
                           ).replace(/^v/i, "")}`
                         : ""}
                     </span>
                     <ChevronRight />
+                  </span>
+                </Button>
+              )}
+
+              {activeHost?.connected && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  className="kr-kuku-nav-row"
+                  disabled={exportingHostLogs}
+                  onClick={handleExportHostLogs}
+                >
+                  <span className="kr-kuku-nav-left">
+                    <Download />
+                    <span>
+                      {exportingHostLogs
+                        ? t("stage.exportHostDiagLogsBusy")
+                        : t("stage.exportHostDiagLogsBtn")}
+                    </span>
                   </span>
                 </Button>
               )}
@@ -1837,30 +2150,63 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       {(() => {
                         const cur = matchedModes?.current ?? activeTarget.resolution;
                         const orig = matchedModes?.original ?? activeTarget.resolution;
-                        const modes = matchedModes?.modes ?? [
-                          { width: orig[0], height: orig[1], is_native: true },
-                        ];
+                        const modes = mergeMobileResolutionModes(matchedModes?.modes, orig, cur);
+                        const hasCurrentInList =
+                          (cur[0] === orig[0] && cur[1] === orig[1]) ||
+                          modes.some((m) => m.width === cur[0] && m.height === cur[1]);
+                        const nonOrigModes = modes.filter(
+                          (m) => !(m.width === orig[0] && m.height === orig[1])
+                        );
+                        const landscapeModes = nonOrigModes.filter((m) => m.width >= m.height);
+                        const portraitModes = nonOrigModes.filter((m) => m.width < m.height);
+                        const hasBothOrientations =
+                          landscapeModes.length > 0 && portraitModes.length > 0;
                         const selectVal =
                           cur[0] === orig[0] && cur[1] === orig[1]
                             ? "restore"
                             : `${cur[0]}x${cur[1]}`;
+                        const formatModeOption = (
+                          m: (typeof modes)[number],
+                          orientTag?: string
+                        ) => {
+                          const showHiDpi =
+                            hostSupportsHiDpi &&
+                            m.has_hi_dpi &&
+                            (effectiveHiDpiEnabled || !m.has_lo_dpi);
+                          const tags: string[] = [];
+                          if (orientTag) tags.push(orientTag);
+                          if (showHiDpi) tags.push("HiDPI");
+                          return {
+                            value: `${m.width}x${m.height}`,
+                            label: `${m.width}×${m.height}${
+                              tags.length > 0 ? ` (${tags.join(" · ")})` : ""
+                            }`,
+                          };
+                        };
                         const resOptions = [
                           {
                             value: "restore",
                             label: t("stage.proHostDisplayResRestore", { w: orig[0], h: orig[1] }),
                           },
-                          ...modes
-                            .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
-                            .map((m) => ({
-                              value: `${m.width}x${m.height}`,
-                              label: `${m.width}×${m.height}${
-                                hostSupportsHiDpi &&
-                                m.has_hi_dpi &&
-                                (effectiveHiDpiEnabled || !m.has_lo_dpi)
-                                  ? " (HiDPI)"
-                                  : ""
-                              }`,
-                            })),
+                          ...(!hasCurrentInList && cur[0] > 0 && cur[1] > 0
+                            ? [
+                                {
+                                  value: `${cur[0]}x${cur[1]}`,
+                                  label: `${cur[0]}×${cur[1]}${
+                                    effectiveHiDpiEnabled ? " (HiDPI)" : ""
+                                  }`,
+                                },
+                              ]
+                            : []),
+                          ...landscapeModes.map((m) =>
+                            formatModeOption(
+                              m,
+                              hasBothOrientations ? t("stage.resOrientationLandscape") : undefined
+                            )
+                          ),
+                          ...portraitModes.map((m) =>
+                            formatModeOption(m, t("stage.resOrientationPortrait"))
+                          ),
                         ];
                         return (
                           <KrSelect
@@ -2534,6 +2880,61 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   </div>
                 );
               })()}
+              {onChangeVideoDecoderMode && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    padding: "10px 12px",
+                    borderRadius: 12,
+                    border: "1px solid var(--border)",
+                    background: "var(--background)",
+                  }}
+                >
+                  <div
+                    style={{
+                      fontSize: 13,
+                      fontWeight: 600,
+                      color: "var(--foreground)",
+                    }}
+                  >
+                    {t("stage.videoDecoderLabel")}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {(
+                      [
+                        { value: "auto", label: t("stage.videoDecoderAutoShort") },
+                        { value: "hardware", label: t("stage.videoDecoderHardwareShort") },
+                        { value: "software", label: t("stage.videoDecoderSoftwareShort") },
+                      ] as Array<{ value: VideoDecoderMode; label: string }>
+                    ).map((opt) => {
+                      const selected = videoDecoderMode === opt.value;
+                      return (
+                        <Button
+                          key={opt.value}
+                          type="button"
+                          size="xs"
+                          variant={selected ? "default" : "outline"}
+                          aria-pressed={selected}
+                          onClick={() => onChangeVideoDecoderMode(opt.value)}
+                        >
+                          {opt.label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: "var(--muted-foreground)",
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    {t("stage.videoDecoderHint")}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
@@ -3162,6 +3563,25 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     />
                   </div>
 
+                  <div className="kr-kuku-row-item">
+                    <div>
+                      <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.ptrAccelTitle")}</div>
+                      <div style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
+                        {t("kuku.ptrAccelDesc")}
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      label={t("kuku.ptrAccelTitle")}
+                      checked={stagePrefs.mobilePointerAcceleration === true}
+                      onChange={() => {
+                        const next = saveStageShortcutPreferences({
+                          mobilePointerAcceleration: !stagePrefs.mobilePointerAcceleration,
+                        });
+                        setStagePrefs(next);
+                      }}
+                    />
+                  </div>
+
                   {activeTarget.capabilities.desktop?.supports_hide_host_cursor !== false &&
                     onToggleHostCursorHidden && (
                       <div className="kr-kuku-row-item">
@@ -3202,12 +3622,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 </>
               )}
 
-              <div className="kr-kuku-row-item">
-                <span>{t("kuku.periphGamepad")}</span>
-                <span style={{ fontSize: 12.5, color: gamepadConnected ? "var(--ku-good)" : "var(--muted-foreground)" }}>
-                  {gamepadConnected ? t("kuku.periphConnected") : t("kuku.periphNone")}
-                </span>
-              </div>
+              {gamepadPluginEnabled && (
+                <div className="kr-kuku-row-item">
+                  <span>{t("kuku.periphGamepad")}</span>
+                  <span style={{ fontSize: 12.5, color: gamepadConnected ? "var(--ku-good)" : "var(--muted-foreground)" }}>
+                    {gamepadConnected ? t("kuku.periphConnected") : t("kuku.periphNone")}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="kr-kuku-card-group">
@@ -3228,6 +3650,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             {renderBackHeader(t("kuku.menuMore"))}
 
             <div className="kr-kuku-card-group">
+              {onOpenFileTransfer && (
               <Button variant="ghost" size="sm"
                 type="button"
                 className="kr-kuku-nav-row"
@@ -3242,6 +3665,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 </span>
                 <span className="kr-kuku-nav-right"><ChevronRight /></span>
               </Button>
+              )}
 
               {onOpenPortMapping && (
                 <Button variant="ghost" size="sm"
@@ -3674,7 +4098,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
 
         {page === "host_ota" && activeHost.supports_remote_ota && (() => {
           const hostSt = remoteHostUpdateStatus;
-          const hostCurVer = hostSt?.current_version || activeHost.host_app_version || "";
+          const hostCurVer = activeHost.host_app_version || hostSt?.current_version || "";
           const otaActive = isRemoteHostOtaActive(hostSt) || triggeringHostOta;
           const otaDone = isRemoteHostOtaDone(hostSt);
           const otaError = isRemoteHostOtaError(hostSt);
@@ -3867,6 +4291,33 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           onUpdateRemoteHostUpdateStatus?.(st);
                         })
                         .catch((err) => {
+                          const effMode =
+                            remoteHostUpdateStatusRef.current?.update_mode ??
+                            hostSt?.update_mode;
+                          const isCoreRestart =
+                            Boolean(handoffHoldRef.current) ||
+                            remoteHostUpdateStatusRef.current?.stage === "handoff_ready" ||
+                            ((effMode === "core_silent" ||
+                              effMode === "full_installer") &&
+                              isExpectedHandoffDisconnectError(err));
+                          if (isCoreRestart) {
+                            observedHostOtaRef.current = true;
+                            onUpdateRemoteHostUpdateStatus?.({
+                              host_id: activeHost.host_id,
+                              current_version: hostCurVer,
+                              latest_version:
+                                handoffHoldRef.current?.newVersion ||
+                                hostSt?.latest_version ||
+                                null,
+                              update_mode: effMode ?? "core_silent",
+                              stage: "handoff_ready",
+                              percent: 100,
+                              file_size_bytes: hostSt?.file_size_bytes ?? 0,
+                              changelog: hostSt?.changelog ?? null,
+                              detail: "",
+                            });
+                            return;
+                          }
                           const msg = localizeRemoteError(err, t);
                           onUpdateRemoteHostUpdateStatus?.({
                             host_id: activeHost.host_id,
@@ -3887,6 +4338,21 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     {otaActive ? t("stage.hostOtaUpdatingBtn") : t("stage.hostOtaUpdateNowBtn")}
                   </Button>
                 )}
+                {activeHost?.connected && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    type="button"
+                    className="kr-btn"
+                    style={{ flex: "1 1 160px", minHeight: 40 }}
+                    disabled={exportingHostLogs}
+                    onClick={handleExportHostLogs}
+                  >
+                    {exportingHostLogs
+                      ? t("stage.exportHostDiagLogsBusy")
+                      : t("stage.exportHostDiagLogsBtn")}
+                  </Button>
+                )}
               </div>
             </>
           );
@@ -3896,43 +4362,231 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
           <>
             {renderBackHeader(t("kuku.menuShortcuts"))}
             {isDesktopTarget ? (
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                {[
-                  { label: isMacTarget ? t("kuku.scMissionMac") : t("kuku.scTaskViewWin"), combo: "mission_control" },
-                  ...(isMacTarget
-                    ? [
-                        { label: t("stage.macSpaceLeft"), combo: "space_left" },
-                        { label: t("stage.macSpaceRight"), combo: "space_right" },
-                        { label: t("stage.macAppExpose"), combo: "app_expose" },
-                        { label: t("stage.macLaunchpad"), combo: "launchpad" },
-                      ]
-                    : []),
-                  { label: t("kuku.scShowDesktop"), combo: "show_desktop" },
-                  { label: isMacTarget ? t("kuku.scSwitchMac") : t("kuku.scSwitchWin"), combo: isMacTarget ? "cmd+tab" : "alt_tab" },
-                  { label: isMacTarget ? t("kuku.scSpotlight") : t("kuku.scTaskMgr"), combo: isMacTarget ? "cmd_space" : "task_manager" },
-                  { label: isMacTarget ? t("kuku.scForceQuitMac") : t("kuku.scTaskMgr"), combo: "force_quit" },
-                  { label: t("kuku.scScreenshot"), combo: "screenshot" },
-                  { label: t("kuku.scLock"), combo: "lock_screen" },
-                  { label: t("kuku.scCloseWin"), combo: "close_window" },
-                  { label: t("kuku.scCopy"), combo: "copy" },
-                  { label: t("kuku.scPaste"), combo: "paste" },
-                  { label: t("kuku.scSelectAll"), combo: "select_all" },
-                  { label: t("kuku.scUndo"), combo: "undo" },
-                ].map((item) => (
-                  <Button variant="outline" size="sm"
-                    key={item.combo}
-                    type="button"
-                    className="kr-btn"
-                    style={{ justifyContent: "flex-start", height: 40 }}
-                    onClick={() => {
-                      onSendKeyCombo?.(item.combo);
-                      onClose();
-                    }}
-                  >
-                    {item.label}
-                  </Button>
-                ))}
-              </div>
+              <>
+                <div className="kr-crc-section">
+                  <div className="kr-crc-section-head">
+                    <span className="kr-crc-section-title">
+                      {t("kuku.customCombosSectionTitle")}
+                    </span>
+                    {!crcEditorOpen && (
+                      <div className="kr-crc-section-actions">
+                        {stagePrefs.customRemoteCombos.length > 0 && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            type="button"
+                            className="kr-crc-manage-btn"
+                            onClick={() => setCrcManageMode((prev) => !prev)}
+                          >
+                            {crcManageMode ? t("kuku.crcDoneBtn") : t("kuku.crcManageBtn")}
+                          </Button>
+                        )}
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          type="button"
+                          className="kr-crc-add-btn"
+                          disabled={stagePrefs.customRemoteCombos.length >= MAX_CUSTOM_REMOTE_COMBOS}
+                          onClick={() => {
+                            setCrcEditingItem(null);
+                            setCrcManageMode(false);
+                            setCrcEditorOpen(true);
+                          }}
+                        >
+                          <Plus />
+                          <span>{t("kuku.crcAddBtn")}</span>
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+
+                  {crcEditorOpen ? (
+                    <CustomRemoteComboEditor
+                      t={t}
+                      isMacTarget={isMacTarget}
+                      initialItem={crcEditingItem}
+                      maxReached={stagePrefs.customRemoteCombos.length >= MAX_CUSTOM_REMOTE_COMBOS}
+                      onSave={(payload) => {
+                        const next = upsertCustomRemoteCombo(stagePrefs.customRemoteCombos, payload);
+                        const saved = saveStageShortcutPreferences({ customRemoteCombos: next });
+                        setStagePrefs(saved);
+                        setCrcEditorOpen(false);
+                        setCrcEditingItem(null);
+                      }}
+                      onDelete={(id) => {
+                        const next = deleteCustomRemoteCombo(stagePrefs.customRemoteCombos, id);
+                        const saved = saveStageShortcutPreferences({ customRemoteCombos: next });
+                        setStagePrefs(saved);
+                        setCrcEditorOpen(false);
+                        setCrcEditingItem(null);
+                      }}
+                      onCancel={() => {
+                        setCrcEditorOpen(false);
+                        setCrcEditingItem(null);
+                      }}
+                    />
+                  ) : stagePrefs.customRemoteCombos.length === 0 ? (
+                    <div className="kr-crc-empty">{t("kuku.crcEmptyHint")}</div>
+                  ) : crcManageMode ? (
+                    <div className="kr-crc-manage-list">
+                      {stagePrefs.customRemoteCombos.map((item, idx) => {
+                        const chordText = formatRemoteComboForDisplay(item.combo, isMacTarget);
+                        const primaryText = item.label || chordText;
+                        return (
+                          <div key={item.id} className="kr-crc-manage-row">
+                            <div className="kr-crc-manage-info">
+                              <span className="kr-crc-manage-label">{primaryText}</span>
+                              {item.label && item.label !== chordText && (
+                                <span className="kr-crc-manage-chord">{chordText}</span>
+                              )}
+                            </div>
+                            <div className="kr-crc-manage-btns">
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                type="button"
+                                className="kr-crc-icon-btn"
+                                disabled={idx === 0}
+                                aria-label={t("kuku.crcMoveUpAria")}
+                                onClick={() => {
+                                  const next = reorderCustomRemoteCombos(
+                                    stagePrefs.customRemoteCombos,
+                                    idx,
+                                    idx - 1
+                                  );
+                                  const saved = saveStageShortcutPreferences({
+                                    customRemoteCombos: next,
+                                  });
+                                  setStagePrefs(saved);
+                                }}
+                              >
+                                <ArrowUp />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                type="button"
+                                className="kr-crc-icon-btn"
+                                disabled={idx === stagePrefs.customRemoteCombos.length - 1}
+                                aria-label={t("kuku.crcMoveDownAria")}
+                                onClick={() => {
+                                  const next = reorderCustomRemoteCombos(
+                                    stagePrefs.customRemoteCombos,
+                                    idx,
+                                    idx + 1
+                                  );
+                                  const saved = saveStageShortcutPreferences({
+                                    customRemoteCombos: next,
+                                  });
+                                  setStagePrefs(saved);
+                                }}
+                              >
+                                <ArrowDown />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                type="button"
+                                className="kr-crc-icon-btn"
+                                aria-label={t("kuku.crcEditAria")}
+                                onClick={() => {
+                                  setCrcEditingItem(item);
+                                  setCrcEditorOpen(true);
+                                }}
+                              >
+                                <Pencil />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                type="button"
+                                className="kr-crc-icon-btn kr-crc-icon-btn-danger"
+                                aria-label={t("kuku.customCombosDeleteAria")}
+                                onClick={() => {
+                                  const next = deleteCustomRemoteCombo(
+                                    stagePrefs.customRemoteCombos,
+                                    item.id
+                                  );
+                                  const saved = saveStageShortcutPreferences({
+                                    customRemoteCombos: next,
+                                  });
+                                  setStagePrefs(saved);
+                                }}
+                              >
+                                <Trash2 />
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="kr-crc-grid">
+                      {stagePrefs.customRemoteCombos.map((item) => {
+                        const chordText = formatRemoteComboForDisplay(item.combo, isMacTarget);
+                        const primaryText = item.label || chordText;
+                        return (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            key={item.id}
+                            type="button"
+                            className="kr-btn kr-crc-shortcut-btn"
+                            title={chordText}
+                            onClick={() => {
+                              onSendKeyCombo?.(item.combo);
+                              onClose();
+                            }}
+                          >
+                            <span className="kr-crc-shortcut-label">{primaryText}</span>
+                            {item.label && item.label !== chordText && (
+                              <span className="kr-crc-shortcut-chord">{chordText}</span>
+                            )}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  {[
+                    { label: isMacTarget ? t("kuku.scMissionMac") : t("kuku.scTaskViewWin"), combo: "mission_control" },
+                    ...(isMacTarget
+                      ? [
+                          { label: t("stage.macSpaceLeft"), combo: "space_left" },
+                          { label: t("stage.macSpaceRight"), combo: "space_right" },
+                          { label: t("stage.macAppExpose"), combo: "app_expose" },
+                          { label: t("stage.macLaunchpad"), combo: "launchpad" },
+                        ]
+                      : []),
+                    { label: t("kuku.scShowDesktop"), combo: "show_desktop" },
+                    { label: isMacTarget ? t("kuku.scSwitchMac") : t("kuku.scSwitchWin"), combo: isMacTarget ? "cmd+tab" : "alt_tab" },
+                    { label: isMacTarget ? t("kuku.scSpotlight") : t("kuku.scTaskMgr"), combo: isMacTarget ? "cmd_space" : "task_manager" },
+                    { label: isMacTarget ? t("kuku.scForceQuitMac") : t("kuku.scCtrlAltDel"), combo: isMacTarget ? "force_quit" : "ctrl_alt_del" },
+                    { label: t("kuku.scScreenshot"), combo: "screenshot" },
+                    { label: t("kuku.scLock"), combo: "lock_screen" },
+                    { label: t("kuku.scCloseWin"), combo: "close_window" },
+                    { label: t("kuku.scCopy"), combo: "copy" },
+                    { label: t("kuku.scPaste"), combo: "paste" },
+                    { label: t("kuku.scSelectAll"), combo: "select_all" },
+                    { label: t("kuku.scUndo"), combo: "undo" },
+                  ].map((item) => (
+                    <Button variant="outline" size="sm"
+                      key={item.combo}
+                      type="button"
+                      className="kr-btn"
+                      style={{ justifyContent: "flex-start", height: 40 }}
+                      onClick={() => {
+                        onSendKeyCombo?.(item.combo);
+                        onClose();
+                      }}
+                    >
+                      {item.label}
+                    </Button>
+                  ))}
+                </div>
+              </>
             ) : (
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                 {[
@@ -3960,6 +4614,139 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 ))}
               </div>
             )}
+          </>
+        )}
+        {page === "touch_keymap_settings" && touchKeymapStore && (
+          <>
+            {renderBackHeader(t("touchKeymap.otherSettings"), "main")}
+            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--muted-foreground)" }}>
+              {t("touchKeymap.basicSettings")}
+            </div>
+            <div className="kr-kuku-card-group">
+              <div className="kr-kuku-row-item" style={{ gap: 12 }}>
+                <span style={{ fontSize: 14, fontWeight: 500, whiteSpace: "nowrap", minWidth: 88 }}>
+                  {t("touchKeymap.opacity")}
+                </span>
+                <input
+                  type="range"
+                  className="kr-tkm-settings-slider"
+                  min={0.15}
+                  max={1}
+                  step={0.05}
+                  value={touchKeymapStore.globalOpacity}
+                  aria-label={t("touchKeymap.opacity")}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (onChangeTouchKeymapSettings) {
+                      onChangeTouchKeymapSettings({ globalOpacity: val });
+                    } else {
+                      onChangeTouchKeymapOpacity?.(val);
+                    }
+                  }}
+                />
+                <span style={{ fontSize: 12, color: "var(--muted-foreground)", minWidth: 38, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+                  {Math.round(touchKeymapStore.globalOpacity * 100)}%
+                </span>
+              </div>
+
+              <div className="kr-kuku-row-item" style={{ gap: 12 }}>
+                <span style={{ fontSize: 14, fontWeight: 500, whiteSpace: "nowrap", minWidth: 88 }}>
+                  {t("touchKeymap.keyScale")}
+                </span>
+                <input
+                  type="range"
+                  className="kr-tkm-settings-slider"
+                  min={0.7}
+                  max={1.5}
+                  step={0.05}
+                  value={touchKeymapStore.globalScale ?? 1}
+                  aria-label={t("touchKeymap.keyScale")}
+                  onChange={(e) =>
+                    onChangeTouchKeymapSettings?.({ globalScale: Number(e.target.value) })
+                  }
+                />
+                <span style={{ fontSize: 12, color: "var(--muted-foreground)", minWidth: 38, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+                  {Math.round((touchKeymapStore.globalScale ?? 1) * 100)}%
+                </span>
+              </div>
+
+              <div className="kr-kuku-row-item" style={{ gap: 12 }}>
+                <span style={{ fontSize: 14, fontWeight: 500, whiteSpace: "nowrap", minWidth: 88 }}>
+                  {t("touchKeymap.cameraSensitivity")}
+                </span>
+                <input
+                  type="range"
+                  className="kr-tkm-settings-slider"
+                  min={0.3}
+                  max={3}
+                  step={0.1}
+                  value={touchKeymapStore.cameraSens ?? 1}
+                  aria-label={t("touchKeymap.cameraSensitivity")}
+                  onChange={(e) =>
+                    onChangeTouchKeymapSettings?.({ cameraSens: Number(e.target.value) })
+                  }
+                />
+                <span style={{ fontSize: 12, color: "var(--muted-foreground)", minWidth: 38, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+                  {(touchKeymapStore.cameraSens ?? 1).toFixed(1)}x
+                </span>
+              </div>
+
+              <div className="kr-kuku-row-item">
+                <span style={{ fontSize: 14, fontWeight: 500 }}>
+                  {t("touchKeymap.pinchZoom")}
+                </span>
+                <ToggleSwitch
+                  label={t("touchKeymap.pinchZoom")}
+                  checked={Boolean(touchKeymapStore.pinchZoomEnabled)}
+                  onChange={() =>
+                    onChangeTouchKeymapSettings?.({
+                      pinchZoomEnabled: !touchKeymapStore.pinchZoomEnabled,
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--muted-foreground)" }}>
+              {t("touchKeymap.feedbackSettings")}
+            </div>
+            <div className="kr-kuku-card-group">
+              <div className="kr-kuku-row-item">
+                <span style={{ fontSize: 14, fontWeight: 500 }}>
+                  {t("touchKeymap.vibrateOnTap")}
+                </span>
+                <ToggleSwitch
+                  label={t("touchKeymap.vibrateOnTap")}
+                  checked={touchKeymapStore.hapticEnabled !== false}
+                  onChange={() =>
+                    onChangeTouchKeymapSettings?.({
+                      hapticEnabled: touchKeymapStore.hapticEnabled === false,
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "center", paddingTop: 6 }}>
+              <Button
+                variant="ghost"
+                size="sm"
+                type="button"
+                className="kr-btn"
+                style={{ fontSize: 12.5, color: "var(--muted-foreground)" }}
+                onClick={() =>
+                  onChangeTouchKeymapSettings?.({
+                    globalOpacity: 0.72,
+                    globalScale: 1.0,
+                    cameraSens: 1.0,
+                    pinchZoomEnabled: false,
+                    hapticEnabled: true,
+                  })
+                }
+              >
+                {t("touchKeymap.resetOtherSettings")}
+              </Button>
+            </div>
           </>
         )}
       </Card>

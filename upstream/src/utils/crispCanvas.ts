@@ -129,7 +129,6 @@ export class CrispFrameRenderer {
   private last2dFrameH = 0;
   private offscreen2dHasFrame = false;
   private offscreen2dDirtyFromMain = false;
-  private lastOffscreen2dBlitAt = 0;
   private glFailed = false;
   private webglTainted = false;
   private hybridEnabled = false;
@@ -157,6 +156,9 @@ export class CrispFrameRenderer {
   private hybridMoveFboBoundH = 0;
   private hybridGlFailed = false;
   private hybridTileDecodeEmaMs = 0;
+  private hybridSlowBatchStreak = 0;
+  private hybridSevereSpikeTimestamps: number[] = [];
+  private hybridDecodedBatchCount = 0;
   private hybridDiagKeyframes = 0;
   private hybridDiagMaskedFrames = 0;
   private hybridDiagBatches = 0;
@@ -479,6 +481,21 @@ export class CrispFrameRenderer {
         );
         targetW = Math.max(64, Math.floor(targetW * capScale) & ~1);
         targetH = Math.max(64, Math.floor(targetH * capScale) & ~1);
+      }
+    }
+
+    // Cap Android Canvas2D backing canvas so pinch-zoom or isPix never allocates a 4K (33.2 MB) software surface.
+    if (this.isAndroid) {
+      const maxEdge = 2560;
+      const maxArea = 2560 * 1440; // 3_686_400 px
+      if (targetW > maxEdge || targetH > maxEdge || targetW * targetH > maxArea) {
+        const capScale = Math.min(
+          maxEdge / targetW,
+          maxEdge / targetH,
+          Math.sqrt(maxArea / (targetW * targetH))
+        );
+        targetW = Math.max(16, Math.floor(targetW * capScale) & ~1);
+        targetH = Math.max(16, Math.floor(targetH * capScale) & ~1);
       }
     }
 
@@ -826,6 +843,316 @@ export class CrispFrameRenderer {
       return nextRenderer.drawFromCanvas(this.canvas);
     }
     return false;
+  }
+
+  /**
+   * Captures the currently displayed frame into a detached 2D canvas (capped to `maxLongEdge`)
+   * BEFORE `dispose()` tears down WebGL textures or offscreen surfaces, returning the original
+   * logical remote dimensions alongside the snapshot canvas.
+   */
+  public captureSnapshotCanvas(
+    maxLongEdge = 1920
+  ): { canvas: HTMLCanvasElement; w: number; h: number } | null {
+    if (typeof document === "undefined") return null;
+
+    const copyToSnapshot = (
+      src: CanvasImageSource,
+      sx: number,
+      sy: number,
+      sw: number,
+      sh: number,
+      logicalW: number,
+      logicalH: number
+    ): { canvas: HTMLCanvasElement; w: number; h: number } | null => {
+      if (sw <= 0 || sh <= 0 || logicalW <= 0 || logicalH <= 0) return null;
+      let outW = Math.round(sw);
+      let outH = Math.round(sh);
+      if (maxLongEdge > 0 && Math.max(outW, outH) > maxLongEdge) {
+        const scale = maxLongEdge / Math.max(outW, outH);
+        outW = Math.max(1, Math.round(outW * scale));
+        outH = Math.max(1, Math.round(outH * scale));
+      }
+      if (outW <= 0 || outH <= 0) return null;
+      const out = document.createElement("canvas");
+      out.width = outW;
+      out.height = outH;
+      const ctx =
+        (out.getContext("2d", {
+          alpha: false,
+        } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+        out.getContext("2d");
+      if (!ctx) {
+        out.width = 0;
+        out.height = 0;
+        return null;
+      }
+      ctx.imageSmoothingEnabled = outW !== sw || outH !== sh;
+      if (ctx.imageSmoothingEnabled) {
+        ctx.imageSmoothingQuality = "high";
+      }
+      try {
+        ctx.drawImage(src, sx, sy, sw, sh, 0, 0, outW, outH);
+        return { canvas: out, w: logicalW, h: logicalH };
+      } catch {
+        out.width = 0;
+        out.height = 0;
+        return null;
+      }
+    };
+
+    // Direct-2D Hybrid path
+    if (
+      this.preferDirect2dVideo &&
+      this.hybridEnabled &&
+      this.hybridCanvasW > 0 &&
+      this.hybridCanvasH > 0
+    ) {
+      const hw = this.hybridCanvasW;
+      const hh = this.hybridCanvasH;
+      if (
+        !this.offscreen2dDirtyFromMain &&
+        this.offscreen2dHasFrame &&
+        this.offscreen2dCanvas &&
+        this.offscreen2dCanvas.width >= hw &&
+        this.offscreen2dCanvas.height >= hh
+      ) {
+        const snap = copyToSnapshot(this.offscreen2dCanvas, 0, 0, hw, hh, hw, hh);
+        if (snap) return snap;
+      }
+      if (this.canvas.width > 0 && this.canvas.height > 0) {
+        const snap = copyToSnapshot(
+          this.canvas,
+          0,
+          0,
+          this.canvas.width,
+          this.canvas.height,
+          hw,
+          hh
+        );
+        if (snap) return snap;
+      }
+    }
+
+    // Direct-2D Standard path
+    if (this.preferDirect2dVideo) {
+      const logicalW = this.last2dFrameW;
+      const logicalH = this.last2dFrameH;
+      if (logicalW > 0 && logicalH > 0) {
+        const useMain = this.offscreen2dDirtyFromMain || !this.offscreen2dHasFrame;
+        const src = useMain ? this.canvas : this.offscreen2dCanvas;
+        if (src && src.width > 0 && src.height > 0) {
+          const snap = copyToSnapshot(src, 0, 0, src.width, src.height, logicalW, logicalH);
+          if (snap) return snap;
+        }
+      }
+    }
+
+    // WebGL2 / WebGL1 path (preserveDrawingBuffer: false requires synchronous redraw first)
+    if (!this.preferDirect2dVideo && this.gl && !this.gl.isContextLost()) {
+      let logicalW = 0;
+      let logicalH = 0;
+      let didDrawToGl = false;
+      if (
+        this.lastRenderWasDualYuv444 &&
+        this.yuvProgram &&
+        this.yuvTexW > 0 &&
+        this.yuvTexH > 0
+      ) {
+        this.redrawResidentDualYuv444WebGL();
+        logicalW = this.yuvTexW;
+        logicalH = this.yuvTexH;
+        didDrawToGl = true;
+      } else if (this.hybridEnabled && this.hybridCanvasW > 0 && this.hybridCanvasH > 0) {
+        const useGl2Hybrid =
+          this.isWebGL2 &&
+          this.texture &&
+          this.texW === this.hybridCanvasW &&
+          this.texH === this.hybridCanvasH;
+        if (useGl2Hybrid) {
+          this.presentHybridCanvas();
+          logicalW = this.hybridCanvasW;
+          logicalH = this.hybridCanvasH;
+          didDrawToGl = true;
+        } else if (
+          this.offscreen2dHasFrame &&
+          this.offscreen2dCanvas &&
+          this.offscreen2dCanvas.width >= this.hybridCanvasW &&
+          this.offscreen2dCanvas.height >= this.hybridCanvasH
+        ) {
+          const snap = copyToSnapshot(
+            this.offscreen2dCanvas,
+            0,
+            0,
+            this.hybridCanvasW,
+            this.hybridCanvasH,
+            this.hybridCanvasW,
+            this.hybridCanvasH
+          );
+          if (snap) return snap;
+        } else if (this.program && this.texture && this.texW > 0 && this.texH > 0) {
+          this.redrawResidentWebGLTexture(true);
+          logicalW = this.texW;
+          logicalH = this.texH;
+          didDrawToGl = true;
+        }
+      } else if (this.program && this.texture && this.texW > 0 && this.texH > 0) {
+        this.redrawResidentWebGLTexture(true);
+        logicalW = this.texW;
+        logicalH = this.texH;
+        didDrawToGl = true;
+      }
+
+      if (didDrawToGl && logicalW > 0 && logicalH > 0 && this.canvas.width > 0 && this.canvas.height > 0) {
+        const cw = this.canvas.width;
+        const ch = this.canvas.height;
+        const rawVx = this.glLayout.vw > 0 ? this.glLayout.vx : 0;
+        const rawVy = this.glLayout.vh > 0 ? this.glLayout.vy : 0;
+        const rawVw = this.glLayout.vw > 0 ? this.glLayout.vw : cw;
+        const rawVh = this.glLayout.vh > 0 ? this.glLayout.vh : ch;
+        const sx = Math.max(0, Math.min(cw - 1, Math.round(rawVx)));
+        // WebGL viewport origin is bottom-left while Canvas2D drawImage source origin is top-left.
+        const rawTopY = ch - rawVy - rawVh;
+        const sy = Math.max(0, Math.min(ch - 1, Math.round(rawTopY)));
+        const sw = Math.max(1, Math.min(cw - sx, Math.round(rawVw)));
+        const sh = Math.max(1, Math.min(ch - sy, Math.round(rawVh)));
+        const snap = copyToSnapshot(this.canvas, sx, sy, sw, sh, logicalW, logicalH);
+        if (snap) return snap;
+      }
+    }
+
+    // Software RGBA fallback
+    if (this.lastRgbaSnapshot) {
+      const { data, w, h } = this.lastRgbaSnapshot;
+      const expected = w * h * 4;
+      if (w > 0 && h > 0 && data.byteLength >= expected) {
+        const staging = document.createElement("canvas");
+        staging.width = w;
+        staging.height = h;
+        const sCtx =
+          (staging.getContext("2d", {
+            alpha: false,
+          } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+          staging.getContext("2d");
+        if (sCtx) {
+          try {
+            const clamped = new Uint8ClampedArray(data.buffer as ArrayBuffer, data.byteOffset, expected);
+            sCtx.putImageData(new ImageData(clamped, w, h), 0, 0);
+            const snap = copyToSnapshot(staging, 0, 0, w, h, w, h);
+            staging.width = 0;
+            staging.height = 0;
+            if (snap) return snap;
+          } catch {
+            staging.width = 0;
+            staging.height = 0;
+          }
+        } else {
+          staging.width = 0;
+          staging.height = 0;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Paints a previously captured tab snapshot onto this renderer's canvas without altering
+   * `hybridCanvasW` / `hybridCanvasH` (so the first live KuKu-GFX hybrid frame cleanly triggers
+   * `canvasChanged = true` -> keyframe reset).
+   */
+  public renderSnapshot(
+    source: HTMLCanvasElement,
+    logicalW: number,
+    logicalH: number,
+    sharpen = true
+  ): boolean {
+    if (!source || source.width <= 0 || source.height <= 0 || logicalW <= 0 || logicalH <= 0) {
+      return false;
+    }
+    this.lastRgbaSnapshot = null;
+    const isPix = this.resolveIsPixelated();
+
+    // WebGL path (NEVER call getContext("2d") on a WebGL-bound canvas!)
+    if (!this.preferDirect2dVideo) {
+      if (this.gl && !this.gl.isContextLost() && (!this.program || !this.texture)) {
+        this.initWebGL();
+      }
+      if (this.gl && !this.gl.isContextLost() && this.program && this.texture) {
+        const gl = this.gl;
+        this.syncWebGLFilter(isPix);
+        const { targetW, targetH } = this.computeWebGLBackingViewport(logicalW, logicalH, isPix);
+        if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+          this.canvas.width = targetW;
+          this.canvas.height = targetH;
+        }
+        try {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, this.texture);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+          if (this.vbo) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+            gl.enableVertexAttribArray(0);
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+          }
+        } catch {
+          return false;
+        }
+        this.texW = source.width;
+        this.texH = source.height;
+        this.lastRenderWasDualYuv444 = false;
+        // Intentionally leave `this.hybridCanvasW` / `this.hybridCanvasH` untouched (0 on fresh renderer)
+        // so the first live KuKu-GFX hybrid frame triggers `canvasChanged = true` -> `isKf = true`.
+        this.drawWebGLQuad(gl, logicalW, logicalH, isPix, sharpen);
+        return true;
+      }
+      // Do not fall through to getContext("2d") if a WebGL context is already bound to this canvas.
+      if (this.gl) {
+        return false;
+      }
+    }
+
+    // Direct-2D path
+    this.last2dFrameW = logicalW;
+    this.last2dFrameH = logicalH;
+    const { targetW, targetH } = this.compute2dBackingSize(logicalW, logicalH, isPix);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+      this.reusableImageData = null;
+    }
+    if (!this.ctx2d) {
+      this.ctx2d =
+        (this.canvas.getContext("2d", {
+          alpha: false,
+        } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+        this.canvas.getContext("2d");
+    }
+    if (!this.ctx2d) return false;
+    this.ctx2d.imageSmoothingEnabled = !isPix;
+    if (!isPix) {
+      this.ctx2d.imageSmoothingQuality = "high";
+    }
+    try {
+      this.ctx2d.drawImage(source, 0, 0, targetW, targetH);
+    } catch {
+      return false;
+    }
+    const offCtx = this.ensureOffscreen2dSurface(logicalW, logicalH);
+    if (offCtx && this.offscreen2dCanvas) {
+      offCtx.imageSmoothingEnabled = !isPix;
+      if (!isPix) {
+        offCtx.imageSmoothingQuality = "high";
+      }
+      try {
+        offCtx.drawImage(source, 0, 0, logicalW, logicalH);
+        this.offscreen2dHasFrame = true;
+        this.offscreen2dDirtyFromMain = false;
+      } catch {
+        this.offscreen2dDirtyFromMain = true;
+      }
+    }
+    return true;
   }
 
   private releaseHeldVideoFrame() {
@@ -1192,20 +1519,15 @@ export class CrispFrameRenderer {
       this.hybridCanvasW = 0;
       this.hybridCanvasH = 0;
       this.hybridTileDecodeEmaMs = 0;
+      this.resetHybridCpuBreakerCounters();
       this.resetHybridDiagCounters();
       this.hybridDecoder?.dispose();
       this.hybridDecoder = null;
-      this.hybrid2dPatchImageData = null;
-      this.hybridStripBuf = null;
-      this.hybrid2dStripImageData = null;
-      if (this.hybrid2dMoveScratchCanvas) {
-        this.hybrid2dMoveScratchCanvas.width = 0;
-        this.hybrid2dMoveScratchCanvas.height = 0;
-        this.hybrid2dMoveScratchCanvas = null;
-        this.hybrid2dMoveScratchCtx = null;
-      }
+      this.clearHybrid2dScratch();
     } else {
       this.hybridGlFailed = false;
+      this.hybridTileDecodeEmaMs = 0;
+      this.resetHybridCpuBreakerCounters();
       this.resetHybridDiagCounters();
       this.ensureHybridDecoder();
       if (
@@ -1256,6 +1578,79 @@ export class CrispFrameRenderer {
   public getHybridTileDecodeMs(): number {
     if (!this.hybridEnabled) return 0;
     return Math.round(this.hybridTileDecodeEmaMs * 100) / 100;
+  }
+
+  private resetHybridCpuBreakerCounters(): void {
+    this.hybridSlowBatchStreak = 0;
+    this.hybridSevereSpikeTimestamps = [];
+    this.hybridDecodedBatchCount = 0;
+  }
+
+  private clearHybrid2dScratch(): void {
+    this.hybrid2dPatchImageData = null;
+    this.hybridStripBuf = null;
+    this.hybrid2dStripImageData = null;
+    if (this.hybrid2dMoveScratchCanvas) {
+      this.hybrid2dMoveScratchCanvas.width = 0;
+      this.hybrid2dMoveScratchCanvas.height = 0;
+      this.hybrid2dMoveScratchCanvas = null;
+      this.hybrid2dMoveScratchCtx = null;
+    }
+    if (this.hybrid2dTileStageCanvas) {
+      this.hybrid2dTileStageCanvas.width = 0;
+      this.hybrid2dTileStageCanvas.height = 0;
+      this.hybrid2dTileStageCanvas = null;
+      this.hybrid2dTileStageCtx = null;
+    }
+  }
+
+  private recordHybridBatchTiming(
+    decodeStartMs: number,
+    tilesApplied: number,
+    present: boolean
+  ): boolean {
+    if (present) {
+      this.presentHybridCanvas();
+    }
+    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const totalMs = Math.max(0, nowMs - decodeStartMs);
+    this.hybridTileDecodeEmaMs =
+      this.hybridTileDecodeEmaMs > 0
+        ? this.hybridTileDecodeEmaMs * 0.75 + totalMs * 0.25
+        : totalMs;
+    if (totalMs > this.hybridDiagMaxDecodeMs) {
+      this.hybridDiagMaxDecodeMs = totalMs;
+    }
+    this.hybridDiagBatches++;
+    this.hybridDiagTilesApplied += tilesApplied;
+    this.hybridDecodedBatchCount++;
+    if (totalMs >= 120) {
+      this.hybridSevereSpikeTimestamps.push(nowMs);
+    }
+    if (this.hybridSevereSpikeTimestamps.length > 0) {
+      const cutoff = nowMs - 30_000;
+      let keep = 0;
+      for (let i = 0; i < this.hybridSevereSpikeTimestamps.length; i++) {
+        if (this.hybridSevereSpikeTimestamps[i] >= cutoff) {
+          this.hybridSevereSpikeTimestamps[keep++] = this.hybridSevereSpikeTimestamps[i];
+        }
+      }
+      this.hybridSevereSpikeTimestamps.length = keep;
+    }
+    if (totalMs >= 28) {
+      this.hybridSlowBatchStreak++;
+    } else {
+      this.hybridSlowBatchStreak = 0;
+    }
+    if (
+      this.hybridSevereSpikeTimestamps.length >= 3 ||
+      this.hybridSlowBatchStreak >= 6 ||
+      (this.hybridDecodedBatchCount >= 12 && this.hybridTileDecodeEmaMs >= 22)
+    ) {
+      this.tripHybridCircuitBreaker("cpu_overload");
+      return false;
+    }
+    return true;
   }
 
   private resetHybridDiagCounters(): void {
@@ -1384,17 +1779,10 @@ export class CrispFrameRenderer {
     this.hybridWatermarks.reset();
     this.hybridCanvasW = 0;
     this.hybridCanvasH = 0;
+    this.resetHybridCpuBreakerCounters();
     this.hybridDecoder?.dispose();
     this.hybridDecoder = null;
-    this.hybrid2dPatchImageData = null;
-    this.hybridStripBuf = null;
-    this.hybrid2dStripImageData = null;
-    if (this.hybrid2dMoveScratchCanvas) {
-      this.hybrid2dMoveScratchCanvas.width = 0;
-      this.hybrid2dMoveScratchCanvas.height = 0;
-      this.hybrid2dMoveScratchCanvas = null;
-      this.hybrid2dMoveScratchCtx = null;
-    }
+    this.clearHybrid2dScratch();
     const cb = this.onHybridCircuitBreak;
     if (cb) {
       try {
@@ -2177,24 +2565,9 @@ void main() {
         exitScissorFbo();
       }
       if (applied > 0) {
-        const decodeMs = Math.max(
-          0,
-          (typeof performance !== "undefined" ? performance.now() : Date.now()) - decodeStartMs
-        );
-        this.hybridTileDecodeEmaMs =
-          this.hybridTileDecodeEmaMs > 0
-            ? this.hybridTileDecodeEmaMs * 0.75 + decodeMs * 0.25
-            : decodeMs;
-        if (decodeMs > this.hybridDiagMaxDecodeMs) {
-          this.hybridDiagMaxDecodeMs = decodeMs;
-        }
-        this.hybridDiagBatches++;
-        this.hybridDiagTilesApplied += validItems.length;
-        if (present) {
-          this.presentHybridCanvas();
-        }
+        return this.recordHybridBatchTiming(decodeStartMs, validItems.length, present);
       }
-      return applied > 0;
+      return false;
     }
 
     const offCtx = this.ensureOffscreen2dSurface(bw, bh);
@@ -2492,24 +2865,9 @@ void main() {
       vi2d++;
     }
     if (applied > 0) {
-      const decodeMs = Math.max(
-        0,
-        (typeof performance !== "undefined" ? performance.now() : Date.now()) - decodeStartMs
-      );
-      this.hybridTileDecodeEmaMs =
-        this.hybridTileDecodeEmaMs > 0
-          ? this.hybridTileDecodeEmaMs * 0.75 + decodeMs * 0.25
-          : decodeMs;
-      if (decodeMs > this.hybridDiagMaxDecodeMs) {
-        this.hybridDiagMaxDecodeMs = decodeMs;
-      }
-      this.hybridDiagBatches++;
-      this.hybridDiagTilesApplied += valid2d.length;
-      if (present) {
-        this.presentHybridCanvas();
-      }
+      return this.recordHybridBatchTiming(decodeStartMs, valid2d.length, present);
     }
-    return applied > 0;
+    return false;
   }
 
   public presentAndRetainVideoFrame(
@@ -2631,18 +2989,16 @@ void main() {
         }
       }
       if (!this.isAndroid && !this.isIos) {
-        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
         const dimsChanged =
           !this.offscreen2dCanvas ||
           this.offscreen2dCanvas.width !== w ||
           this.offscreen2dCanvas.height !== h;
-        if (targetW === w && targetH === h && !dimsChanged && this.offscreen2dHasFrame) {
+        if (targetW === w && targetH === h) {
+          if (dimsChanged) {
+            this.offscreen2dHasFrame = false;
+          }
           this.offscreen2dDirtyFromMain = true;
-        } else if (
-          dimsChanged ||
-          !this.offscreen2dHasFrame ||
-          now - this.lastOffscreen2dBlitAt >= 1000
-        ) {
+        } else if (dimsChanged || !this.offscreen2dHasFrame) {
           const offCtx = this.ensureOffscreen2dSurface(w, h);
           if (offCtx) {
             try {
@@ -2653,11 +3009,12 @@ void main() {
               }
               this.offscreen2dHasFrame = true;
               this.offscreen2dDirtyFromMain = false;
-              this.lastOffscreen2dBlitAt = now;
             } catch {
               // ignore transient offscreen copy failure
             }
           }
+        } else {
+          this.offscreen2dDirtyFromMain = true;
         }
       }
       return;
@@ -2847,7 +3204,9 @@ void main() {
       } else {
         this.hybridDiagMaskedFrames++;
       }
-      this.drawWebGLQuad(gl, w, h, isPix, sharpen);
+      if (present) {
+        this.drawWebGLQuad(gl, w, h, isPix, sharpen);
+      }
       return;
     }
 
@@ -3398,17 +3757,10 @@ void main() {
     this.hybridFboBoundH = 0;
     this.hybridMoveFboBoundW = 0;
     this.hybridMoveFboBoundH = 0;
+    this.resetHybridCpuBreakerCounters();
     this.hybridDecoder?.dispose();
     this.hybridDecoder = null;
-    this.hybrid2dPatchImageData = null;
-    this.hybridStripBuf = null;
-    this.hybrid2dStripImageData = null;
-    if (this.hybrid2dMoveScratchCanvas) {
-      this.hybrid2dMoveScratchCanvas.width = 0;
-      this.hybrid2dMoveScratchCanvas.height = 0;
-      this.hybrid2dMoveScratchCanvas = null;
-      this.hybrid2dMoveScratchCtx = null;
-    }
+    this.clearHybrid2dScratch();
     this.vbo = null;
     if (!preserveCanvasPixels) {
       this.canvas.width = 0;

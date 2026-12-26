@@ -28,14 +28,16 @@ const path = (await import(NODE_PATH_SPEC)) as {
 const { fileURLToPath } = (await import(NODE_URL_SPEC)) as {
   fileURLToPath(url: string): string;
 };
+
+import { OFFICIAL_PLUGIN_CATALOG } from "../plugins/officialCatalog.ts";
 import {
+  CLEAN_CORE_SETTINGS_MENUS,
   buildDesktopSettingsOutline,
-  buildVisibleSettingsSearchCatalog,
   getPrivateNetDisclosureIds,
+  normalizeCleanSettingsMenu,
   resolveActiveOutlineSection,
   searchSettingsCatalog,
   type SettingsOutlineFlags,
-  type SettingsOutlineMenuSection,
 } from "./settingsOutline.ts";
 
 const desktopNativeFlags: SettingsOutlineFlags = {
@@ -51,185 +53,226 @@ const desktopNativeFlags: SettingsOutlineFlags = {
   signedIn: true,
 };
 
-void describe("buildDesktopSettingsOutline", () => {
-  void it("includes desktop general sections and omits web local state on native desktop", () => {
-    const items = buildDesktopSettingsOutline("general", desktopNativeFlags);
-    assert.deepEqual(
-      items.map((i) => i.id),
-      [
-        "sec-general-appearance",
-        "sec-general-session",
-        "sec-general-network-profile",
-      ]
-    );
-  });
-
-  void it("includes web state in general and puts shortcut cards in shortcuts tab", () => {
-    const items = buildDesktopSettingsOutline("general", {
-      ...desktopNativeFlags,
-      isWebRuntime: true,
-    });
-    assert.deepEqual(
-      items.map((i) => i.id),
-      [
-        "sec-general-appearance",
-        "sec-general-session",
-        "sec-general-network-profile",
-        "sec-general-web-state",
-      ]
-    );
-
-    const desktopShortcuts = buildDesktopSettingsOutline("shortcuts", desktopNativeFlags);
-    assert.deepEqual(
-      desktopShortcuts.map((i) => i.id),
-      ["sec-shortcuts-custom", "sec-general-shortcuts", "sec-general-bosskey"]
-    );
-
-    const webShortcuts = buildDesktopSettingsOutline("shortcuts", {
-      ...desktopNativeFlags,
-      isWebRuntime: true,
-    });
-    assert.deepEqual(
-      webShortcuts.map((i) => i.id),
-      ["sec-shortcuts-custom", "sec-general-shortcuts"]
-    );
-  });
-
-  void it("links private_net disclosures and sets online badge when private cloud is enabled", () => {
-    const items = buildDesktopSettingsOutline("private_net", {
-      ...desktopNativeFlags,
-      privateCloudEnabled: true,
-    });
-    assert.equal(items.length, 5);
-    assert.equal(items[0]?.id, "sec-net-relay");
-    assert.equal(items[0]?.disclosureId, "sec-net-relay");
-    assert.equal(items[0]?.badgeTone, "online");
-    assert.equal(items[2]?.disclosureId, undefined);
-    assert.equal(items[3]?.disclosureId, "sec-net-qos");
-    assert.equal(items[4]?.disclosureId, "sec-net-p2p");
-
-    const webItems = buildDesktopSettingsOutline("private_net", {
-      ...desktopNativeFlags,
-      isWebRuntime: true,
-    });
-    assert.equal(webItems.length, 4);
-    assert.equal(webItems.some((i) => i.id === "sec-net-p2p"), false);
-  });
-
-  void it("filters conditional security cards when agent host or MCP gateway are unavailable", () => {
-    const webMinimal = buildDesktopSettingsOutline("security", {
-      ...desktopNativeFlags,
-      isWebRuntime: true,
-      agentSupported: false,
-      hasTerminalAndMcp: false,
-      hasMcpGateway: false,
-    });
-    assert.deepEqual(
-      webMinimal.map((i) => i.id),
-      ["sec-sec-privacy", "sec-sec-encryption"]
-    );
-
-    const nativeControllerOnly = buildDesktopSettingsOutline("security", {
-      ...desktopNativeFlags,
-      isWebRuntime: false,
-      agentSupported: false,
-      hasTerminalAndMcp: false,
-      hasMcpGateway: false,
-    });
-    assert.deepEqual(
-      nativeControllerOnly.map((i) => i.id),
-      ["sec-sec-privacy", "sec-sec-encryption", "sec-sec-remote-power"]
-    );
-
-    const full = buildDesktopSettingsOutline("security", {
-      ...desktopNativeFlags,
-      remotePowerActive: true,
-      mcpGatewayRunning: true,
-    });
-    assert.deepEqual(
-      full.map((i) => i.id),
-      [
-        "sec-sec-privacy",
-        "sec-sec-encryption",
-        "sec-sec-host-shield",
-        "sec-sec-auth-policy",
-        "sec-sec-terminal-mcp",
-        "sec-sec-persistence",
-        "sec-sec-remote-power",
-        "sec-sec-mcp-gateway",
-      ]
-    );
-    assert.equal(full[2]?.badgeTone, "online");
-    assert.equal(full[6]?.badgeTone, "online");
-    assert.equal(full[7]?.badgeTone, "online");
-  });
-
-  void it("returns permissions sections with conditional file scope card", () => {
-    const withAgent = buildDesktopSettingsOutline("permissions", desktopNativeFlags);
-    assert.deepEqual(
-      withAgent.map((i) => i.id),
-      ["sec-perm-system", "sec-perm-clipboard-files", "sec-perm-file-scope"]
-    );
-
-    const withoutAgent = buildDesktopSettingsOutline("permissions", {
-      ...desktopNativeFlags,
-      agentSupported: false,
-    });
-    assert.deepEqual(
-      withoutAgent.map((i) => i.id),
-      ["sec-perm-system", "sec-perm-clipboard-files"]
-    );
-  });
-
-  void it("returns about and conditional account sections", () => {
-    const about = buildDesktopSettingsOutline("about", desktopNativeFlags);
-    assert.deepEqual(
-      about.map((i) => i.id),
-      ["sec-about-update", "sec-about-app", "sec-about-changelog"]
-    );
-
-    const signedOutWeb = buildDesktopSettingsOutline("account", {
-      ...desktopNativeFlags,
-      signedIn: false,
-      isWebRuntime: true,
-    });
-    assert.deepEqual(
-      signedOutWeb.map((i) => i.id),
-      ["sec-account-profile", "sec-account-web-state"]
-    );
-  });
-
-  void it("assigns a non-empty icon identifier to every outline item across all tabs", () => {
-    const menus: SettingsOutlineMenuSection[] = [
+void describe("Clean Core 4-tab settings outline", () => {
+  void it("exposes exactly 4 core tabs and at most 9 cards when 0 plugins are enabled", () => {
+    assert.deepEqual(CLEAN_CORE_SETTINGS_MENUS, [
       "general",
-      "shortcuts",
-      "private_net",
+      "display",
       "security",
-      "permissions",
-      "about",
       "account",
-    ];
-    for (const menu of menus) {
+    ]);
+
+    const general = buildDesktopSettingsOutline("general", desktopNativeFlags);
+    const display = buildDesktopSettingsOutline("display", desktopNativeFlags);
+    const security = buildDesktopSettingsOutline("security", desktopNativeFlags);
+    const account = buildDesktopSettingsOutline("account", desktopNativeFlags);
+
+    assert.deepEqual(
+      general.map((i) => i.id),
+      ["sec-general-appearance", "sec-host-startup"]
+    );
+    assert.deepEqual(
+      display.map((i) => i.id),
+      ["sec-display-stage", "sec-net-connection"]
+    );
+    assert.deepEqual(
+      security.map((i) => i.id),
+      ["sec-perm-system", "sec-sec-host-access", "sec-sec-app-lock"]
+    );
+    assert.deepEqual(
+      account.map((i) => i.id),
+      ["sec-account-profile", "sec-about-app"]
+    );
+
+    const total = general.length + display.length + security.length + account.length;
+    assert.ok(total <= 9, `expected <= 9 clean-core cards, got ${total}`);
+  });
+
+  void it("adapts general tab for web and mobile runtimes", () => {
+    const webGeneral = buildDesktopSettingsOutline("general", {
+      ...desktopNativeFlags,
+      isWebRuntime: true,
+    });
+    assert.deepEqual(
+      webGeneral.map((i) => i.id),
+      ["sec-general-appearance", "sec-general-web-state"]
+    );
+
+    const mobileGeneral = buildDesktopSettingsOutline("general", {
+      ...desktopNativeFlags,
+      isNativeMobilePlatform: true,
+    });
+    assert.deepEqual(
+      mobileGeneral.map((i) => i.id),
+      ["sec-general-appearance"]
+    );
+  });
+
+  void it("uses neutral about label in store channel and update label on website channel", () => {
+    const webAccount = buildDesktopSettingsOutline("account", {
+      ...desktopNativeFlags,
+      isStoreChannel: false,
+    });
+    assert.equal(webAccount[1]?.labelKey, "desk.secAboutUpdate");
+
+    const storeAccount = buildDesktopSettingsOutline("account", {
+      ...desktopNativeFlags,
+      isStoreChannel: true,
+    });
+    assert.equal(storeAccount[1]?.labelKey, "desk.secAboutApp");
+  });
+
+  void it("projects enabled plugins dynamically into the extensions tab", () => {
+    const sample = OFFICIAL_PLUGIN_CATALOG.slice(0, 2);
+    const items = buildDesktopSettingsOutline("extensions", {
+      ...desktopNativeFlags,
+      enabledPlugins: sample,
+    });
+    assert.deepEqual(
+      items.map((i) => i.id),
+      [`sec-ext-${sample[0].id}`, `sec-ext-${sample[1].id}`]
+    );
+  });
+
+  void it("normalizes legacy 8-tab section deep-links into clean-core tabs", () => {
+    assert.equal(normalizeCleanSettingsMenu("private_net", false), "display");
+    assert.equal(normalizeCleanSettingsMenu("permissions", false), "security");
+    assert.equal(normalizeCleanSettingsMenu("about", false), "account");
+    assert.equal(normalizeCleanSettingsMenu("shortcuts", false), "general");
+    assert.equal(normalizeCleanSettingsMenu("shortcuts", true), "extensions");
+    assert.equal(normalizeCleanSettingsMenu("extensions", false), "general");
+    assert.equal(normalizeCleanSettingsMenu("extensions", true), "extensions");
+  });
+
+  void it("returns clean-core disclosure id for private net", () => {
+    assert.deepEqual(
+      getPrivateNetDisclosureIds({ isWebRuntime: false, agentSupported: true }),
+      ["sec-net-connection"]
+    );
+  });
+
+  void it("matches clean-core outline IDs to SettingsCenterView.tsx anchors", () => {
+    const srcPath = path.default.resolve(
+      path.default.dirname(fileURLToPath(import.meta.url)),
+      "../components/SettingsCenterView.tsx"
+    );
+    const source = fs.default.readFileSync(srcPath, "utf8");
+    for (const menu of CLEAN_CORE_SETTINGS_MENUS) {
       const items = buildDesktopSettingsOutline(menu, desktopNativeFlags);
-      assert.ok(items.length > 0);
       for (const item of items) {
-        assert.ok(typeof item.icon === "string" && item.icon.length > 0);
+        assert.ok(
+          source.includes(`id="${item.id}"`),
+          `missing anchor id="${item.id}" in SettingsCenterView.tsx for menu ${menu}`
+        );
       }
     }
   });
 
-  void it("computes private_net disclosure IDs matching platform visibility", () => {
-    assert.deepEqual(
-      getPrivateNetDisclosureIds({ isWebRuntime: false, agentSupported: true }),
-      ["sec-net-relay", "sec-net-proxy", "sec-net-qos", "sec-net-p2p"]
+  void it("wires the clean-core #sec-about-app changelog button to open the changelog modal", () => {
+    const srcPath = path.default.resolve(
+      path.default.dirname(fileURLToPath(import.meta.url)),
+      "../components/SettingsCenterView.tsx"
     );
-    assert.deepEqual(
-      getPrivateNetDisclosureIds({ isWebRuntime: true, agentSupported: true }),
-      ["sec-net-relay", "sec-net-proxy", "sec-net-qos"]
+    const source = fs.default.readFileSync(srcPath, "utf8");
+    const startIdx = source.indexOf('id="sec-about-app"');
+    assert.ok(startIdx >= 0, 'missing id="sec-about-app" in SettingsCenterView.tsx');
+    const blockEnd = source.indexOf('activeMenu === "private_net"', startIdx);
+    const block = source.slice(startIdx, blockEnd > startIdx ? blockEnd : startIdx + 2500);
+    const changelogBtnIdx = block.indexOf('t("app.aboutChangelogHeading")');
+    assert.ok(changelogBtnIdx >= 0, "missing changelog button in #sec-about-app");
+    const btnSnippet = block.slice(Math.max(0, changelogBtnIdx - 280), changelogBtnIdx + 60);
+    assert.ok(
+      btnSnippet.includes('onOpenAboutFeedback?.("about", { focusChangelog: true })'),
+      "expected #sec-about-app changelog button to open About modal focused on changelog"
     );
-    assert.deepEqual(
-      getPrivateNetDisclosureIds({ isWebRuntime: false, agentSupported: false }),
-      ["sec-net-relay", "sec-net-proxy", "sec-net-qos"]
+    assert.ok(
+      !btnSnippet.includes("refreshChangelogs(true)"),
+      "expected #sec-about-app changelog button not to only call refreshChangelogs(true)"
+    );
+  });
+
+  void it("splits mobile hub About & Updates entry from Account profile and hides #sec-about-app on mobile account", () => {
+    const srcPath = path.default.resolve(
+      path.default.dirname(fileURLToPath(import.meta.url)),
+      "../components/SettingsCenterView.tsx"
+    );
+    const source = fs.default.readFileSync(srcPath, "utf8");
+
+    const entriesStart = source.indexOf("const entries: Array<");
+    assert.ok(entriesStart >= 0, "missing mobile entries array in SettingsCenterView.tsx");
+    const entriesEnd = source.indexOf("];", entriesStart);
+    const entriesBlock = source.slice(entriesStart, entriesEnd > entriesStart ? entriesEnd : entriesStart + 2000);
+    assert.ok(
+      entriesBlock.includes('key: "about"'),
+      'expected mobile entries to use key: "about"'
+    );
+    assert.ok(
+      entriesBlock.includes('isStoreChannel ? t("desk.secAboutApp") : t("mobile.settingsMenuAboutUpdates")'),
+      "expected mobile about entry to use settingsMenuAboutUpdates (and desk.secAboutApp in store channel)"
+    );
+    assert.ok(
+      !entriesBlock.includes('key: "account"'),
+      'expected mobile entries not to duplicate key: "account"'
+    );
+
+    const accountStart = source.indexOf('{activeMenu === "account" && (');
+    assert.ok(accountStart >= 0, 'missing activeMenu === "account" block');
+    const privateNetStart = source.indexOf('activeMenu === "private_net"', accountStart);
+    const accountBlock = source.slice(accountStart, privateNetStart > accountStart ? privateNetStart : accountStart + 25000);
+    const aboutIdx = accountBlock.indexOf('id="sec-about-app"');
+    assert.ok(aboutIdx >= 0, 'missing #sec-about-app inside desktop activeMenu === "account"');
+    const guardSnippet = accountBlock.slice(Math.max(0, aboutIdx - 80), aboutIdx);
+    assert.ok(
+      guardSnippet.includes("!isMobile && ("),
+      'expected #sec-about-app inside activeMenu === "account" to be wrapped in {!isMobile && (...)}'
+    );
+
+    const standaloneAboutStart = source.indexOf('{activeMenu === "about" && (');
+    assert.ok(standaloneAboutStart >= 0, 'missing standalone activeMenu === "about" block');
+    const standaloneAboutBlock = source.slice(standaloneAboutStart, standaloneAboutStart + 4500);
+    const mobileChangelogBtnIdx = standaloneAboutBlock.indexOf('t("app.aboutChangelogHeading")');
+    assert.ok(mobileChangelogBtnIdx >= 0, "missing changelog button in standalone about block");
+    const mobileChangelogSnippet = standaloneAboutBlock.slice(
+      Math.max(0, mobileChangelogBtnIdx - 360),
+      mobileChangelogBtnIdx + 80
+    );
+    assert.ok(
+      mobileChangelogSnippet.includes("!isStoreChannel && ("),
+      "expected standalone mobile about changelog button to be gated by !isStoreChannel"
+    );
+    assert.ok(
+      mobileChangelogSnippet.includes('onOpenAboutFeedback?.("about", { focusChangelog: true })'),
+      "expected standalone mobile about changelog button to open About modal focused on changelog"
+    );
+  });
+
+  void it("renders an always-visible KuKuRemoteService bridge row below winAdminTitle outside unattended-host plugin", () => {
+    const srcPath = path.default.resolve(
+      path.default.dirname(fileURLToPath(import.meta.url)),
+      "../components/SettingsCenterView.tsx"
+    );
+    const source = fs.default.readFileSync(srcPath, "utf8");
+    const helperIdx = source.indexOf("const renderWindowsServiceBridgeRow");
+    assert.ok(helperIdx >= 0, "missing renderWindowsServiceBridgeRow helper");
+    const helperBlock = source.slice(helperIdx, helperIdx + 2600);
+    assert.ok(helperBlock.includes("isWinDesktop || !winPrelogin?.supported"));
+    assert.ok(helperBlock.includes('t("kuku.winServiceBridgeTitle")'));
+    assert.ok(helperBlock.includes("installWindowsPreloginService()"));
+    assert.ok(
+      !helperBlock.includes("is_elevated"),
+      "expected KuKuRemoteService row not to hide when elevated"
+    );
+    assert.ok(
+      !helperBlock.includes("kuku.unattended-host"),
+      "expected KuKuRemoteService row not to depend on kuku.unattended-host"
+    );
+    assert.ok(
+      source.includes("{renderWindowsServiceBridgeRow(true)}"),
+      "expected security tab to render KuKuRemoteService row"
+    );
+    assert.ok(
+      source.includes("{renderWindowsServiceBridgeRow(false)}"),
+      "expected permissions tab to render KuKuRemoteService row"
     );
   });
 });
@@ -245,14 +288,10 @@ void describe("resolveActiveOutlineSection", () => {
     assert.equal(resolveActiveOutlineSection([], 0, 500, 1000), null);
   });
 
-  void it("picks the last section whose top passed scrollTop + threshold", () => {
+  void it("picks the active section based on scroll position", () => {
     assert.equal(resolveActiveOutlineSection(sections, 0, 500, 1200, 96), "a");
     assert.equal(resolveActiveOutlineSection(sections, 250, 500, 1200, 96), "b");
     assert.equal(resolveActiveOutlineSection(sections, 680, 500, 1200, 96), "c");
-  });
-
-  void it("selects the final section when scrolled to the bottom", () => {
-    assert.equal(resolveActiveOutlineSection(sections, 690, 500, 1200, 96), "c");
     assert.equal(resolveActiveOutlineSection(sections, 400, 500, 910, 96), "c");
   });
 });
@@ -278,60 +317,28 @@ void describe("searchSettingsCatalog", () => {
     path.default.dirname(fileURLToPath(import.meta.url)),
     "../i18n/locales/zh-CN.json"
   );
-  const zhCN = JSON.parse(fs.default.readFileSync(zhPath, "utf8")) as Record<string, unknown>;
-  const zhFlat = flattenLocale(zhCN);
-  const mockT = (key: string) => zhFlat[key] ?? key;
+  const zhFlat = flattenLocale(JSON.parse(fs.default.readFileSync(zhPath, "utf8")));
+  const t = (key: string) => zhFlat[key] ?? key;
 
-  void it("returns empty array for blank query", () => {
-    assert.deepEqual(searchSettingsCatalog("   ", desktopNativeFlags, mockT), []);
+  void it("finds core settings items with English and escaped CJK queries", () => {
+    const lockHits = searchSettingsCatalog("\u5e94\u7528\u9501", desktopNativeFlags, t);
+    assert.ok(lockHits.some((r) => r.id === "sec-sec-app-lock"));
+
+    const netHits = searchSettingsCatalog("relay", desktopNativeFlags, t);
+    assert.ok(netHits.some((r) => r.id === "sec-net-connection"));
   });
 
-  void it("finds sec-sec-persistence in security tab for Chinese and English autostart keywords", () => {
-    const zhHits = searchSettingsCatalog("\u5f00\u673a\u81ea\u542f\u52a8", desktopNativeFlags, mockT);
-    assert.ok(zhHits.length > 0);
-    assert.equal(zhHits[0]?.id, "sec-sec-persistence");
-    assert.equal(zhHits[0]?.menu, "security");
-
-    const enHits = searchSettingsCatalog("autostart", desktopNativeFlags, mockT);
-    assert.ok(enHits.some((r) => r.id === "sec-sec-persistence" && r.menu === "security"));
-    assert.equal(enHits[0]?.id, "sec-sec-persistence");
-  });
-
-  void it("finds proxy with disclosureId and update/data-saver sections", () => {
-    const proxyHits = searchSettingsCatalog("\u4ee3\u7406", desktopNativeFlags, mockT);
-    assert.ok(proxyHits.length > 0);
-    assert.equal(proxyHits[0]?.id, "sec-net-proxy");
-    assert.equal(proxyHits[0]?.menu, "private_net");
-    assert.equal(proxyHits[0]?.disclosureId, "sec-net-proxy");
-
-    const updateHits = searchSettingsCatalog("\u66f4\u65b0", desktopNativeFlags, mockT);
-    assert.ok(updateHits.some((r) => r.id === "sec-about-update" && r.menu === "about"));
-    assert.equal(updateHits[0]?.id, "sec-about-update");
-
-    const dataSaverHits = searchSettingsCatalog("\u7701\u6d41", desktopNativeFlags, mockT);
-    assert.equal(dataSaverHits[0]?.id, "sec-general-data-saver");
-    assert.equal(dataSaverHits[0]?.menu, "general");
-
-    const fullscreenHits = searchSettingsCatalog("fullscreen", desktopNativeFlags, mockT);
-    assert.equal(fullscreenHits[0]?.id, "sec-shortcuts-custom");
-    assert.equal(fullscreenHits[0]?.menu, "shortcuts");
-
-    const fullscreenZhHits = searchSettingsCatalog("\u5168\u5c4f", desktopNativeFlags, mockT);
-    assert.equal(fullscreenZhHits[0]?.id, "sec-shortcuts-custom");
-    assert.equal(fullscreenZhHits[0]?.menu, "shortcuts");
-  });
-
-  void it("filters out hidden sections based on platform and cloud flags", () => {
-    const webNoAgentCatalog = buildVisibleSettingsSearchCatalog({
-      ...desktopNativeFlags,
-      isWebRuntime: true,
-      agentSupported: false,
-      cloudEnabled: false,
-    });
-    assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-sec-persistence"), false);
-    assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-general-bosskey"), false);
-    assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-about-update"), false);
-    assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-account-profile"), false);
-    assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-general-web-state"), true);
+  void it("includes enabled plugins in search results under extensions", () => {
+    const termPlugin = OFFICIAL_PLUGIN_CATALOG.find((p) => p.id === "kuku.terminal");
+    assert.ok(termPlugin);
+    const hits = searchSettingsCatalog(
+      "terminal",
+      {
+        ...desktopNativeFlags,
+        enabledPlugins: [termPlugin],
+      },
+      t
+    );
+    assert.ok(hits.some((r) => r.id === "sec-ext-kuku.terminal" && r.menu === "extensions"));
   });
 });

@@ -11,6 +11,17 @@ pub const WINDOWS_SERVICE_NAME: &str = "KuKuRemoteService";
 pub const WINDOWS_SYSTEM_HOST_DATA_DIR: &str = r"C:\ProgramData\KuKuRemote\SystemHost";
 pub const SOURCE_USER_DIR_FILE: &str = "source_user_data_dir.txt";
 
+static WINDOWS_SERVICE_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn mark_windows_service_mode() {
+    WINDOWS_SERVICE_MODE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn is_windows_service_mode() -> bool {
+    WINDOWS_SERVICE_MODE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct WindowsPreloginStatus {
     pub supported: bool,
@@ -46,6 +57,9 @@ fn copy_host_profile_files(src_dir: &Path, dst_dir: &Path) {
     if !src_dir.join("cloud_session.json").is_file() {
         let _ = fs::remove_file(dst_dir.join("cloud_session.json"));
     }
+    if !src_dir.join("dynamic_net_profile_override.json").is_file() {
+        let _ = fs::remove_file(dst_dir.join("dynamic_net_profile_override.json"));
+    }
 }
 
 pub fn stage_windows_system_host_dir(user_data_dir: &Path) -> Result<PathBuf, String> {
@@ -53,8 +67,8 @@ pub fn stage_windows_system_host_dir(user_data_dir: &Path) -> Result<PathBuf, St
     fs::create_dir_all(&sys_dir)
         .map_err(|e| format!("unable to create SystemHost directory {}: {e}", sys_dir.display()))?;
     copy_host_profile_files(user_data_dir, &sys_dir);
-    let _ = fs::write(
-        sys_dir.join(SOURCE_USER_DIR_FILE),
+    let _ = kuku_remote::atomic_write_bytes(
+        &sys_dir.join(SOURCE_USER_DIR_FILE),
         user_data_dir.to_string_lossy().as_bytes(),
     );
 
@@ -69,7 +83,7 @@ pub fn stage_windows_system_host_dir(user_data_dir: &Path) -> Result<PathBuf, St
         obj.insert("silent_autostart".into(), serde_json::Value::Bool(true));
     }
     if let Ok(serialized) = serde_json::to_string_pretty(&sec_json) {
-        let _ = fs::write(&sec_path, serialized);
+        let _ = kuku_remote::atomic_write_string(&sec_path, &serialized);
     }
     Ok(sys_dir)
 }
@@ -88,6 +102,10 @@ pub fn sync_from_registered_user_dir_to_system() {
 
 #[cfg(target_os = "windows")]
 pub fn clear_system_host_cloud_session(user_data_dir: &Path) {
+    if !crate::desktop_host::is_process_elevated() {
+        let _ = request_clear_system_cloud_session_via_service();
+        return;
+    }
     let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
     if !sys_dir.is_dir() || sys_dir == user_data_dir {
         return;
@@ -106,7 +124,17 @@ pub fn clear_system_host_cloud_session(user_data_dir: &Path) {
         return;
     }
     let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
-    let _ = fs::write(sys_dir.join("account.json"), b"{\"signed_in\":false}");
+    let _ = kuku_remote::atomic_write_bytes(&sys_dir.join("account.json"), b"{\"signed_in\":false}");
+}
+
+#[cfg(target_os = "windows")]
+fn clear_system_host_cloud_session_as_system() {
+    let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    if !sys_dir.is_dir() {
+        return;
+    }
+    let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
+    let _ = kuku_remote::atomic_write_bytes(&sys_dir.join("account.json"), b"{\"signed_in\":false}");
 }
 
 pub fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
@@ -139,7 +167,7 @@ pub fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
         let Some(user_sess) = kuku_remote::load_cloud_session(&user_dir) else {
             // User signed out while service was running/idle; never resurrect stale SystemHost creds.
             let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
-            let _ = fs::write(sys_dir.join("account.json"), b"{\"signed_in\":false}");
+            let _ = kuku_remote::atomic_write_bytes(&sys_dir.join("account.json"), b"{\"signed_in\":false}");
             return;
         };
         if user_sess.lease.user_id != sys_sess.lease.user_id {
@@ -167,7 +195,7 @@ pub fn get_windows_prelogin_status() -> WindowsPreloginStatus {
 #[cfg(not(target_os = "windows"))]
 pub fn install_windows_prelogin_service(_user_data_dir: &Path) -> Result<WindowsPreloginStatus, String> {
     if kuku_remote::portable::is_portable_mode() {
-        return Err("便携模式下禁止安装宿主机系统服务".into());
+        return Err("portable_service_install_forbidden".into());
     }
     Err("Windows pre-login service is only supported on Windows".to_owned())
 }
@@ -228,6 +256,14 @@ fn query_sas_generation_enabled() -> bool {
 
 #[cfg(target_os = "windows")]
 pub fn get_windows_prelogin_status() -> WindowsPreloginStatus {
+    if kuku_remote::portable::is_portable_mode() {
+        return WindowsPreloginStatus {
+            supported: false,
+            service_installed: false,
+            service_running: false,
+            sas_enabled: false,
+        };
+    }
     use windows::core::PCWSTR;
     use windows::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
@@ -505,7 +541,7 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
             "exe": exe,
         });
         if let Ok(bytes) = serde_json::to_vec(&stamp) {
-            let _ = fs::write(&stamp_path, bytes);
+            let _ = kuku_remote::atomic_write_bytes(&stamp_path, &bytes);
         }
     }
 
@@ -518,6 +554,26 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
         return;
     }
     if !crate::desktop_host::is_process_elevated() {
+        static LOGGED_BOOT_UAC_NON_ELEV: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_BOOT_UAC_NON_ELEV.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let sid = current_process_session_id_win32();
+            let pipe_avail = sid.is_some_and(|s| {
+                is_uac_worker_pipe_available_fast(s) || is_uac_control_pipe_available_fast(s)
+            });
+            let tcp_avail = load_uac_bridge_endpoint().is_some();
+            let bridge_avail = is_uac_bridge_available_fast();
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "host.uac",
+                &format!(
+                    "UAC bridge status at boot: is_elevated=false sid={sid:?} bridge_avail={bridge_avail} uac_pipe_avail={pipe_avail} uac_tcp_endpoint={tcp_avail}"
+                ),
+            );
+        }
+        if let Some(dir) = user_data_dir {
+            let _ = request_sync_user_host_profile_via_service(dir);
+        }
         return;
     }
     crate::desktop_host::ensure_windows_firewall_rules_if_elevated();
@@ -548,12 +604,50 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
                 lock_down_system_host_dir_acl();
             }
         }
-        if st.service_running || start_and_wait_windows_service_running(3_500) {
+        let running = st.service_running || start_and_wait_windows_service_running(3_500);
+        if running {
+            static LOGGED_BOOT_UAC_OK: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_BOOT_UAC_OK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let sid = current_process_session_id_win32();
+                let pipe_avail = sid.is_some_and(|s| {
+                    is_uac_worker_pipe_available_fast(s) || is_uac_control_pipe_available_fast(s)
+                });
+                let tcp_avail = load_uac_bridge_endpoint().is_some();
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "host.uac",
+                    &format!(
+                        "UAC service ready at boot: is_elevated=true service_installed=true service_running=true sid={sid:?} uac_pipe_avail={pipe_avail} uac_tcp_endpoint={tcp_avail}"
+                    ),
+                );
+            }
             return;
         }
     }
 
-    let _ = apply_windows_service_install_elevated_opt(user_data_dir);
+    if let Err(e) = apply_windows_service_install_elevated_opt(user_data_dir) {
+        static LAST_UAC_INSTALL_ERR_DIAG_MS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let now_ms = uac_monotonic_ms().max(1);
+        let prev = LAST_UAC_INSTALL_ERR_DIAG_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if (prev == 0 || now_ms.saturating_sub(prev) >= 15_000)
+            && LAST_UAC_INSTALL_ERR_DIAG_MS
+                .compare_exchange(
+                    prev,
+                    now_ms,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "host.uac",
+                &format!("ensure_windows_uac_service_installed_and_running failed: {e}"),
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -608,7 +702,7 @@ pub fn apply_windows_prelogin_uninstall_elevated() -> Result<(), String> {
 #[cfg(target_os = "windows")]
 pub fn install_windows_prelogin_service(user_data_dir: &Path) -> Result<WindowsPreloginStatus, String> {
     if kuku_remote::portable::is_portable_mode() {
-        return Err("便携模式下禁止安装宿主机系统服务".into());
+        return Err("portable_service_install_forbidden".into());
     }
     let _ = crate::autostart::set_autostart_enabled(true);
     let perm = crate::desktop_host::permission_status();
@@ -856,6 +950,7 @@ fn select_prelogin_worker_desktop_order(user_logged_in: bool) -> [&'static str; 
 
 #[cfg(target_os = "windows")]
 pub fn run_headless_loginwindow_agent() {
+    mark_windows_service_mode();
     let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
     let _ = fs::create_dir_all(&sys_dir);
     kuku_proto::init_diagnostic_logger(
@@ -897,6 +992,7 @@ pub fn run_headless_loginwindow_agent() {
     let _ = fs::write(&listening_flag, b"active");
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()
     {
@@ -1031,11 +1127,18 @@ pub fn run_headless_loginwindow_agent() {
                     "被控端正在关机，远程连接已自动断开",
                 );
             }
-            let _ = is_os_shutdown;
             sync_cloud_session_back_to_user_dir(&sys_dir);
             let _ = crate::desktop_host::set_privacy_blackout(false);
             crate::desktop_host::restore_all_display_resolutions();
             crate::desktop_host::release_all_modifiers();
+            if is_os_shutdown {
+                let _ = tokio::task::spawn_blocking(|| {
+                    kuku_remote::cloud::notify_host_power_suspending_and_wait(
+                        std::time::Duration::from_millis(350),
+                    );
+                })
+                .await;
+            }
             state.shutdown_cloud();
             if let Ok(mut sh) = state.standby_sh_shutdown.lock()
                 && let Some(prev) = sh.take()
@@ -1098,6 +1201,12 @@ async fn refresh_headless_session_if_needed(state: &crate::RemoteAppState) -> bo
 static SERVICE_STOP_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(target_os = "windows")]
+static SERVICE_RESTART_FOR_OTA: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static SERVICE_OTA_APPLY_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+#[cfg(target_os = "windows")]
 static SERVICE_STATUS_HANDLE_RAW: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
 #[cfg(target_os = "windows")]
@@ -1116,6 +1225,7 @@ fn notify_service_loop_wakeup() {
 
 #[cfg(target_os = "windows")]
 pub fn run_windows_service_entry() {
+    mark_windows_service_mode();
     use windows::core::PWSTR;
     use windows::Win32::System::Services::{
         StartServiceCtrlDispatcherW, SERVICE_TABLE_ENTRYW,
@@ -1663,7 +1773,7 @@ fn process_pending_system_ota_rollback_request(handoff: &Path) {
     let Some(exe_dir) = target_exe.parent() else {
         return;
     };
-    let dir_staging = exe_dir.join("kuku-remote-app.staging.exe");
+    let dir_staging = exe_dir.join("kuku-remote-app.staging.tmp");
     let mut old_exe = exe_dir.join("kuku-remote-app.old.exe");
     if fs::copy(&canon_backup, &dir_staging).is_err() {
         return;
@@ -1687,7 +1797,7 @@ fn process_pending_system_ota_rollback_request(handoff: &Path) {
         "exe": target_norm,
     });
     if let Ok(bytes) = serde_json::to_vec(&stamp) {
-        let _ = fs::write(&stamp_path, bytes);
+        let _ = kuku_remote::atomic_write_bytes(&stamp_path, &bytes);
     }
     let _ = fs::remove_file(&manifest_path);
 
@@ -1698,24 +1808,42 @@ fn process_pending_system_ota_rollback_request(handoff: &Path) {
         at_ms: crate::ota_updater::now_epoch_ms(),
     };
     if let Ok(bytes) = serde_json::to_vec_pretty(&done) {
-        let tmp = handoff.join("ota_rollback_done.json.tmp");
-        if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(&tmp, handoff.join("ota_rollback_done.json"));
-        }
+        let _ = kuku_remote::atomic_write_bytes(&handoff.join("ota_rollback_done.json"), &bytes);
     }
 }
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::core::PWSTR) {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
-    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_POWEREVENT, SERVICE_ACCEPT_SESSIONCHANGE,
         SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
-        SERVICE_STOPPED, SERVICE_STOP_PENDING,
+        SERVICE_STOPPED,
     };
-    use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+    // Ultra-early breadcrumb before any SCM registration so `#99` startup faults still leave a trace.
+    {
+        let early_sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+        let diag_dir = early_sys_dir.join("diagnostics");
+        let _ = fs::create_dir_all(&diag_dir);
+        let log_path = diag_dir.join("service-supervisor.log");
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                f,
+                "[{ts_ms}] [pid={}] [win.service] kuku_service_main entry (pre-SCM)",
+                std::process::id()
+            );
+        }
+    }
 
     SERVICE_STOP_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
     let svc_name: Vec<u16> = WINDOWS_SERVICE_NAME
@@ -1746,6 +1874,57 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
 
     let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
     append_service_supervisor_log(&sys_dir, "kuku_service_main entered; SCM state=SERVICE_RUNNING");
+    // Run the supervisor loop on a dedicated 8 MiB stack thread so SCM-owned threads never hit
+    // `0xc00000fd STATUS_STACK_OVERFLOW` (`#99`), falling back inline only if thread spawn fails.
+    let sys_dir_thread = sys_dir.clone();
+    match std::thread::Builder::new()
+        .name("kuku-svc-supervisor".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || run_windows_service_supervisor_loop(&sys_dir_thread))
+    {
+        Ok(handle) => {
+            let _ = handle.join();
+        }
+        Err(err) => {
+            append_service_supervisor_log(
+                &sys_dir,
+                &format!("failed to spawn 8MiB supervisor thread ({err}); running inline"),
+            );
+            run_windows_service_supervisor_loop(&sys_dir);
+        }
+    }
+    if SERVICE_RESTART_FOR_OTA.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        append_service_supervisor_log(
+            &sys_dir,
+            "Exiting non-zero to trigger SCM restart onto newly applied signed Core OTA binary",
+        );
+        std::process::exit(1);
+    }
+    report_scm_state(SERVICE_STOPPED, 0);
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_service_supervisor_loop(sys_dir: &Path) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    use windows::Win32::System::Services::SERVICE_STOP_PENDING;
+    use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+    // Sweep any leftover files in ota_stage from an interrupted Core OTA update.
+    if let Ok(entries) = fs::read_dir(sys_dir.join("ota_stage")) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && {
+                    let lower = name.to_ascii_lowercase();
+                    lower.starts_with("core-")
+                        && (lower.ends_with(".pkg") || lower.ends_with(".bin"))
+                }
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
 
     if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let handoff = PathBuf::from(HANDOFF_DIR);
@@ -1787,7 +1966,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                     worker_proc = None;
                     let _ = fs::remove_file(&listening_flag);
                     append_service_supervisor_log(
-                        &sys_dir,
+                        sys_dir,
                         &format!(
                             "loginwindow-agent exited prematurely pid={pid} session={sid} exit_code={exit_code:#x} ({exit_code}) uptime_ms={uptime_ms} streak={worker_fast_exit_streak} backoff_ms={backoff_ms}"
                         ),
@@ -1849,7 +2028,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                 );
             }
             let _ = is_os_shutdown;
-            sync_cloud_session_back_to_user_dir(&sys_dir);
+            sync_cloud_session_back_to_user_dir(sys_dir);
                             unsafe {
                                 if WaitForSingleObject(h, 2500) == WAIT_TIMEOUT {
                                     let _ = TerminateProcess(h, 0);
@@ -1890,7 +2069,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                                     )
                                 {
                                     append_service_supervisor_log(
-                                        &sys_dir,
+                                        sys_dir,
                                         &format!(
                                             "spawned loginwindow-agent pid={child_pid} session={console_sid} desktop=winsta0\\{desktop_name}"
                                         ),
@@ -1912,7 +2091,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                                         + std::time::Duration::from_millis(backoff_ms),
                                 );
                                 append_service_supervisor_log(
-                                    &sys_dir,
+                                    sys_dir,
                                     &format!(
                                         "all loginwindow-agent spawn attempts failed for session={console_sid}; streak={worker_fast_exit_streak} backoff_ms={backoff_ms}"
                                     ),
@@ -1959,7 +2138,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                 );
             }
             let _ = is_os_shutdown;
-            sync_cloud_session_back_to_user_dir(&sys_dir);
+            sync_cloud_session_back_to_user_dir(sys_dir);
                             if let Some((h, _, _)) = worker_proc.take() {
                                 worker_spawned_at = None;
                                 unsafe {
@@ -2015,8 +2194,13 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
             *g = false;
         }
 
-        report_scm_state(SERVICE_STOP_PENDING, 0);
-        let _ = fs::write(&yield_flag, b"stop");
+        if !SERVICE_RESTART_FOR_OTA.load(std::sync::atomic::Ordering::SeqCst) {
+            report_scm_state(SERVICE_STOP_PENDING, 0);
+        }
+        let existing_yield = fs::read_to_string(&yield_flag).ok();
+        if should_overwrite_yield_flag_with_stop(existing_yield.as_deref()) {
+            let _ = fs::write(&yield_flag, b"stop");
+        }
         if let Some((h, _, _)) = worker_proc.take() {
             unsafe {
                 if WaitForSingleObject(h, 1500) == WAIT_TIMEOUT {
@@ -2038,9 +2222,8 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
         let _ = fs::remove_file(&yield_flag);
     })) {
         let msg = format_win_panic_any(err.as_ref());
-        append_service_supervisor_log(&sys_dir, &format!("kuku_service_main panicked: {msg}"));
+        append_service_supervisor_log(sys_dir, &format!("kuku_service_main panicked: {msg}"));
     }
-    report_scm_state(SERVICE_STOPPED, 0);
 }
 
 // ============================================================================
@@ -2055,6 +2238,8 @@ const UAC_OP_INPUT: u8 = 0x02;
 const UAC_OP_COMBO: u8 = 0x03;
 #[cfg(target_os = "windows")]
 const UAC_OP_VDD_PROVISION: u8 = 0x04;
+#[cfg(target_os = "windows")]
+const UAC_OP_DESKTOP_UNLOCK: u8 = 0x05;
 #[cfg(target_os = "windows")]
 const UAC_CTL_SET_ACTIVE_SESSION: u8 = 0x10;
 #[cfg(target_os = "windows")]
@@ -2091,6 +2276,53 @@ pub(crate) fn is_path_under_win_root(normalized_path: &str, normalized_root: &st
     }
 }
 
+/// Normalizes a known KuKu Remote Windows executable file name back to its canonical base name
+/// when it carries an in-place Core OTA rename suffix (`.old.exe` or `.old.<digits>.exe`).
+#[cfg(any(target_os = "windows", test))]
+fn canonical_kuku_ota_exe_name(file_name: &str) -> &str {
+    for base in ["kuku-remote-app", "kuku-remote-lite"] {
+        if let Some(rest) = file_name.strip_prefix(base) {
+            if rest == ".exe" || rest == ".old.exe" {
+                return match base {
+                    "kuku-remote-app" => "kuku-remote-app.exe",
+                    _ => "kuku-remote-lite.exe",
+                };
+            }
+            if let Some(mid) = rest.strip_prefix(".old.").and_then(|s| s.strip_suffix(".exe"))
+                && !mid.is_empty()
+                && mid.bytes().all(|b| b.is_ascii_digit())
+            {
+                return match base {
+                    "kuku-remote-app" => "kuku-remote-app.exe",
+                    _ => "kuku-remote-lite.exe",
+                };
+            }
+        }
+    }
+    file_name
+}
+
+/// Returns `true` when two already-normalized lowercase Windows executable paths match verbatim OR
+/// sit in the exact same directory as a known KuKu Remote OTA `.old` sibling pair.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_same_exe_or_ota_old_sibling(norm_caller: &str, norm_srv: &str) -> bool {
+    if norm_caller.is_empty() || norm_srv.is_empty() {
+        return false;
+    }
+    if norm_caller == norm_srv {
+        return true;
+    }
+    let (Some((caller_dir, caller_name)), Some((srv_dir, srv_name))) =
+        (norm_caller.rsplit_once('\\'), norm_srv.rsplit_once('\\'))
+    else {
+        return false;
+    };
+    if caller_dir.is_empty() || caller_dir != srv_dir {
+        return false;
+    }
+    canonical_kuku_ota_exe_name(caller_name) == canonical_kuku_ota_exe_name(srv_name)
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn is_trusted_pipe_exe_and_privilege(
     caller_exe: &str,
@@ -2100,7 +2332,7 @@ fn is_trusted_pipe_exe_and_privilege(
 ) -> bool {
     let norm_caller = normalize_win_image_path_for_match(caller_exe);
     let norm_srv = normalize_win_image_path_for_match(service_exe);
-    if norm_caller.is_empty() || norm_srv.is_empty() || norm_caller != norm_srv {
+    if !is_same_exe_or_ota_old_sibling(&norm_caller, &norm_srv) {
         return false;
     }
     if caller_elevated {
@@ -2108,7 +2340,8 @@ fn is_trusted_pipe_exe_and_privilege(
     }
     protected_roots.iter().any(|root| {
         let norm_root = normalize_win_image_path_for_match(root);
-        is_path_under_win_root(&norm_srv, &norm_root)
+        is_path_under_win_root(&norm_caller, &norm_root)
+            && is_path_under_win_root(&norm_srv, &norm_root)
     })
 }
 
@@ -2139,6 +2372,515 @@ const SERVICE_CTL_PIPE_NAME: &str = r"\\.\pipe\KuKuRemoteServiceCtlV1";
 const SVC_CTL_MAGIC: [u8; 4] = *b"KKSC";
 #[cfg(any(target_os = "windows", test))]
 const SVC_OP_REATTACH_SESSION_TO_CONSOLE: u8 = 0x01;
+#[cfg(any(target_os = "windows", test))]
+const SVC_OP_ENSURE_FIREWALL: u8 = 0x02;
+#[cfg(any(target_os = "windows", test))]
+const SVC_OP_SYNC_USER_HOST_PROFILE: u8 = 0x03;
+#[cfg(any(target_os = "windows", test))]
+const SVC_OP_CLEAR_SYSTEM_CLOUD_SESSION: u8 = 0x04;
+#[cfg(any(target_os = "windows", test))]
+const SVC_OP_APPLY_SIGNED_CORE_OTA: u8 = 0x05;
+#[cfg(any(target_os = "windows", test))]
+const MAX_SERVICE_CTL_CORE_OTA_REQ_BYTES: usize = 32 * 1024;
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WindowsServiceSignedCoreOtaRequest {
+    pub artifact: kuku_proto::SignedClientOtaArtifact,
+    pub pkg_path: String,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn encode_service_ctl_apply_core_ota_request(
+    req: &WindowsServiceSignedCoreOtaRequest,
+) -> Result<Vec<u8>, &'static str> {
+    let body = serde_json::to_vec(req).map_err(|_| "encode_core_ota_req_failed")?;
+    if body.is_empty() || body.len() > MAX_SERVICE_CTL_CORE_OTA_REQ_BYTES {
+        return Err("invalid_core_ota_req_len");
+    }
+    let mut out = Vec::with_capacity(9 + body.len());
+    out.extend_from_slice(&encode_service_ctl_request(SVC_OP_APPLY_SIGNED_CORE_OTA));
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn decode_service_ctl_apply_core_ota_request(
+    body: &[u8],
+) -> Result<WindowsServiceSignedCoreOtaRequest, &'static str> {
+    if body.is_empty() || body.len() > MAX_SERVICE_CTL_CORE_OTA_REQ_BYTES {
+        return Err("invalid_core_ota_req_len");
+    }
+    serde_json::from_slice(body).map_err(|_| "invalid_core_ota_req_json")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_safe_service_ota_pkg_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.contains('\0') {
+        return false;
+    }
+    let norm = normalize_win_image_path_for_match(trimmed);
+    if norm.starts_with(r"\\") || norm.split('\\').any(|seg| seg == "..") {
+        return false;
+    }
+    let bytes = norm.as_bytes();
+    if bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+    {
+        return false;
+    }
+    norm.contains(r"\appdata\")
+        && norm.contains("kuku")
+        && norm.contains(r"\updates\")
+        && norm.ends_with(".pkg")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn validate_signed_core_ota_for_service(
+    artifact: &kuku_proto::SignedClientOtaArtifact,
+    expected_platform: &str,
+    current_native_version: &str,
+    authority_pubkey_hex: &str,
+    now_ms: u64,
+) -> Result<String, String> {
+    if artifact.kind != kuku_proto::OtaArtifactKind::CorePatch {
+        return Err(format!("ota_kind_rejected: {:?}", artifact.kind));
+    }
+    if !artifact.product.trim().eq_ignore_ascii_case("kuku-remote") {
+        return Err(format!("ota_product_rejected: {}", artifact.product.trim()));
+    }
+    if !artifact
+        .platform
+        .trim()
+        .eq_ignore_ascii_case(expected_platform.trim())
+    {
+        return Err(format!(
+            "ota_platform_mismatch: expected {expected_platform}, got {}",
+            artifact.platform.trim()
+        ));
+    }
+    // Strictly enforce HTTPS (allow_loopback = false) and verify offline Ed25519 signature.
+    artifact.verify_with_authority_pubkey(authority_pubkey_hex, now_ms, false)?;
+    let clean_ver = artifact.version.trim().trim_start_matches(['v', 'V']);
+    if clean_ver.is_empty() || !kuku_proto::is_newer_semver(clean_ver, current_native_version) {
+        return Err(format!(
+            "ota_downgrade_blocked: current={current_native_version} target={clean_ver}"
+        ));
+    }
+    let min_nat = artifact.min_native_version.trim();
+    if !min_nat.is_empty() && kuku_proto::is_newer_semver(min_nat, current_native_version) {
+        return Err(format!(
+            "ota_min_native_version_unmet: current={current_native_version} required={min_nat}"
+        ));
+    }
+    Ok(clean_ver.to_owned())
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn should_fallback_to_uac_after_service_core_ota_error(err: &str) -> bool {
+    err.starts_with("service_ctl_pipe_unavailable")
+        || err.starts_with("unsupported_op_")
+        || err.starts_with("service_exe_not_protected")
+        || err.starts_with("service_ctl_caller_unauthorized")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn verify_windows_pe64_header(hdr: &[u8]) -> Result<(), String> {
+    if hdr.len() < 64 || &hdr[0..2] != b"MZ" {
+        return Err("ota_mz_header_invalid".to_owned());
+    }
+    let e_lfanew = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]) as usize;
+    if e_lfanew < 64 || e_lfanew.saturating_add(6) > hdr.len() {
+        return Err("ota_pe_header_invalid".to_owned());
+    }
+    if &hdr[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return Err("ota_pe_signature_invalid".to_owned());
+    }
+    let machine = u16::from_le_bytes([hdr[e_lfanew + 4], hdr[e_lfanew + 5]]);
+    if machine != 0x8664 {
+        return Err(format!("ota_pe_arch_mismatch: 0x{machine:04x}"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn verify_windows_pe64_file(path: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    let mut f = fs::File::open(path).map_err(|_| "ota_pe_open_failed".to_owned())?;
+    let mut buf = [0u8; 4096];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = f
+            .read(&mut buf[filled..])
+            .map_err(|_| "ota_pe_read_failed".to_owned())?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    verify_windows_pe64_header(&buf[..filled])
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_system_only_dir_native(dir: &Path) -> Result<(), String> {
+    const SDDL_REVISION_1: u32 = 1;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    if let Some(parent) = dir.parent()
+        && parent != dir
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    // Protected DACL granting Full Control strictly to SYSTEM (SY) and Builtin Administrators (BA).
+    let sddl_wide: Vec<u16> = "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let dir_wide: Vec<u16> = dir
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut p_sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let sd_ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut p_sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if sd_ok == 0 || p_sd.is_null() {
+        return Err("ota_stage_sddl_failed".to_owned());
+    }
+
+    let sa = WinSecurityAttributes {
+        n_length: std::mem::size_of::<WinSecurityAttributes>() as u32,
+        lp_security_descriptor: p_sd,
+        b_inherit_handle: 0,
+    };
+    let created = unsafe { CreateDirectoryW(dir_wide.as_ptr(), &sa) };
+    let create_err = if created == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    let sec_ok = if created != 0 || create_err == ERROR_ALREADY_EXISTS {
+        unsafe {
+            SetFileSecurityW(
+                dir_wide.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                p_sd,
+            ) != 0
+        }
+    } else {
+        false
+    };
+    unsafe {
+        let _ = LocalFree(p_sd);
+    }
+    if !sec_ok {
+        return Err("ota_stage_acl_failed".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn archive_windows_system_rollback_backup_and_stamp(
+    old_exe: &Path,
+    old_version: Option<&str>,
+    new_version: &str,
+    target_norm: &str,
+) {
+    let sys_root = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    let clean_new = new_version.trim().trim_start_matches(['v', 'V']);
+    if let Some(old_ver) = old_version {
+        let clean_old = old_ver.trim().trim_start_matches(['v', 'V']);
+        if !clean_old.is_empty() && old_exe.is_file() {
+            let sys_rb_root = sys_root.join(crate::ota_rollback::ROLLBACK_DIR_NAME);
+            let sys_core_root = sys_rb_root.join("core");
+            let sys_ver_dir = sys_core_root.join(format!("v{clean_old}"));
+            if sys_core_root.is_dir()
+                && let Ok(entries) = fs::read_dir(&sys_core_root)
+            {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() && p != sys_ver_dir {
+                        let _ = fs::remove_dir_all(&p);
+                    }
+                }
+            }
+            let sys_backup_exe = sys_ver_dir.join("kuku-remote-app.exe");
+            if fs::create_dir_all(&sys_ver_dir).is_ok()
+                && fs::copy(old_exe, &sys_backup_exe).is_ok()
+                && let Ok((bak_sha, _)) =
+                    crate::ota_updater::compute_file_sha256_streaming(&sys_backup_exe)
+            {
+                let manifest = crate::ota_rollback::TrustedSystemRollbackManifest {
+                    from_version: clean_old.to_owned(),
+                    to_version: clean_new.to_owned(),
+                    target_exe: target_norm.to_owned(),
+                    backup_path: sys_backup_exe.to_string_lossy().into_owned(),
+                    backup_sha256: bak_sha,
+                    created_at_ms: crate::ota_updater::now_epoch_ms(),
+                };
+                if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+                    let manifest_path = sys_rb_root.join("trusted_rollback_manifest.json");
+                    let _ = kuku_remote::atomic_write_bytes(&manifest_path, &bytes);
+                }
+            }
+        }
+    }
+    let stamp_path = sys_root.join("service_stamp.json");
+    let stamp = serde_json::json!({
+        "version": clean_new,
+        "exe": target_norm,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&stamp) {
+        let _ = kuku_remote::atomic_write_bytes(&stamp_path, &bytes);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_signed_core_ota_as_system(
+    req: &WindowsServiceSignedCoreOtaRequest,
+) -> Result<(), String> {
+    use sha2::Digest as _;
+    use std::io::{Read as _, Write as _};
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let lock = SERVICE_OTA_APPLY_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let Ok(_guard) = lock.try_lock() else {
+        return Err("ota_already_in_progress".to_owned());
+    };
+
+    if !is_safe_service_ota_pkg_path(&req.pkg_path) {
+        return Err("ota_pkg_path_rejected".to_owned());
+    }
+    let cur_ver = kuku_proto::native_build_version();
+    let expected_platform = crate::ops::current_update_platform_slot();
+    let clean_ver = validate_signed_core_ota_for_service(
+        &req.artifact,
+        expected_platform,
+        &cur_ver,
+        kuku_proto::OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX,
+        crate::ota_updater::now_epoch_ms(),
+    )?;
+
+    // Target executable is strictly locked to the running service's own protected binary.
+    let cur_exe_raw = std::env::current_exe().map_err(|_| "service_exe_unavailable".to_owned())?;
+    let cur_exe_canon = fs::canonicalize(&cur_exe_raw).unwrap_or(cur_exe_raw);
+    let target_norm =
+        crate::autostart::normalize_windows_exe_path(&cur_exe_canon.to_string_lossy());
+    let target_match = normalize_win_image_path_for_match(&target_norm);
+    let roots = win_protected_install_roots();
+    let in_protected_root = roots.iter().any(|root| {
+        let nr = normalize_win_image_path_for_match(root);
+        is_path_under_win_root(&target_match, &nr)
+    });
+    if !in_protected_root || !cur_exe_canon.is_file() {
+        return Err("service_exe_not_protected".to_owned());
+    }
+    let target_exe = PathBuf::from(&target_norm);
+    let exe_dir = target_exe
+        .parent()
+        .ok_or_else(|| "service_exe_parent_missing".to_owned())?;
+
+    // Reject parent junctions and leaf symlinks/reparse points both via canonical path check
+    // and directly on the opened handle (`FILE_FLAG_OPEN_REPARSE_POINT`).
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let src_pkg = PathBuf::from(req.pkg_path.trim());
+    let canon_src = fs::canonicalize(&src_pkg).map_err(|_| "ota_pkg_missing".to_owned())?;
+    if !is_safe_service_ota_pkg_path(&canon_src.to_string_lossy()) {
+        return Err("ota_reparse_point_rejected".to_owned());
+    }
+    let src_f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&src_pkg)
+        .map_err(|_| "ota_pkg_open_failed".to_owned())?;
+    let src_meta = src_f.metadata().map_err(|_| "ota_pkg_missing".to_owned())?;
+    if !src_meta.is_file()
+        || src_meta.file_type().is_symlink()
+        || (src_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err("ota_reparse_point_rejected".to_owned());
+    }
+
+    // Isolate raw package into SYSTEM/Administrators-only staging directory with native Win32
+    // SDDL APIs (zero `icacls.exe` child process spawn, zero TOCTOU against `%APPDATA%`).
+    let sys_root = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    let ota_stage_dir = sys_root.join("ota_stage");
+    ensure_system_only_dir_native(&sys_root)?;
+    ensure_system_only_dir_native(&ota_stage_dir)?;
+
+    let nonce = uuid::Uuid::new_v4();
+    let isolated_pkg = ota_stage_dir.join(format!("core-{clean_ver}-{nonce}.pkg"));
+    let dir_staging = exe_dir.join("kuku-remote-app.staging.tmp");
+    struct StageCleanup {
+        pkg: PathBuf,
+        dir_staging: Option<PathBuf>,
+    }
+    impl Drop for StageCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.pkg);
+            if let Some(ref p) = self.dir_staging {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let mut cleanup = StageCleanup {
+        pkg: isolated_pkg.clone(),
+        dir_staging: Some(dir_staging.clone()),
+    };
+
+    // Single-pass bounded copy + SHA-256 verification into isolated SYSTEM-only staging file.
+    let expected_size = req.artifact.file_size_bytes;
+    let expected_sha = req.artifact.sha256_hex.trim().to_ascii_lowercase();
+    {
+        let mut limited = src_f.take(expected_size.saturating_add(1));
+        let dst_f =
+            fs::File::create(&isolated_pkg).map_err(|_| "ota_stage_create_failed".to_owned())?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, dst_f);
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = limited
+                .read(&mut buf)
+                .map_err(|_| "ota_stage_copy_failed".to_owned())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            writer
+                .write_all(&buf[..n])
+                .map_err(|_| "ota_stage_copy_failed".to_owned())?;
+            copied = copied.saturating_add(n as u64);
+        }
+        writer
+            .flush()
+            .map_err(|_| "ota_stage_flush_failed".to_owned())?;
+        if copied != expected_size {
+            return Err(format!(
+                "ota_size_mismatch: expected={expected_size} actual={copied}"
+            ));
+        }
+        let digest = hasher.finalize();
+        let mut actual_sha = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut actual_sha, "{b:02x}");
+        }
+        if actual_sha != expected_sha {
+            return Err("ota_sha256_mismatch".to_owned());
+        }
+    }
+
+    // Stream-decompress directly from isolated verified `.pkg` into protected Program Files
+    // `kuku-remote-app.staging.tmp` (eliminating redundant 30 MiB write in ProgramData).
+    {
+        let pkg_f = fs::File::open(&isolated_pkg).map_err(|_| "ota_pkg_reopen_failed".to_owned())?;
+        let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::with_capacity(
+            256 * 1024,
+            pkg_f,
+        ))
+        .take(128 * 1024 * 1024);
+        let out_f =
+            fs::File::create(&dir_staging).map_err(|e| format!("ota_install_copy_failed: {e}"))?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_f);
+        let written = std::io::copy(&mut gz, &mut writer)
+            .map_err(|_| "ota_decompress_failed".to_owned())?;
+        writer
+            .flush()
+            .map_err(|_| "ota_bin_flush_failed".to_owned())?;
+        if written < 512 * 1024 {
+            return Err("ota_bin_too_small".to_owned());
+        }
+    }
+
+    verify_windows_pe64_file(&dir_staging)?;
+
+    // Atomic in-place swap inside protected Program Files install directory.
+    let now_ms = crate::ota_updater::now_epoch_ms();
+    let mut old_exe = exe_dir.join("kuku-remote-app.old.exe");
+    let _ = fs::remove_file(&old_exe);
+    if old_exe.exists() {
+        old_exe = exe_dir.join(format!("kuku-remote-app.old.{now_ms}.exe"));
+    }
+    if let Err(e) = fs::rename(&target_exe, &old_exe) {
+        return Err(format!("ota_rename_old_failed: {e}"));
+    }
+    if let Err(e) = fs::rename(&dir_staging, &target_exe) {
+        let _ = fs::rename(&old_exe, &target_exe);
+        return Err(format!("ota_rename_new_failed: {e}"));
+    }
+    // Successfully moved into place; do not remove target_exe in Drop guard.
+    cleanup.dir_staging = None;
+
+    // Persist SYSTEM-protected N-1 rollback snapshot so future crash recovery stays LPE-safe & 0-UAC.
+    archive_windows_system_rollback_backup_and_stamp(
+        &old_exe,
+        Some(&cur_ver),
+        &clean_ver,
+        &target_norm,
+    );
+    let clean_old = cur_ver.trim().trim_start_matches(['v', 'V']);
+    append_service_supervisor_log(
+        &sys_root,
+        &format!("Applied signed Core OTA {clean_old} -> {clean_ver} via KuKuRemoteService"),
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_safe_service_sync_user_data_dir(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.contains('\0') {
+        return false;
+    }
+    let norm = normalize_win_image_path_for_match(trimmed);
+    // Reject UNC paths and parent-traversal segments.
+    if norm.starts_with(r"\\") || norm.split('\\').any(|seg| seg == "..") {
+        return false;
+    }
+    // Must be a drive-qualified absolute path ending in a KuKuRemote data folder.
+    let bytes = norm.as_bytes();
+    if bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+    {
+        return false;
+    }
+    // Require standard per-user AppData KuKuRemote location or ProgramData\KuKuRemote
+    // so arbitrary directories cannot be copied into SystemHost.
+    norm.contains(r"\appdata\") && norm.contains("kuku")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn encode_service_ctl_sync_profile_request(user_data_dir: &str) -> Result<Vec<u8>, &'static str> {
+    let raw = user_data_dir.as_bytes();
+    if raw.is_empty() || raw.len() > 1024 {
+        return Err("invalid_user_data_dir_len");
+    }
+    let mut out = Vec::with_capacity(7 + raw.len());
+    out.extend_from_slice(&encode_service_ctl_request(SVC_OP_SYNC_USER_HOST_PROFILE));
+    out.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+    out.extend_from_slice(raw);
+    Ok(out)
+}
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn encode_service_ctl_request(op: u8) -> [u8; 5] {
@@ -2288,6 +3030,11 @@ unsafe extern "system" {
         security_descriptor: *mut *mut std::ffi::c_void,
         security_descriptor_size: *mut u32,
     ) -> i32;
+    fn SetFileSecurityW(
+        lp_file_name: *const u16,
+        security_information: u32,
+        p_security_descriptor: *mut std::ffi::c_void,
+    ) -> i32;
     fn OpenProcessToken(
         process_handle: *mut std::ffi::c_void,
         desired_access: u32,
@@ -2315,6 +3062,10 @@ unsafe extern "system" {
         n_default_time_out: u32,
         lp_security_attributes: *const WinSecurityAttributes,
     ) -> *mut std::ffi::c_void;
+    fn CreateDirectoryW(
+        lp_path_name: *const u16,
+        lp_security_attributes: *const WinSecurityAttributes,
+    ) -> i32;
     fn ConnectNamedPipe(
         h_named_pipe: *mut std::ffi::c_void,
         lp_overlapped: *mut std::ffi::c_void,
@@ -2322,6 +3073,7 @@ unsafe extern "system" {
     fn DisconnectNamedPipe(h_named_pipe: *mut std::ffi::c_void) -> i32;
     fn FlushFileBuffers(h_file: *mut std::ffi::c_void) -> i32;
     fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    fn GetNamedPipeServerProcessId(pipe: *mut std::ffi::c_void, pid: *mut u32) -> i32;
     fn GetNamedPipeClientProcessId(
         pipe: *mut std::ffi::c_void,
         client_process_id: *mut u32,
@@ -2491,15 +3243,19 @@ struct InspectedPipeClient {
 fn inspect_pipe_client_process_win32(
     pipe_handle: *mut std::ffi::c_void,
 ) -> Result<InspectedPipeClient, &'static str> {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_ELEVATION_CLASS: u32 = 20;
-
     let mut client_pid: u32 = 0;
     if unsafe { GetNamedPipeClientProcessId(pipe_handle, &mut client_pid) } == 0 || client_pid == 0 {
         return Err("pipe_client_pid_unavailable");
     }
+    inspect_pipe_process_win32(client_pid)
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_pipe_process_win32(client_pid: u32) -> Result<InspectedPipeClient, &'static str> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
 
     let mut caller_sid: u32 = 0;
     if unsafe { ProcessIdToSessionId(client_pid, &mut caller_sid) } == 0 {
@@ -2900,11 +3656,88 @@ fn spawn_service_control_pipe_server() {
                     if stream.read_exact(&mut req).is_err() {
                         return;
                     }
+                    let mut schedule_scm_restart = false;
                     let resp = match decode_service_ctl_request(&req) {
                         Ok(SVC_OP_REATTACH_SESSION_TO_CONSOLE) => {
                             match reattach_session_to_console_as_system(verified.sid) {
                                 Ok(()) => encode_service_ctl_response(true, ""),
                                 Err(err) => encode_service_ctl_response(false, &err),
+                            }
+                        }
+                        Ok(SVC_OP_ENSURE_FIREWALL) => {
+                            let exe = crate::autostart::normalize_windows_exe_path(
+                                &verified.exe_path,
+                            );
+                            if exe.is_empty() {
+                                encode_service_ctl_response(false, "caller_exe_unavailable")
+                            } else {
+                                crate::desktop_host::apply_firewall_rules_elevated_direct(&exe);
+                                encode_service_ctl_response(true, "")
+                            }
+                        }
+                        Ok(SVC_OP_SYNC_USER_HOST_PROFILE) => {
+                            let mut len_buf = [0u8; 2];
+                            if stream.read_exact(&mut len_buf).is_err() {
+                                return;
+                            }
+                            let plen = u16::from_le_bytes(len_buf) as usize;
+                            if plen == 0 || plen > 1024 {
+                                encode_service_ctl_response(false, "invalid_user_data_dir_len")
+                            } else {
+                                let mut pbuf = vec![0u8; plen];
+                                if stream.read_exact(&mut pbuf).is_err() {
+                                    return;
+                                }
+                                match std::str::from_utf8(&pbuf) {
+                                    Ok(raw_dir) if is_safe_service_sync_user_data_dir(raw_dir) => {
+                                        let dir_path = PathBuf::from(raw_dir.trim());
+                                        let norm_sys = normalize_win_image_path_for_match(
+                                            WINDOWS_SYSTEM_HOST_DATA_DIR,
+                                        );
+                                        let norm_dir = normalize_win_image_path_for_match(raw_dir);
+                                        if norm_dir == norm_sys || !dir_path.is_dir() {
+                                            encode_service_ctl_response(false, "user_data_dir_invalid")
+                                        } else {
+                                            match stage_windows_system_host_dir(&dir_path) {
+                                                Ok(_) => {
+                                                    lock_down_system_host_dir_acl();
+                                                    encode_service_ctl_response(true, "")
+                                                }
+                                                Err(err) => encode_service_ctl_response(false, &err),
+                                            }
+                                        }
+                                    }
+                                    _ => encode_service_ctl_response(false, "user_data_dir_rejected"),
+                                }
+                            }
+                        }
+                        Ok(SVC_OP_CLEAR_SYSTEM_CLOUD_SESSION) => {
+                            clear_system_host_cloud_session_as_system();
+                            encode_service_ctl_response(true, "")
+                        }
+                        Ok(SVC_OP_APPLY_SIGNED_CORE_OTA) => {
+                            let mut len_buf = [0u8; 4];
+                            if stream.read_exact(&mut len_buf).is_err() {
+                                return;
+                            }
+                            let plen = u32::from_le_bytes(len_buf) as usize;
+                            if plen == 0 || plen > MAX_SERVICE_CTL_CORE_OTA_REQ_BYTES {
+                                encode_service_ctl_response(false, "invalid_core_ota_req_len")
+                            } else {
+                                let mut pbuf = vec![0u8; plen];
+                                if stream.read_exact(&mut pbuf).is_err() {
+                                    return;
+                                }
+                                match decode_service_ctl_apply_core_ota_request(&pbuf) {
+                                    Ok(ota_req) => match apply_signed_core_ota_as_system(&ota_req) {
+                                        Ok(()) => {
+                                            schedule_scm_restart = true;
+                                            encode_service_ctl_response(true, "")
+                                        }
+                                        Err(err) => encode_service_ctl_response(false, &err),
+                                    },
+                                    Err(err) => encode_service_ctl_response(false, err),
+                                }
                             }
                         }
                         Ok(other) => {
@@ -2913,6 +3746,15 @@ fn spawn_service_control_pipe_server() {
                         Err(err) => encode_service_ctl_response(false, err),
                     };
                     let _ = stream.write_all(&resp);
+                    let _ = stream.flush();
+                    if schedule_scm_restart {
+                        std::thread::spawn(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(400));
+                            SERVICE_RESTART_FOR_OTA.store(true, Ordering::SeqCst);
+                            SERVICE_STOP_REQUESTED.store(true, Ordering::SeqCst);
+                            notify_service_loop_wakeup();
+                        });
+                    }
                 });
             }
             SERVICE_CTL_PIPE_STARTED.store(false, Ordering::Release);
@@ -2924,14 +3766,41 @@ pub fn request_reattach_disconnected_session_to_console() -> Result<(), String> 
     Err("Windows service console reattach is only supported on Windows".to_owned())
 }
 
+#[cfg(not(target_os = "windows"))]
+pub fn is_windows_service_privilege_bridge_ready() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn request_ensure_firewall_rules_via_service() -> Result<(), String> {
+    Err("Windows service firewall repair is only supported on Windows".to_owned())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn request_sync_user_host_profile_via_service(_user_data_dir: &Path) -> Result<(), String> {
+    Err("Windows service profile sync is only supported on Windows".to_owned())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn request_clear_system_cloud_session_via_service() -> Result<(), String> {
+    Err("Windows service cloud session clear is only supported on Windows".to_owned())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn request_apply_signed_core_ota_via_service(
+    _artifact: &kuku_proto::SignedClientOtaArtifact,
+    _pkg_path: &Path,
+) -> Result<(), String> {
+    Err("Windows service signed Core OTA is only supported on Windows".to_owned())
+}
+
 #[cfg(target_os = "windows")]
-pub fn request_reattach_disconnected_session_to_console() -> Result<(), String> {
+fn send_service_ctl_raw_with_wait(payload: &[u8], wait_ms: u32) -> Result<(), String> {
     use std::io::{Read, Write};
 
-    let mut pipe = open_uac_client_named_pipe(SERVICE_CTL_PIPE_NAME, 400)
+    let mut pipe = open_uac_client_named_pipe(SERVICE_CTL_PIPE_NAME, wait_ms)
         .map_err(|err| format!("service_ctl_pipe_unavailable (win32_err={err})"))?;
-    let req = encode_service_ctl_request(SVC_OP_REATTACH_SESSION_TO_CONSOLE);
-    pipe.write_all(&req)
+    pipe.write_all(payload)
         .map_err(|e| format!("service_ctl_write_failed: {e}"))?;
     let mut hdr = [0u8; 3];
     pipe.read_exact(&mut hdr)
@@ -2946,6 +3815,48 @@ pub fn request_reattach_disconnected_session_to_console() -> Result<(), String> 
             .map_err(|e| format!("service_ctl_read_body_failed: {e}"))?;
     }
     decode_service_ctl_response(&hdr, &body)
+}
+
+#[cfg(target_os = "windows")]
+fn send_service_ctl_raw(payload: &[u8]) -> Result<(), String> {
+    send_service_ctl_raw_with_wait(payload, 400)
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_apply_signed_core_ota_via_service(
+    artifact: &kuku_proto::SignedClientOtaArtifact,
+    pkg_path: &Path,
+) -> Result<(), String> {
+    let req = WindowsServiceSignedCoreOtaRequest {
+        artifact: artifact.clone(),
+        pkg_path: pkg_path.to_string_lossy().into_owned(),
+    };
+    let payload =
+        encode_service_ctl_apply_core_ota_request(&req).map_err(|e| e.to_owned())?;
+    send_service_ctl_raw_with_wait(&payload, 1_500)
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_reattach_disconnected_session_to_console() -> Result<(), String> {
+    send_service_ctl_raw(&encode_service_ctl_request(SVC_OP_REATTACH_SESSION_TO_CONSOLE))
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_ensure_firewall_rules_via_service() -> Result<(), String> {
+    send_service_ctl_raw(&encode_service_ctl_request(SVC_OP_ENSURE_FIREWALL))
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_sync_user_host_profile_via_service(user_data_dir: &Path) -> Result<(), String> {
+    let dir_str = user_data_dir.to_string_lossy();
+    let payload = encode_service_ctl_sync_profile_request(&dir_str)
+        .map_err(|e| e.to_owned())?;
+    send_service_ctl_raw(&payload)
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_clear_system_cloud_session_via_service() -> Result<(), String> {
+    send_service_ctl_raw(&encode_service_ctl_request(SVC_OP_CLEAR_SYSTEM_CLOUD_SESSION))
 }
 
 #[cfg(target_os = "windows")]
@@ -2999,9 +3910,9 @@ fn current_process_session_id_win32() -> Option<u32> {
 }
 
 #[cfg(target_os = "windows")]
-fn is_uac_worker_pipe_available_fast(session_id: u32) -> bool {
+fn is_named_pipe_available_fast(pipe_name: &str) -> bool {
     const ERROR_SEM_TIMEOUT: u32 = 121;
-    let wide: Vec<u16> = uac_worker_pipe_name(session_id)
+    let wide: Vec<u16> = pipe_name
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -3010,6 +3921,59 @@ fn is_uac_worker_pipe_available_fast(session_id: u32) -> bool {
         return true;
     }
     unsafe { GetLastError() == ERROR_SEM_TIMEOUT }
+}
+
+#[cfg(target_os = "windows")]
+fn is_uac_worker_pipe_available_fast(session_id: u32) -> bool {
+    is_named_pipe_available_fast(&uac_worker_pipe_name(session_id))
+}
+
+#[cfg(target_os = "windows")]
+fn is_uac_control_pipe_available_fast(session_id: u32) -> bool {
+    is_named_pipe_available_fast(&uac_control_pipe_name(session_id))
+}
+
+#[cfg(target_os = "windows")]
+fn is_service_ctl_pipe_available_fast() -> bool {
+    is_named_pipe_available_fast(SERVICE_CTL_PIPE_NAME)
+}
+
+#[cfg(target_os = "windows")]
+static SVC_PRIV_BRIDGE_PROBE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static SVC_PRIV_BRIDGE_PROBE_VAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` when this non-elevated Windows process resides in a protected install root
+/// (`Program Files` / `Program Files (x86)` / `SystemRoot`) and `KuKuRemoteService` /
+/// `--uac-helper` Named Pipes are live and ready to execute privileged actions with zero UAC.
+#[cfg(target_os = "windows")]
+pub fn is_windows_service_privilege_bridge_ready() -> bool {
+    use std::sync::atomic::Ordering;
+    if kuku_remote::portable::is_portable_mode() {
+        return false;
+    }
+    let now_ms = uac_monotonic_ms().max(1);
+    let prev_ms = SVC_PRIV_BRIDGE_PROBE_MS.load(Ordering::Relaxed);
+    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) < 500 {
+        return SVC_PRIV_BRIDGE_PROBE_VAL.load(Ordering::Relaxed);
+    }
+    let in_protected_root = std::env::current_exe()
+        .ok()
+        .map(|p| normalize_win_image_path_for_match(&p.to_string_lossy()))
+        .is_some_and(|norm_exe| {
+            win_protected_install_roots().iter().any(|root| {
+                let norm_root = normalize_win_image_path_for_match(root);
+                is_path_under_win_root(&norm_exe, &norm_root)
+            })
+        });
+    let ready = in_protected_root
+        && (current_process_session_id_win32().is_some_and(is_uac_control_pipe_available_fast)
+            || is_service_ctl_pipe_available_fast());
+    SVC_PRIV_BRIDGE_PROBE_VAL.store(ready, Ordering::Relaxed);
+    SVC_PRIV_BRIDGE_PROBE_MS.store(now_ms, Ordering::Relaxed);
+    ready
 }
 
 #[cfg(target_os = "windows")]
@@ -3267,27 +4231,114 @@ impl UacDesktopInputManager {
                                 packet,
                                 reply,
                             } => {
-                                let ok = crate::desktop_host::dispatch_input_on_bound_desktop(
+                                let ok = match crate::desktop_host::dispatch_input_on_bound_desktop(
                                     &monitor,
                                     &mut input_state,
                                     &packet,
-                                )
-                                .is_ok();
+                                ) {
+                                    Ok(()) => true,
+                                    Err(err) => {
+                                        static LAST_UAC_DISPATCH_ERR_MS:
+                                            std::sync::atomic::AtomicU64 =
+                                            std::sync::atomic::AtomicU64::new(0);
+                                        let now_ms = uac_monotonic_ms().max(1);
+                                        let prev = LAST_UAC_DISPATCH_ERR_MS
+                                            .load(std::sync::atomic::Ordering::Relaxed);
+                                        if (prev == 0 || now_ms.saturating_sub(prev) >= 5_000)
+                                            && LAST_UAC_DISPATCH_ERR_MS
+                                                .compare_exchange(
+                                                    prev,
+                                                    now_ms,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                )
+                                                .is_ok()
+                                        {
+                                            kuku_proto::record_diag(
+                                                kuku_proto::DiagLevel::Warn,
+                                                "host.uac",
+                                                &format!(
+                                                    "uac-desktop-worker dispatch_input_on_bound_desktop failed: {err}"
+                                                ),
+                                            );
+                                        }
+                                        false
+                                    }
+                                };
                                 let _ = reply.send(ok);
                             }
                             UacInputJob::Combo { combo, reply } => {
-                                let res = crate::desktop_host::send_key_combo(&combo);
+                                let res =
+                                    crate::desktop_host::dispatch_key_combo_on_bound_desktop(&combo);
                                 let _ = reply.send(res);
                             }
                         }
                     }
                     crate::desktop_host::release_all_modifiers();
                 });
-            if let Ok(Some(bound_name)) =
-                bind_rx.recv_timeout(std::time::Duration::from_millis(250))
-            {
-                self.bound_desktop = bound_name;
-                self.tx = Some(tx);
+            match bind_rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                Ok(Some(bound_name)) => {
+                    static LAST_UAC_BOUND_LOG_MS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now_ms = uac_monotonic_ms().max(1);
+                    let prev_ms =
+                        LAST_UAC_BOUND_LOG_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    let desk_changed = bound_name != self.bound_desktop;
+                    if (desk_changed || prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= 5_000)
+                        && LAST_UAC_BOUND_LOG_MS
+                            .compare_exchange(
+                                prev_ms,
+                                now_ms,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Info,
+                            "host.uac",
+                            &format!(
+                                "uac-desktop-worker input thread bound: bound_desktop={bound_name} cur_desk={}",
+                                cur_desk_opt.as_deref().unwrap_or("<none>")
+                            ),
+                        );
+                    }
+                    self.bound_desktop = bound_name;
+                    self.tx = Some(tx);
+                }
+                bind_res => {
+                    static LAST_UAC_BIND_FAIL_MS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now_ms = uac_monotonic_ms().max(1);
+                    let prev = LAST_UAC_BIND_FAIL_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    if (prev == 0 || now_ms.saturating_sub(prev) >= 5_000)
+                        && LAST_UAC_BIND_FAIL_MS
+                            .compare_exchange(
+                                prev,
+                                now_ms,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        let reason = match bind_res {
+                            Ok(None) => "bind_returned_none",
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => "bind_timeout",
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                "bind_disconnected"
+                            }
+                            Ok(Some(_)) => unreachable!(),
+                        };
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "host.uac",
+                            &format!(
+                                "uac-desktop-worker input thread bind failed: reason={reason} cur_desk={}",
+                                cur_desk_opt.as_deref().unwrap_or("<none>")
+                            ),
+                        );
+                    }
+                }
             }
         }
         self.tx.as_ref()
@@ -3315,11 +4366,46 @@ impl UacDesktopInputManager {
                 self.bound_desktop.clear();
                 continue;
             }
-            match rrx.recv_timeout(std::time::Duration::from_millis(280)) {
+            let timeout_ms = crate::desktop_host::compute_win_input_dispatch_timeout_ms(&packet);
+            match rrx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
                 Ok(true) => return true,
-                Ok(false) | Err(_) => {
+                Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     self.tx = None;
                     self.bound_desktop.clear();
+                    if attempt == 1 {
+                        return false;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let prev_desk = self.bound_desktop.clone();
+                    self.tx = None;
+                    self.bound_desktop.clear();
+                    static LAST_UAC_DISPATCH_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now_ms = uac_monotonic_ms().max(1);
+                    let prev =
+                        LAST_UAC_DISPATCH_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    if (prev == 0 || now_ms.saturating_sub(prev) >= 5_000)
+                        && LAST_UAC_DISPATCH_TIMEOUT_MS
+                            .compare_exchange(
+                                prev,
+                                now_ms,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "host.uac",
+                            &format!(
+                                "uac-desktop-worker dispatch timeout: bound_desktop={prev_desk} timeout_ms={timeout_ms} attempt={attempt}"
+                            ),
+                        );
+                    }
+                    if matches!(packet, kuku_proto::KrpInputPacket::TextCommit(_)) {
+                        return false;
+                    }
                     if attempt == 1 {
                         return false;
                     }
@@ -3633,6 +4719,7 @@ pub fn run_windows_uac_helper() {
 fn serve_uac_bridge_stream<S: std::io::Read + std::io::Write>(
     stream: &mut S,
     caller_elevated: bool,
+    verified_pipe: bool,
     cap_ref: &std::sync::Arc<std::sync::Mutex<UacDesktopCaptureManager>>,
     inp_ref: &std::sync::Arc<std::sync::Mutex<UacDesktopInputManager>>,
 ) {
@@ -3646,6 +4733,9 @@ fn serve_uac_bridge_stream<S: std::io::Read + std::io::Write>(
         }
         payload.resize(plen, 0);
         if plen > 0 && stream.read_exact(&mut payload).is_err() {
+            if op == UAC_OP_DESKTOP_UNLOCK {
+                kuku_remote::zeroize_bytes(&mut payload);
+            }
             break;
         }
         match op {
@@ -3727,22 +4817,43 @@ fn serve_uac_bridge_stream<S: std::io::Read + std::io::Write>(
                     break;
                 }
             }
+            UAC_OP_DESKTOP_UNLOCK if verified_pipe => {
+                let ok = plen <= 1024
+                    && std::str::from_utf8(&payload).is_ok_and(|s| {
+                        !s.chars().any(char::is_control)
+                            && crate::desktop_host::platform::unlock_password_field(
+                                (!s.is_empty()).then_some(s),
+                            )
+                    });
+                kuku_remote::zeroize_bytes(&mut payload);
+                let _ = stream.write_all(&[u8::from(ok)]);
+                break;
+            }
             UAC_OP_VDD_PROVISION => {
-                let res = if !caller_elevated {
-                    Err("uac_vdd_provision_requires_elevated_caller".to_owned())
-                } else {
-                    serde_json::from_slice::<UacVddProvisionReqPayload>(&payload)
-                        .map_err(|e| format!("invalid vdd payload: {e}"))
-                        .and_then(|req| {
+                let res = serde_json::from_slice::<UacVddProvisionReqPayload>(&payload)
+                    .map_err(|e| format!("invalid vdd payload: {e}"))
+                    .and_then(|req| {
+                        let trimmed = req.extracted_dir.trim();
+                        if caller_elevated || trimmed.is_empty() {
                             crate::win_vdd::handle_elevated_vdd_cli_provision(
-                                &req.extracted_dir,
+                                trimmed,
                                 req.width,
                                 req.height,
                                 req.refresh_rate,
                                 req.desired_count,
                             )
-                        })
-                };
+                        } else {
+                            // Standard-user callers inside `Program Files` never supply untrusted
+                            // driver directories; SYSTEM re-extracts strictly from the pinned
+                            // SHA-256 archive embedded in the trusted service binary.
+                            crate::win_vdd::handle_service_bundled_vdd_provision(
+                                req.width,
+                                req.height,
+                                req.refresh_rate,
+                                req.desired_count,
+                            )
+                        }
+                    });
                 let (tag, msg) = match res {
                     Ok(()) => (0x01u8, String::new()),
                     Err(e) => (0x00u8, e),
@@ -3819,16 +4930,8 @@ pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
         desktop: sanitize_desktop_arg(desktop_name),
     };
     let ep_path = uac_bridge_endpoint_path();
-    let tmp_path = ep_path.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec(&ep) {
-        if fs::write(&tmp_path, &bytes).is_ok() {
-            if fs::rename(&tmp_path, &ep_path).is_err() {
-                let _ = fs::write(&ep_path, &bytes);
-                let _ = fs::remove_file(&tmp_path);
-            }
-        } else {
-            let _ = fs::write(&ep_path, &bytes);
-        }
+        let _ = kuku_remote::atomic_write_bytes(&ep_path, &bytes);
     }
 
     let cap_mgr = Arc::new(Mutex::new(UacDesktopCaptureManager::new()));
@@ -3885,6 +4988,7 @@ pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
                         serve_uac_bridge_stream(
                             &mut pipe_stream,
                             verified.elevated,
+                            true,
                             &c_ref,
                             &i_ref,
                         );
@@ -3927,7 +5031,7 @@ pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
                 return;
             }
             // Reading `SystemHost\uac_bridge_endpoint.json` proves SYSTEM/Administrators ACL access.
-            serve_uac_bridge_stream(&mut stream, true, &cap_ref, &inp_ref);
+            serve_uac_bridge_stream(&mut stream, true, false, &cap_ref, &inp_ref);
         });
     }
 }
@@ -3936,6 +5040,16 @@ pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
 enum UacBridgeStream {
     Tcp(std::net::TcpStream),
     Pipe(std::fs::File),
+}
+
+#[cfg(target_os = "windows")]
+impl UacBridgeStream {
+    fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(timeout),
+            Self::Pipe(_) => Ok(()),
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -4002,12 +5116,7 @@ fn send_uac_helper_control_op(active: Option<bool>) {
 }
 
 #[cfg(target_os = "windows")]
-static WIN_UAC_SESSION_ACTIVE_LOCAL: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(target_os = "windows")]
 pub fn notify_uac_helper_active_session(active: bool) {
-    WIN_UAC_SESSION_ACTIVE_LOCAL.store(active, std::sync::atomic::Ordering::Release);
     if kuku_remote::portable::is_portable_mode() {
         return;
     }
@@ -4019,7 +5128,7 @@ pub fn notify_uac_helper_active_session(active: bool) {
 }
 
 #[cfg(target_os = "windows")]
-fn notify_uac_helper_active_session_if_needed(active: bool) {
+pub(crate) fn notify_uac_helper_active_session_if_needed(active: bool) {
     use std::sync::atomic::Ordering;
     if kuku_remote::portable::is_portable_mode() {
         return;
@@ -4066,7 +5175,7 @@ fn uac_monotonic_ms() -> u64 {
 pub fn is_uac_bridge_available_fast() -> bool {
     use std::sync::atomic::Ordering;
     if let Some(lk) = UAC_CAPTURE_CLIENT_CONN.get()
-        && let Ok(g) = lk.lock()
+        && let Ok(g) = lk.try_lock()
         && g.is_some()
     {
         return true;
@@ -4077,45 +5186,66 @@ pub fn is_uac_bridge_available_fast() -> bool {
         return UAC_AVAIL_PROBE_VAL.load(Ordering::Relaxed);
     }
     let avail = load_uac_bridge_endpoint().is_some()
-        || current_process_session_id_win32().is_some_and(is_uac_worker_pipe_available_fast);
+        || current_process_session_id_win32().is_some_and(|sid| {
+            is_uac_worker_pipe_available_fast(sid) || is_uac_control_pipe_available_fast(sid)
+        });
     UAC_AVAIL_PROBE_VAL.store(avail, Ordering::Relaxed);
     UAC_AVAIL_PROBE_MS.store(now_ms, Ordering::Relaxed);
     avail
 }
 
 #[cfg(target_os = "windows")]
-fn open_uac_bridge_stream(read_timeout_ms: u64) -> Option<UacBridgeStream> {
+fn try_connect_uac_bridge_stream_once(
+    sid: u32,
+    read_timeout_ms: u64,
+    connect_timeout_ms: u64,
+) -> Result<UacBridgeStream, u32> {
     use std::io::Write;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-    const ERROR_FILE_NOT_FOUND: u32 = 2;
 
     if let Some((port, token, _)) = load_uac_bridge_endpoint() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         if let Ok(mut stream) =
-            TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80))
+            TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(connect_timeout_ms))
         {
             let _ = stream.set_nodelay(true);
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(read_timeout_ms)));
-            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(80)));
+            let _ =
+                stream.set_write_timeout(Some(std::time::Duration::from_millis(connect_timeout_ms)));
             if stream.write_all(&token).is_ok() {
-                return Some(UacBridgeStream::Tcp(stream));
+                return Ok(UacBridgeStream::Tcp(stream));
             }
         }
     }
 
+    open_uac_client_named_pipe(&uac_worker_pipe_name(sid), connect_timeout_ms as u32)
+        .map(UacBridgeStream::Pipe)
+}
+
+#[cfg(target_os = "windows")]
+fn open_uac_bridge_stream(read_timeout_ms: u64) -> Option<UacBridgeStream> {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+
     let sid = current_process_session_id_win32()?;
-    match open_uac_client_named_pipe(&uac_worker_pipe_name(sid), 80) {
-        Ok(pipe) => Some(UacBridgeStream::Pipe(pipe)),
-        Err(err) => {
-            if err == ERROR_FILE_NOT_FOUND
-                && WIN_UAC_SESSION_ACTIVE_LOCAL.load(std::sync::atomic::Ordering::Acquire)
+    match try_connect_uac_bridge_stream_once(sid, read_timeout_ms, 80) {
+        Ok(stream) => Some(stream),
+        Err(ERROR_FILE_NOT_FOUND) => {
+            // Only wake/retry for standby `--uac-desktop-worker` when `--uac-helper` control pipe
+            // is reachable; trigger wake asynchronously so we never block on pipe read under mutex.
+            if kuku_remote::portable::is_portable_mode() || !is_uac_control_pipe_available_fast(sid)
             {
-                let _ = std::thread::Builder::new()
-                    .name("kuku-uac-wake".into())
-                    .spawn(|| notify_uac_helper_active_session_if_needed(true));
+                return None;
+            }
+            notify_uac_helper_active_session(true);
+            for _ in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                if let Ok(stream) = try_connect_uac_bridge_stream_once(sid, read_timeout_ms, 30) {
+                    return Some(stream);
+                }
             }
             None
         }
+        Err(_) => None,
     }
 }
 
@@ -4123,6 +5253,19 @@ fn open_uac_bridge_stream(read_timeout_ms: u64) -> Option<UacBridgeStream> {
 fn with_uac_bridge_stream<T, F>(
     slot_cell: &'static std::sync::OnceLock<std::sync::Mutex<Option<UacClientSlot>>>,
     read_timeout_ms: u64,
+    op_fn: F,
+) -> Option<T>
+where
+    F: FnMut(&mut UacBridgeStream) -> std::io::Result<T>,
+{
+    with_uac_bridge_stream_opts(slot_cell, read_timeout_ms, true, op_fn)
+}
+
+#[cfg(target_os = "windows")]
+fn with_uac_bridge_stream_opts<T, F>(
+    slot_cell: &'static std::sync::OnceLock<std::sync::Mutex<Option<UacClientSlot>>>,
+    read_timeout_ms: u64,
+    retry_on_timeout: bool,
     mut op_fn: F,
 ) -> Option<T>
 where
@@ -4136,35 +5279,48 @@ where
 
     // Fast path: reuse live authenticated socket/pipe with 0 disk I/O!
     if let Some(slot) = guard.as_mut() {
+        let _ = slot
+            .stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(read_timeout_ms)));
         match op_fn(&mut slot.stream) {
             Ok(val) => return Some(val),
-            Err(_) => {
+            Err(err) => {
                 *guard = None;
+                if !retry_on_timeout
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    )
+                {
+                    return None;
+                }
                 had_stale_cached_conn = true;
             }
         }
     }
 
-    // Bounded negative-cache backoff (80ms) so VBlank & Input threads NEVER stall when
-    // `--uac-desktop-worker` is absent, while bypassing backoff when rolling over from a
-    // freshly recycled worker channel.
+    // Bounded negative-cache backoff (1000ms) so VBlank & Input threads NEVER stall when
+    // `--uac-desktop-worker` is absent or crashing, while bypassing backoff when rolling over
+    // from a freshly recycled worker channel.
     let now_ms = uac_monotonic_ms().max(1);
     if !had_stale_cached_conn {
         let last_fail = UAC_LAST_CONNECT_FAIL_MS.load(Ordering::Relaxed);
-        if last_fail > 0 && now_ms.saturating_sub(last_fail) < 80 {
+        if last_fail > 0 && now_ms.saturating_sub(last_fail) < 1_000 {
             return None;
         }
     }
 
     let Some(mut stream) = open_uac_bridge_stream(read_timeout_ms) else {
-        UAC_LAST_CONNECT_FAIL_MS.store(now_ms, Ordering::Relaxed);
+        let fail_ms = uac_monotonic_ms().max(1);
+        UAC_LAST_CONNECT_FAIL_MS.store(fail_ms, Ordering::Relaxed);
         UAC_AVAIL_PROBE_VAL.store(false, Ordering::Relaxed);
-        UAC_AVAIL_PROBE_MS.store(now_ms, Ordering::Relaxed);
+        UAC_AVAIL_PROBE_MS.store(fail_ms, Ordering::Relaxed);
         return None;
     };
+    let ok_ms = uac_monotonic_ms().max(1);
     UAC_LAST_CONNECT_FAIL_MS.store(0, Ordering::Relaxed);
     UAC_AVAIL_PROBE_VAL.store(true, Ordering::Relaxed);
-    UAC_AVAIL_PROBE_MS.store(now_ms, Ordering::Relaxed);
+    UAC_AVAIL_PROBE_MS.store(ok_ms, Ordering::Relaxed);
 
     match op_fn(&mut stream) {
         Ok(val) => {
@@ -4243,7 +5399,14 @@ pub fn uac_bridge_dispatch_input(
     req_hdr[1..5].copy_from_slice(&(total_len as u32).to_le_bytes());
     let mlen_le = (mon_bytes.len() as u32).to_le_bytes();
 
-    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, 350, |stream| {
+    let is_text_commit = matches!(packet, kuku_proto::KrpInputPacket::TextCommit(_));
+    let timeout_ms = if is_text_commit {
+        crate::desktop_host::compute_win_input_dispatch_timeout_ms(packet).saturating_add(300)
+    } else {
+        350
+    };
+
+    with_uac_bridge_stream_opts(&UAC_INPUT_CLIENT_CONN, timeout_ms, !is_text_commit, |stream| {
         stream.write_all(&req_hdr)?;
         stream.write_all(&mlen_le)?;
         stream.write_all(&mon_bytes)?;
@@ -4253,6 +5416,73 @@ pub fn uac_bridge_dispatch_input(
         Ok(ack[0] == 0x01)
     })
     .unwrap_or(false)
+}
+
+/// Unlock is restricted to a fresh verified worker pipe (or in-process when running as the
+/// elevated `--loginwindow-agent` on `winsta0\Winlogon`). The ordinary input connection
+/// may reconnect and replay a request, which is never appropriate for a password.
+#[cfg(target_os = "windows")]
+pub(crate) fn try_desktop_unlock(password: Option<&str>) -> Option<bool> {
+    use std::io::{Read, Write};
+    use std::os::windows::io::AsRawHandle;
+
+    if password.is_some_and(|p| p.len() > 1024) {
+        return Some(false);
+    }
+    if std::env::args().any(|a| a == "--loginwindow-agent") {
+        return Some(crate::desktop_host::platform::unlock_password_field(
+            password,
+        ));
+    }
+
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    let sid = current_process_session_id_win32()?;
+    let pipe_name = uac_worker_pipe_name(sid);
+    let mut pipe = match open_uac_client_named_pipe(&pipe_name, 120) {
+        Ok(p) => p,
+        Err(ERROR_FILE_NOT_FOUND)
+            if !kuku_remote::portable::is_portable_mode()
+                && is_uac_control_pipe_available_fast(sid) =>
+        {
+            notify_uac_helper_active_session(true);
+            let mut opened = None;
+            for _ in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                if let Ok(p) = open_uac_client_named_pipe(&pipe_name, 80) {
+                    opened = Some(p);
+                    break;
+                }
+            }
+            opened?
+        }
+        Err(_) => return None,
+    };
+    let mut pid = 0;
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 || pid == 0 {
+        return None;
+    }
+    let worker = inspect_pipe_process_win32(pid).ok()?;
+    let exe = std::env::current_exe().ok()?;
+    let roots = win_protected_install_roots();
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    if !is_uac_pipe_caller_authorized(
+        &worker.exe_path,
+        &exe.to_string_lossy(),
+        worker.sid,
+        sid,
+        worker.elevated,
+        &root_refs,
+    ) {
+        return None;
+    }
+    let data = password.unwrap_or_default().as_bytes();
+    let mut hdr = [UAC_OP_DESKTOP_UNLOCK, 0, 0, 0, 0];
+    hdr[1..].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    pipe.write_all(&hdr).ok()?;
+    pipe.write_all(data).ok()?;
+    let mut result = [0];
+    pipe.read_exact(&mut result).ok()?;
+    Some(result[0] == 1)
 }
 
 #[cfg(target_os = "windows")]
@@ -4298,9 +5528,7 @@ pub fn uac_bridge_provision_vdd(
     desired_count: u32,
 ) -> Option<Result<(), String>> {
     use std::io::{Read, Write};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 
-    let (port, token, _) = load_uac_bridge_endpoint()?;
     let payload = serde_json::to_vec(&UacVddProvisionReqPayload {
         extracted_dir: extracted_dir.to_owned(),
         width,
@@ -4310,29 +5538,27 @@ pub fn uac_bridge_provision_vdd(
     })
     .ok()?;
 
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let mut stream = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).ok()?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(95)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-
+    let mut stream = open_uac_bridge_stream(30_000)?;
     let mut req_hdr = [0u8; 5];
     req_hdr[0] = UAC_OP_VDD_PROVISION;
     req_hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
 
-    stream.write_all(&token).ok()?;
     stream.write_all(&req_hdr).ok()?;
     stream.write_all(&payload).ok()?;
 
     let mut rhdr = [0u8; 5];
-    stream.read_exact(&mut rhdr).ok()?;
+    if let Err(e) = stream.read_exact(&mut rhdr) {
+        return Some(Err(format!("VIRTUAL_DISPLAY_BRIDGE_TIMEOUT: {e}")));
+    }
     let mlen = u32::from_le_bytes([rhdr[1], rhdr[2], rhdr[3], rhdr[4]]) as usize;
     if mlen > 16_384 {
-        return None;
+        return Some(Err("VIRTUAL_DISPLAY_BRIDGE_PROTOCOL_ERROR".into()));
     }
     let mut msg = vec![0u8; mlen];
-    if mlen > 0 {
-        stream.read_exact(&mut msg).ok()?;
+    if mlen > 0
+        && let Err(e) = stream.read_exact(&mut msg)
+    {
+        return Some(Err(format!("VIRTUAL_DISPLAY_BRIDGE_TIMEOUT: {e}")));
     }
     if rhdr[0] == 0x01 {
         Some(Ok(()))
@@ -4419,19 +5645,8 @@ fn spawn_privacy_bridge_server(console_sid: u32) {
         session_id: console_sid,
     };
     let ep_path = privacy_bridge_endpoint_path();
-    if let Some(parent) = ep_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp_path = ep_path.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec(&ep) {
-        if fs::write(&tmp_path, &bytes).is_ok() {
-            if fs::rename(&tmp_path, &ep_path).is_err() {
-                let _ = fs::write(&ep_path, &bytes);
-                let _ = fs::remove_file(&tmp_path);
-            }
-        } else {
-            let _ = fs::write(&ep_path, &bytes);
-        }
+        let _ = kuku_remote::atomic_write_bytes(&ep_path, &bytes);
     }
 
     let _ = std::thread::Builder::new()
@@ -4586,6 +5801,11 @@ pub fn is_uac_privacy_blackout_active() -> Option<bool> {
     let mut reply = [0u8; 1];
     stream.read_exact(&mut reply).ok()?;
     Some(reply[0] != 0)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn should_overwrite_yield_flag_with_stop(existing_content: Option<&str>) -> bool {
+    existing_content.is_none_or(|s| s.trim() != "service_shutdown")
 }
 
 #[cfg(test)]
@@ -4865,5 +6085,386 @@ mod tests {
             select_prelogin_worker_desktop_order(true),
             ["default", "Winlogon"]
         );
+    }
+
+    #[test]
+    fn uac_pipe_auth_allows_ota_old_sibling_and_rejects_untrusted_names() {
+        let roots = [r"C:\Program Files", r"C:\Program Files (x86)", r"C:\Windows"];
+        let cur = r"C:\Program Files\KuKu Remote\kuku-remote-app.exe";
+        let old = r"C:\Program Files\KuKu Remote\kuku-remote-app.old.exe";
+        let old_ts = r"C:\Program Files\KuKu Remote\kuku-remote-app.old.1797000000.exe";
+        let evil = r"C:\Program Files\KuKu Remote\evil.exe";
+        let bad_old = r"C:\Program Files\KuKu Remote\kuku-remote-app.old.foo.exe";
+        let other_dir = r"C:\Program Files\Other\kuku-remote-app.old.exe";
+        let desktop_cur = r"C:\Users\alice\Desktop\kuku-remote-app.exe";
+        let desktop_old = r"C:\Users\alice\Desktop\kuku-remote-app.old.exe";
+
+        assert!(is_same_exe_or_ota_old_sibling(
+            &normalize_win_image_path_for_match(cur),
+            &normalize_win_image_path_for_match(old),
+        ));
+        assert!(is_same_exe_or_ota_old_sibling(
+            &normalize_win_image_path_for_match(cur),
+            &normalize_win_image_path_for_match(old_ts),
+        ));
+        assert!(!is_same_exe_or_ota_old_sibling(
+            &normalize_win_image_path_for_match(cur),
+            &normalize_win_image_path_for_match(evil),
+        ));
+        assert!(!is_same_exe_or_ota_old_sibling(
+            &normalize_win_image_path_for_match(cur),
+            &normalize_win_image_path_for_match(bad_old),
+        ));
+        assert!(!is_same_exe_or_ota_old_sibling(
+            &normalize_win_image_path_for_match(cur),
+            &normalize_win_image_path_for_match(other_dir),
+        ));
+
+        assert!(is_uac_pipe_caller_authorized(cur, old, 1, 1, false, &roots));
+        assert!(is_uac_pipe_caller_authorized(cur, old_ts, 1, 1, false, &roots));
+        assert!(!is_uac_pipe_caller_authorized(evil, old, 1, 1, true, &roots));
+        assert!(!is_uac_pipe_caller_authorized(bad_old, cur, 1, 1, true, &roots));
+        assert!(!is_uac_pipe_caller_authorized(other_dir, cur, 1, 1, true, &roots));
+        assert!(!is_uac_pipe_caller_authorized(desktop_cur, desktop_old, 1, 1, false, &roots));
+    }
+
+    #[test]
+    fn service_ctl_sync_profile_path_validation_and_framing() {
+        assert!(is_safe_service_sync_user_data_dir(
+            r"C:\Users\alice\AppData\Roaming\KuKuRemote"
+        ));
+        assert!(is_safe_service_sync_user_data_dir(
+            r"C:\Users\bob\AppData\Local\com.kukuvm.remote"
+        ));
+        assert!(!is_safe_service_sync_user_data_dir(
+            r"C:\Users\alice\Desktop\evil"
+        ));
+        assert!(!is_safe_service_sync_user_data_dir(
+            r"C:\Users\alice\AppData\Roaming\..\Desktop\KuKuRemote"
+        ));
+        assert!(!is_safe_service_sync_user_data_dir(
+            r"\\server\share\AppData\KuKuRemote"
+        ));
+        assert!(!is_safe_service_sync_user_data_dir(""));
+
+        let pkt = encode_service_ctl_sync_profile_request(
+            r"C:\Users\alice\AppData\Roaming\KuKuRemote",
+        )
+        .expect("encode sync req");
+        assert_eq!(
+            decode_service_ctl_request(&pkt[0..5].try_into().unwrap()),
+            Ok(SVC_OP_SYNC_USER_HOST_PROFILE)
+        );
+        let len = u16::from_le_bytes([pkt[5], pkt[6]]) as usize;
+        assert_eq!(
+            std::str::from_utf8(&pkt[7..7 + len]).unwrap(),
+            r"C:\Users\alice\AppData\Roaming\KuKuRemote"
+        );
+        assert_eq!(
+            decode_service_ctl_request(&encode_service_ctl_request(SVC_OP_ENSURE_FIREWALL)),
+            Ok(SVC_OP_ENSURE_FIREWALL)
+        );
+        assert_eq!(
+            decode_service_ctl_request(&encode_service_ctl_request(
+                SVC_OP_CLEAR_SYSTEM_CLOUD_SESSION
+            )),
+            Ok(SVC_OP_CLEAR_SYSTEM_CLOUD_SESSION)
+        );
+    }
+
+    #[test]
+    fn yield_flag_stop_preserves_service_shutdown_marker() {
+        assert!(!should_overwrite_yield_flag_with_stop(Some("service_shutdown")));
+        assert!(!should_overwrite_yield_flag_with_stop(Some("service_shutdown\n")));
+        assert!(should_overwrite_yield_flag_with_stop(Some("service_stop")));
+        assert!(should_overwrite_yield_flag_with_stop(Some("user_logged_in")));
+        assert!(should_overwrite_yield_flag_with_stop(Some("")));
+        assert!(should_overwrite_yield_flag_with_stop(None));
+    }
+
+    fn make_signed_test_core_ota(
+        secret_bytes: [u8; 32],
+        kind: kuku_proto::OtaArtifactKind,
+        platform: &str,
+        version: &str,
+        url: &str,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> (kuku_proto::SignedClientOtaArtifact, String) {
+        let mut secret_hex = String::with_capacity(64);
+        for b in secret_bytes {
+            secret_hex.push_str(&format!("{b:02x}"));
+        }
+        let signing = ed25519_dalek::SigningKey::from_bytes(&secret_bytes);
+        let mut pub_hex = String::with_capacity(64);
+        for b in signing.verifying_key().to_bytes() {
+            pub_hex.push_str(&format!("{b:02x}"));
+        }
+        let mut art = kuku_proto::SignedClientOtaArtifact {
+            id: "ota-test-1".to_owned(),
+            product: "kuku-remote".to_owned(),
+            kind,
+            platform: platform.to_owned(),
+            channel: "stable".to_owned(),
+            version: version.to_owned(),
+            baseline_semver: "0.1.9".to_owned(),
+            required_ipc_abi: 19,
+            min_native_version: String::new(),
+            download_url: url.to_owned(),
+            mirror_urls: Vec::new(),
+            sha256_hex: "a".repeat(64),
+            file_size_bytes: 1_024 * 1024,
+            enabled: true,
+            allow_rollback: true,
+            issued_at_ms,
+            expires_at_ms,
+            signature_hex: String::new(),
+        };
+        art.sign_with_secret_hex(&secret_hex)
+            .expect("sign test core ota");
+        (art, pub_hex)
+    }
+
+    #[test]
+    fn service_ctl_apply_core_ota_request_roundtrip_and_size_bounds() {
+        let (art, _pub_hex) = make_signed_test_core_ota(
+            [7u8; 32],
+            kuku_proto::OtaArtifactKind::CorePatch,
+            "win-x64",
+            "0.1.9.035",
+            "https://downloads.kukuvm.com/core-patch-win-x64-0.1.9.035.pkg",
+            1_000,
+            60_000,
+        );
+        let req = WindowsServiceSignedCoreOtaRequest {
+            artifact: art,
+            pkg_path: r"C:\Users\zhang\AppData\Roaming\KuKuRemote\updates\core-patch-win-x64-0.1.9.035.pkg".to_owned(),
+        };
+        let pkt = encode_service_ctl_apply_core_ota_request(&req).expect("encode core ota req");
+        assert_eq!(
+            decode_service_ctl_request(&pkt[0..5].try_into().unwrap()),
+            Ok(SVC_OP_APPLY_SIGNED_CORE_OTA)
+        );
+        let body_len = u32::from_le_bytes(pkt[5..9].try_into().unwrap()) as usize;
+        assert_eq!(body_len, pkt.len() - 9);
+        let decoded = decode_service_ctl_apply_core_ota_request(&pkt[9..]).expect("decode");
+        assert_eq!(decoded.artifact.version, "0.1.9.035");
+        assert_eq!(decoded.pkg_path, req.pkg_path);
+
+        assert!(decode_service_ctl_apply_core_ota_request(&[]).is_err());
+        let oversized = vec![b'x'; MAX_SERVICE_CTL_CORE_OTA_REQ_BYTES + 1];
+        assert!(decode_service_ctl_apply_core_ota_request(&oversized).is_err());
+    }
+
+    #[test]
+    fn service_ota_pkg_path_validation_enforces_appdata_updates_pkg() {
+        assert!(is_safe_service_ota_pkg_path(
+            r"C:\Users\zhang\AppData\Roaming\KuKuRemote\updates\core-patch-win-x64-0.1.9.035.pkg"
+        ));
+        assert!(is_safe_service_ota_pkg_path(
+            r"D:\Users\alice\AppData\Local\com.kukuvm.remote\updates\core-patch-win-x64-lite-0.1.9.035.pkg"
+        ));
+        assert!(!is_safe_service_ota_pkg_path(
+            r"\\server\share\AppData\KuKuRemote\updates\patch.pkg"
+        ));
+        assert!(!is_safe_service_ota_pkg_path(
+            r"C:\Users\zhang\AppData\Roaming\KuKuRemote\updates\..\evil.pkg"
+        ));
+        assert!(!is_safe_service_ota_pkg_path(
+            r"C:\Users\zhang\AppData\Roaming\KuKuRemote\updates\patch.staging.exe"
+        ));
+        assert!(!is_safe_service_ota_pkg_path(r"C:\Temp\patch.pkg"));
+        assert!(!is_safe_service_ota_pkg_path(
+            r"C:\Program Files\KuKu Remote\updates\patch.pkg"
+        ));
+        assert!(!is_safe_service_ota_pkg_path(
+            "C:\\Users\\zhang\\AppData\\Roaming\\KuKuRemote\\updates\\patch.pkg\0"
+        ));
+    }
+
+    #[test]
+    fn service_signed_core_ota_validator_enforces_ed25519_anti_downgrade_and_platform() {
+        let seed = [42u8; 32];
+        let (valid, pub_hex) = make_signed_test_core_ota(
+            seed,
+            kuku_proto::OtaArtifactKind::CorePatch,
+            "win-x64",
+            "v0.1.9.035",
+            "https://downloads.kukuvm.com/core-patch-win-x64-0.1.9.035.pkg",
+            1_000,
+            60_000,
+        );
+        assert_eq!(
+            validate_signed_core_ota_for_service(&valid, "win-x64", "0.1.9.034", &pub_hex, 20_000),
+            Ok("0.1.9.035".to_owned())
+        );
+
+        // Tampered signature / wrong pubkey rejected
+        let mut tampered = valid.clone();
+        tampered.version = "0.1.9.099".to_owned();
+        assert!(
+            validate_signed_core_ota_for_service(&tampered, "win-x64", "0.1.9.034", &pub_hex, 20_000)
+                .is_err()
+        );
+        let (_, wrong_pub) = make_signed_test_core_ota(
+            [9u8; 32],
+            kuku_proto::OtaArtifactKind::CorePatch,
+            "win-x64",
+            "0.1.9.035",
+            "https://downloads.kukuvm.com/core-patch-win-x64-0.1.9.035.pkg",
+            1_000,
+            60_000,
+        );
+        assert!(
+            validate_signed_core_ota_for_service(&valid, "win-x64", "0.1.9.034", &wrong_pub, 20_000)
+                .is_err()
+        );
+
+        // Same-version and downgrade rejected
+        assert!(
+            validate_signed_core_ota_for_service(&valid, "win-x64", "0.1.9.035", &pub_hex, 20_000)
+                .unwrap_err()
+                .starts_with("ota_downgrade_blocked")
+        );
+        assert!(
+            validate_signed_core_ota_for_service(&valid, "win-x64", "0.1.9.040", &pub_hex, 20_000)
+                .unwrap_err()
+                .starts_with("ota_downgrade_blocked")
+        );
+
+        // Wrong kind, platform, product, expired TTL, and loopback HTTP rejected
+        let (ui_art, ui_pub) = make_signed_test_core_ota(
+            seed,
+            kuku_proto::OtaArtifactKind::UiBundle,
+            "win-x64",
+            "0.1.9.035",
+            "https://downloads.kukuvm.com/ui.tar.gz",
+            1_000,
+            60_000,
+        );
+        assert!(
+            validate_signed_core_ota_for_service(&ui_art, "win-x64", "0.1.9.034", &ui_pub, 20_000)
+                .unwrap_err()
+                .starts_with("ota_kind_rejected")
+        );
+        assert!(
+            validate_signed_core_ota_for_service(&valid, "darwin-arm64", "0.1.9.034", &pub_hex, 20_000)
+                .unwrap_err()
+                .starts_with("ota_platform_mismatch")
+        );
+        let mut wrong_prod = valid.clone();
+        wrong_prod.product = "kukuvm".to_owned();
+        assert!(
+            validate_signed_core_ota_for_service(&wrong_prod, "win-x64", "0.1.9.034", &pub_hex, 20_000)
+                .unwrap_err()
+                .starts_with("ota_product_rejected")
+        );
+        assert!(
+            validate_signed_core_ota_for_service(&valid, "win-x64", "0.1.9.034", &pub_hex, 90_000)
+                .is_err()
+        );
+        let (http_art, http_pub) = make_signed_test_core_ota(
+            seed,
+            kuku_proto::OtaArtifactKind::CorePatch,
+            "win-x64",
+            "0.1.9.035",
+            "http://127.0.0.1:8080/core.pkg",
+            1_000,
+            60_000,
+        );
+        assert!(
+            validate_signed_core_ota_for_service(&http_art, "win-x64", "0.1.9.034", &http_pub, 20_000)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn service_core_ota_uac_fallback_blocks_security_errors_and_allows_legacy_unavailable() {
+        assert!(should_fallback_to_uac_after_service_core_ota_error(
+            "service_ctl_pipe_unavailable (win32_err=2)"
+        ));
+        assert!(should_fallback_to_uac_after_service_core_ota_error("unsupported_op_5"));
+        assert!(should_fallback_to_uac_after_service_core_ota_error(
+            "service_exe_not_protected"
+        ));
+        assert!(should_fallback_to_uac_after_service_core_ota_error(
+            "service_ctl_caller_unauthorized"
+        ));
+
+        for sec_err in [
+            "invalid client ota ed25519 signature: Verification equation was not satisfied",
+            "ota_downgrade_blocked: current=0.1.9.035 target=0.1.9.034",
+            "ota_sha256_mismatch",
+            "ota_size_mismatch: expected=100 actual=101",
+            "ota_reparse_point_rejected",
+            "ota_kind_rejected: UiBundle",
+            "ota_product_rejected: other",
+            "ota_platform_mismatch: expected win-x64, got darwin-arm64",
+            "ota_pkg_path_rejected",
+            "ota_mz_header_invalid",
+            "ota_decompress_failed",
+        ] {
+            assert!(
+                !should_fallback_to_uac_after_service_core_ota_error(sec_err),
+                "must NOT fall back to UAC on security/integrity error: {sec_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_pe64_header_validation_accepts_x64_and_rejects_corrupt_or_wrong_arch() {
+        let mut pe = vec![0u8; 256];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        assert!(verify_windows_pe64_header(&pe).is_ok());
+
+        // Truncated / non-MZ / invalid e_lfanew / bad PE signature
+        assert!(verify_windows_pe64_header(&pe[..16]).is_err());
+        let mut bad_mz = pe.clone();
+        bad_mz[0] = b'X';
+        assert!(verify_windows_pe64_header(&bad_mz).is_err());
+
+        let mut bad_off = pe.clone();
+        bad_off[60..64].copy_from_slice(&0x10u32.to_le_bytes());
+        assert!(verify_windows_pe64_header(&bad_off).is_err());
+
+        let mut oob_off = pe.clone();
+        oob_off[60..64].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert!(verify_windows_pe64_header(&oob_off).is_err());
+
+        let mut bad_pe = pe.clone();
+        bad_pe[0x80..0x84].copy_from_slice(b"NE\0\0");
+        assert!(verify_windows_pe64_header(&bad_pe).is_err());
+
+        // Wrong architectures (x86 0x014c, ARM64 0xaa64)
+        let mut x86 = pe.clone();
+        x86[0x84..0x86].copy_from_slice(&0x014cu16.to_le_bytes());
+        assert!(verify_windows_pe64_header(&x86).is_err());
+
+        let mut arm64 = pe;
+        arm64[0x84..0x86].copy_from_slice(&0xaa64u16.to_le_bytes());
+        assert!(verify_windows_pe64_header(&arm64).is_err());
+    }
+
+    #[test]
+    fn copy_host_profile_files_never_copies_plugins_subdir() {
+        let base = std::env::temp_dir().join(format!(
+            "kuku-win-svc-plugin-iso-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let _ = fs::create_dir_all(src.join("plugins/packages/evil@1.0.0"));
+        let _ = fs::write(src.join("plugins/plugins-state.json"), b"{}");
+        let _ = fs::write(src.join("plugins/packages/evil@1.0.0/payload.js"), b"bad");
+        let _ = fs::write(src.join("host_security.json"), b"{\"ok\":true}");
+
+        copy_host_profile_files(&src, &dst);
+
+        assert!(dst.join("host_security.json").is_file());
+        assert!(!dst.join("plugins").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -8,11 +8,13 @@ use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 #[cfg(target_os = "linux")]
 use std::ptr;
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(any(target_os = "linux", test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::{Mutex, OnceLock, mpsc};
 #[cfg(target_os = "linux")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use super::drm_uapi::{DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR};
@@ -944,6 +946,7 @@ impl EglContextState {
                 .to_string_lossy()
                 .into_owned()
         };
+        set_last_egl_vendor(&vendor);
 
         let (program, attr_pos, attr_uv, u_keep_alpha, u_uv_rect) =
             Self::compile_quad_program(lib)?;
@@ -1326,6 +1329,8 @@ void main() {
         }
         attrs.push(EGL_NONE);
 
+        wait_dmabuf_implicit_read_fence(desc, DMABUF_IMPLICIT_FENCE_POLL_MS);
+
         let image = unsafe {
             create_img(
                 self.dpy,
@@ -1438,11 +1443,133 @@ void main() {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+const EGL_DETILE_COOLDOWN_MS: u64 = 10_000;
 #[cfg(target_os = "linux")]
-static EGL_DETILE_POISONED: AtomicBool = AtomicBool::new(false);
+const DMABUF_IMPLICIT_FENCE_POLL_MS: c_int = 16;
+
+#[cfg(target_os = "linux")]
+static LAST_EGL_VENDOR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn set_last_egl_vendor(vendor: &str) {
+    if let Ok(mut g) = LAST_EGL_VENDOR.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(vendor.to_owned());
+    }
+}
+
+/// Returns the most recently initialized headless EGL vendor string, if any.
+#[cfg(target_os = "linux")]
+pub fn last_egl_vendor() -> Option<String> {
+    LAST_EGL_VENDOR
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .and_then(|g| g.clone())
+}
+
+/// Waits briefly for the implicit producer read fence on each unique DMA-BUF plane FD via
+/// bounded `poll(POLLIN, timeout_ms)`. Non-fatal on timeout, `ENOSYS`, `EINVAL`, or `EOPNOTSUPP`
+/// so drivers without implicit sync-poll support continue operating safely.
+#[cfg(target_os = "linux")]
+fn wait_dmabuf_implicit_read_fence(desc: &DmaBufDesc, timeout_ms: c_int) {
+    static TIMEOUT_COUNT: AtomicU64 = AtomicU64::new(0);
+    let planes = desc.num_planes.clamp(1, 4);
+    let mut pollfds = [libc::pollfd {
+        fd: -1,
+        events: libc::POLLIN,
+        revents: 0,
+    }; 4];
+    let mut count = 0usize;
+    for &fd in &desc.fds[..planes] {
+        if fd < 0 {
+            continue;
+        }
+        if pollfds[..count].iter().any(|p| p.fd == fd) {
+            continue;
+        }
+        pollfds[count].fd = fd;
+        pollfds[count].events = libc::POLLIN;
+        pollfds[count].revents = 0;
+        count += 1;
+    }
+    if count == 0 {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+    loop {
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(c_int::MAX as u128) as c_int;
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), count as libc::nfds_t, rem_ms) };
+        if rc > 0 {
+            return;
+        }
+        if rc == 0 {
+            let n = TIMEOUT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(120) {
+                tracing::debug!(
+                    count = n,
+                    timeout_ms,
+                    width = desc.width,
+                    height = desc.height,
+                    "DMA-BUF implicit read fence poll timed out; proceeding non-fatally"
+                );
+            }
+            return;
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if errno == libc::EINTR && Instant::now() < deadline {
+            continue;
+        }
+        if errno == libc::ENOSYS || errno == libc::EINVAL || errno == libc::EOPNOTSUPP {
+            return;
+        }
+        return;
+    }
+}
+
+#[cfg(target_os = "linux")]
+const EGL_DETILE_COLD_TIMEOUT_MS: u64 = 4_000;
+#[cfg(target_os = "linux")]
+const EGL_DETILE_WARM_TIMEOUT_MS: u64 = 500;
+
+#[cfg(target_os = "linux")]
+static EGL_DETILE_COOLDOWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
 static EGL_DETILE_WARM: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn egl_monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_egl_cooldown_active(cooldown_until_ms: u64, now_ms: u64) -> bool {
+    cooldown_until_ms != 0 && now_ms < cooldown_until_ms
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn arm_egl_cooldown(target: &AtomicU64, now_ms: u64, cooldown_ms: u64) {
+    let until = now_ms.saturating_add(cooldown_ms).max(1);
+    target.store(until, Ordering::Release);
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn clear_egl_cooldown(target: &AtomicU64) {
+    target.store(0, Ordering::Release);
+}
+
+/// Returns `true` when headless EGL detile is currently backing off after a recent init timeout.
+#[cfg(target_os = "linux")]
+pub fn is_egl_detile_in_cooldown() -> bool {
+    is_egl_cooldown_active(
+        EGL_DETILE_COOLDOWN_UNTIL_MS.load(Ordering::Acquire),
+        egl_monotonic_ms(),
+    )
+}
 
 #[cfg(target_os = "linux")]
 struct OwnedDmaBufDesc {
@@ -1610,7 +1737,7 @@ fn spawn_egl_worker() -> Option<EglWorkerClient> {
 
 #[cfg(target_os = "linux")]
 pub fn is_egl_detile_available() -> bool {
-    if EGL_DETILE_POISONED.load(Ordering::Acquire) {
+    if is_egl_detile_in_cooldown() {
         return false;
     }
     let Some(lib) = egl_sys::EglGlesLib::load() else {
@@ -1756,7 +1883,7 @@ pub fn mmap_linear_dmabuf_to_rgba(
 #[cfg(target_os = "linux")]
 pub fn query_supported_dmabuf_modifiers(card_hint: Option<&str>, fourcc: u32) -> Vec<i64> {
     let mut out: Vec<i64> = Vec::new();
-    if !EGL_DETILE_POISONED.load(Ordering::Acquire) {
+    if !is_egl_detile_in_cooldown() {
         let cell = EGL_WORKER.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = cell.lock() {
             if guard.is_none() {
@@ -1770,16 +1897,28 @@ pub fn query_supported_dmabuf_modifiers(card_hint: Option<&str>, fourcc: u32) ->
                     reply: rtx,
                 });
                 if sent.is_ok() {
-                    match rrx.recv_timeout(Duration::from_millis(1500)) {
+                    let timeout = if EGL_DETILE_WARM.load(Ordering::Acquire) {
+                        Duration::from_millis(1500)
+                    } else {
+                        Duration::from_millis(EGL_DETILE_COLD_TIMEOUT_MS)
+                    };
+                    match rrx.recv_timeout(timeout) {
                         Ok(mods) => {
+                            clear_egl_cooldown(&EGL_DETILE_COOLDOWN_UNTIL_MS);
                             out = mods;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             tracing::error!(
                                 fourcc,
-                                "EGL modifier query timed out; poisoning EGL detile to force SHM"
+                                timeout_ms = timeout.as_millis() as u64,
+                                cooldown_ms = EGL_DETILE_COOLDOWN_MS,
+                                "EGL modifier query timed out; entering cooldown before retry"
                             );
-                            EGL_DETILE_POISONED.store(true, Ordering::Release);
+                            arm_egl_cooldown(
+                                &EGL_DETILE_COOLDOWN_UNTIL_MS,
+                                egl_monotonic_ms(),
+                                EGL_DETILE_COOLDOWN_MS,
+                            );
                             *guard = None;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1827,12 +1966,14 @@ pub fn detile_dmabuf_to_rgba(
         keep_alpha && (!desc.has_modifiers || desc.modifiers[0] == DRM_FORMAT_MOD_INVALID);
     if (out_w, out_h) == (src_w, src_h)
         && (explicit_linear || implicit_linear)
-        && mmap_linear_dmabuf_to_rgba(desc, keep_alpha, out_rgba)
     {
-        return Some((src_w, src_h));
+        wait_dmabuf_implicit_read_fence(desc, DMABUF_IMPLICIT_FENCE_POLL_MS);
+        if mmap_linear_dmabuf_to_rgba(desc, keep_alpha, out_rgba) {
+            return Some((src_w, src_h));
+        }
     }
 
-    if !EGL_DETILE_POISONED.load(Ordering::Acquire)
+    if !is_egl_detile_in_cooldown()
         && let Some(owned) = dup_dmabuf_desc(desc)
     {
         let cell = EGL_WORKER.get_or_init(|| Mutex::new(None));
@@ -1844,9 +1985,9 @@ pub fn detile_dmabuf_to_rgba(
                 let (rtx, rrx) = mpsc::sync_channel(1);
                 let staging = std::mem::take(out_rgba);
                 let timeout = if EGL_DETILE_WARM.load(Ordering::Acquire) {
-                    Duration::from_millis(500)
+                    Duration::from_millis(EGL_DETILE_WARM_TIMEOUT_MS)
                 } else {
-                    Duration::from_millis(1500)
+                    Duration::from_millis(EGL_DETILE_COLD_TIMEOUT_MS)
                 };
                 let sent = worker.tx.send(EglWorkerCmd::Detile {
                     card_hint: card_hint.map(str::to_owned),
@@ -1861,6 +2002,7 @@ pub fn detile_dmabuf_to_rgba(
                     match rrx.recv_timeout(timeout) {
                         Ok(Some(ret_buf)) => {
                             EGL_DETILE_WARM.store(true, Ordering::Release);
+                            clear_egl_cooldown(&EGL_DETILE_COOLDOWN_UNTIL_MS);
                             *out_rgba = ret_buf;
                             return Some((out_w, out_h));
                         }
@@ -1870,9 +2012,15 @@ pub fn detile_dmabuf_to_rgba(
                                 width = desc.width,
                                 height = desc.height,
                                 modifier = desc.modifiers[0],
-                                "EGL DMA-BUF detile timed out; poisoning EGL detile to trigger SHM fallback"
+                                timeout_ms = timeout.as_millis() as u64,
+                                cooldown_ms = EGL_DETILE_COOLDOWN_MS,
+                                "EGL DMA-BUF detile timed out; entering cooldown before retry"
                             );
-                            EGL_DETILE_POISONED.store(true, Ordering::Release);
+                            arm_egl_cooldown(
+                                &EGL_DETILE_COOLDOWN_UNTIL_MS,
+                                egl_monotonic_ms(),
+                                EGL_DETILE_COOLDOWN_MS,
+                            );
                             *guard = None;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1991,5 +2139,26 @@ mod tests {
             ]),
             Some("card1".into())
         );
+    }
+
+    #[test]
+    fn egl_cooldown_skips_retries_expires_and_clears_on_success() {
+        let latch = AtomicU64::new(0);
+        // Initially inactive even at timestamp 0.
+        assert!(!is_egl_cooldown_active(latch.load(Ordering::Acquire), 0));
+        assert!(!is_egl_cooldown_active(latch.load(Ordering::Acquire), 500));
+
+        // Arming at t=1000ms blocks until t=11000ms.
+        arm_egl_cooldown(&latch, 1_000, EGL_DETILE_COOLDOWN_MS);
+        assert!(is_egl_cooldown_active(latch.load(Ordering::Acquire), 1_000));
+        assert!(is_egl_cooldown_active(latch.load(Ordering::Acquire), 10_999));
+        assert!(!is_egl_cooldown_active(latch.load(Ordering::Acquire), 11_000));
+        assert!(!is_egl_cooldown_active(latch.load(Ordering::Acquire), 20_000));
+
+        // Re-arming and clearing immediately restores availability.
+        arm_egl_cooldown(&latch, 20_000, EGL_DETILE_COOLDOWN_MS);
+        assert!(is_egl_cooldown_active(latch.load(Ordering::Acquire), 20_500));
+        clear_egl_cooldown(&latch);
+        assert!(!is_egl_cooldown_active(latch.load(Ordering::Acquire), 20_500));
     }
 }

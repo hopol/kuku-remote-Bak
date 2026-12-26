@@ -1,4 +1,3 @@
-import type { DesktopTouchMode } from "./kukuDesktopInput.ts";
 import type { MobileLongPressAction } from "./stageViewportPreferences.ts";
 
 export interface Point { x: number; y: number }
@@ -80,15 +79,20 @@ export function resolveFloatingWheelStripTapDy(
 
 /** All contact geometry is in local, orientation-corrected CSS pixels. */
 export interface MouseSurface {
-  mode: DesktopTouchMode;
+  mode: "trackpad" | "touch";
   longPressAction?: MobileLongPressAction;
+  enableLeftClick?: boolean;
+  enableRightClick?: boolean;
+  enableWheel?: boolean;
+  rightLongPressMs?: number;
+  disableBuiltinLongPress?: boolean;
   readOnly: boolean;
   mainButton: number;
   shortSide: number;
   held: () => number;
   cursor: () => Point;
   project: (p: Point, clamp: boolean) => Point | null;
-  offset: (dx: number, dy: number) => Point;
+  offset: (dx: number, dy: number, dt?: number, velocityPxPerMs?: number) => Point;
   pointer: (p: Point, buttons: number, dragging: boolean) => void;
   wheel: (dx: number, dy: number, phase?: WheelGesturePhase) => void;
   canPan: boolean;
@@ -103,6 +107,8 @@ export interface MouseSurface {
 const TAP_MS = 300;
 const LONG_PRESS_RIGHT_CLICK_MS = 380;
 const CLICK_HOLD_MS = 80;
+const TRACKPAD_VELOCITY_WINDOW_MS = 24;
+const TRACKPAD_VELOCITY_GAP_RESET_MS = 80;
 const distance = (a: Point, b: Point) => Math.hypot(b.x - a.x, b.y - a.y);
 const deviation = (a: Point, b: Point) => Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y));
 const center = (a: Point, b: Point) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
@@ -173,6 +179,51 @@ export class MobileMouseGestures {
   private adjustedViewport = false;
   private doubleTapArmed = false;
   private wheelActive = false;
+  private trackpadSamples: Array<{ dist: number; time: number }> = [];
+  private lastTrackpadBatchTimeMs: number | null = null;
+  private prevTrackpadBatchTimeMs: number | null = null;
+
+  private resetTrackpadVelocity() {
+    this.trackpadSamples.length = 0;
+    this.lastTrackpadBatchTimeMs = null;
+    this.prevTrackpadBatchTimeMs = null;
+  }
+
+  private recordTrackpadVelocity(dx: number, dy: number, time: number): number {
+    if (
+      this.lastTrackpadBatchTimeMs !== null &&
+      time - this.lastTrackpadBatchTimeMs > TRACKPAD_VELOCITY_GAP_RESET_MS
+    ) {
+      this.resetTrackpadVelocity();
+    }
+    if (this.lastTrackpadBatchTimeMs !== null && time > this.lastTrackpadBatchTimeMs) {
+      this.prevTrackpadBatchTimeMs = this.lastTrackpadBatchTimeMs;
+      this.lastTrackpadBatchTimeMs = time;
+    } else if (this.lastTrackpadBatchTimeMs === null) {
+      this.lastTrackpadBatchTimeMs = time;
+    }
+    this.trackpadSamples.push({ dist: Math.hypot(dx, dy), time });
+    while (
+      this.trackpadSamples.length > 0 &&
+      time - this.trackpadSamples[0].time > TRACKPAD_VELOCITY_WINDOW_MS
+    ) {
+      this.trackpadSamples.shift();
+    }
+    let sumDist = 0;
+    for (let i = 0; i < this.trackpadSamples.length; i += 1) {
+      sumDist += this.trackpadSamples[i].dist;
+    }
+    const oldest = this.trackpadSamples[0];
+    let windowSpanMs: number;
+    if (oldest && oldest.time < time) {
+      windowSpanMs = Math.max(4, time - oldest.time);
+    } else if (this.prevTrackpadBatchTimeMs !== null && time > this.prevTrackpadBatchTimeMs) {
+      windowSpanMs = Math.min(32, Math.max(8, time - this.prevTrackpadBatchTimeMs));
+    } else {
+      windowSpanMs = 16;
+    }
+    return sumDist / windowSpanMs;
+  }
 
   get active() { return this.contacts.size > 0; }
   get contactCount() { return this.contacts.size; }
@@ -221,6 +272,7 @@ export class MobileMouseGestures {
     this.adjustedViewport = false;
     this.doubleTapArmed = false;
     this.lastClick = null;
+    this.resetTrackpadVelocity();
   }
 
   // An explicit button owns the mask from here on. A finger on the canvas
@@ -239,6 +291,8 @@ export class MobileMouseGestures {
 
   private click(io: MouseSurface, position: Point, button: number, tap?: Contact) {
     if (io.readOnly || io.held()) return;
+    if (button === 1 && io.enableLeftClick === false) return;
+    if (button === 2 && io.enableRightClick === false) return;
     this.finishPulse();
     this.release();
     let p = position;
@@ -258,9 +312,19 @@ export class MobileMouseGestures {
     if (tap) io.reveal(p);
   }
 
-  private beginDrag(io: MouseSurface, contact: Contact, hold: boolean) {
+  private beginDrag(
+    io: MouseSurface,
+    contact: Contact,
+    hold: boolean,
+    anchorPoint?: Point | null
+  ) {
     if (io.readOnly || io.held() || this.down) return;
-    const p = io.mode === "trackpad" ? io.cursor() : io.project(contact.start, false);
+    if (this.button === 1 && io.enableLeftClick === false) return;
+    if (this.button === 2 && io.enableRightClick === false) return;
+    this.finishPulse();
+    const p =
+      anchorPoint ??
+      (io.mode === "trackpad" ? io.cursor() : io.project(contact.start, false));
     if (!p) {
       this.single = "blocked";
       return;
@@ -299,11 +363,16 @@ export class MobileMouseGestures {
         this.holdTimer = undefined;
         if (this.contacts.size === 1 && this.contacts.get(c.id) === c &&
             this.single === "tap" && this.surface) {
+          const anchor = this.doubleTapArmed ? (this.lastClick?.point ?? null) : null;
           this.doubleTapArmed = false;
-          this.beginDrag(this.surface, c, true);
+          this.beginDrag(this.surface, c, true, anchor);
         }
       }, TAP_MS);
-    } else {
+    } else if (!io.disableBuiltinLongPress && io.enableRightClick !== false) {
+      const holdMs = Math.max(
+        200,
+        Math.min(3000, io.rightLongPressMs ?? LONG_PRESS_RIGHT_CLICK_MS)
+      );
       this.holdTimer = window.setTimeout(() => {
         this.holdTimer = undefined;
         if (this.contacts.size === 1 && this.contacts.get(c.id) === c &&
@@ -316,7 +385,7 @@ export class MobileMouseGestures {
             this.single = "blocked";
           }
         }
-      }, LONG_PRESS_RIGHT_CLICK_MS);
+      }, holdMs);
     }
   }
 
@@ -361,12 +430,19 @@ export class MobileMouseGestures {
       if (c.travel <= this.halfSlop && quick(c.time - this.pendingRight)) return;
       this.pendingRight = null;
     }
-    if (c.travel > this.halfSlop) this.disarm();
-    if (this.doubleTapArmed && !this.down && this.single === "tap" && c.travel > this.slop) {
-      this.doubleTapArmed = false;
-      this.disarm();
-      this.beginDrag(io, c, false);
+    if (this.doubleTapArmed && !this.down && this.single === "tap") {
+      // Keep the cursor locked on the exact Tap #1 point (e.g. a narrow 1–4px Windows resize
+      // border) instead of drifting with `buttons = 0` between `halfSlop` and `slop`.
+      if (c.travel > this.halfSlop) {
+        const anchor = this.lastClick?.point ?? null;
+        this.doubleTapArmed = false;
+        this.disarm();
+        this.beginDrag(io, c, false, anchor);
+        return;
+      }
+      return;
     }
+    if (c.travel > this.halfSlop) this.disarm();
     if (this.single === "tap" && c.travel > this.slop) {
       this.single = "move";
       this.doubleTapArmed = false;
@@ -374,10 +450,11 @@ export class MobileMouseGestures {
     if (this.single !== "tap") this.lastClick = null;
 
     if (io.mode === "trackpad" && !io.readOnly) {
-      if (!c.sampled && !this.down && !io.held() && c.travel <= this.halfSlop) return;
       if (!dx && !dy) return;
+      const velocityPxPerMs = this.recordTrackpadVelocity(dx, dy, c.time);
+      if (!c.sampled && !this.down && !io.held() && c.travel <= this.halfSlop) return;
       this.finishPulse();
-      const target = io.offset(dx, dy);
+      const target = io.offset(dx, dy, dt, velocityPxPerMs);
       if (this.down) this.down = target;
       const mask = io.held() | this.buttons;
       io.pointer(target, mask, mask !== 0);
@@ -409,6 +486,7 @@ export class MobileMouseGestures {
   }
 
   private emitWheel(io: MouseSurface, dx: number, dy: number) {
+    if (io.enableWheel === false) return;
     const phase: WheelGesturePhase = this.wheelActive ? "changed" : "began";
     this.wheelActive = true;
     io.wheel(dx, dy, phase);
@@ -423,7 +501,7 @@ export class MobileMouseGestures {
   }
 
   private scroll(io: MouseSurface, dx: number, dy: number) {
-    if (io.readOnly || (!dx && !dy)) return;
+    if (io.readOnly || io.enableWheel === false || (!dx && !dy)) return;
     // KRP negates horizontal wheel data on the Windows host.
     if (Math.abs(dx) > Math.abs(dy)) this.emitWheel(io, wheelAmount(dx), 0);
     else this.emitWheel(io, 0, wheelAmount(dy));
@@ -443,7 +521,7 @@ export class MobileMouseGestures {
     }
   }
 
-  private movePair(io: MouseSurface, pair: Pair, contact: Contact, dx: number, dy: number) {
+  private movePair(io: MouseSurface, pair: Pair, contact: Contact, dx: number, dy: number, dt: number) {
     if (io.held() || this.single === "blocked") return;
     const a = this.contacts.get(pair.first.id)!;
     const b = this.contacts.get(pair.second.id)!;
@@ -452,7 +530,7 @@ export class MobileMouseGestures {
         b.travel > this.slop) pair.chord = "none";
 
     if (this.single === "hold") {
-      if (contact === a) this.moveOne(io, a, dx, dy, 0);
+      if (contact === a) this.moveOne(io, a, dx, dy, dt);
       return;
     }
     if (this.single === "tail") {
@@ -551,6 +629,7 @@ export class MobileMouseGestures {
     }
     if (phase === "down") {
       if (this.contacts.has(id)) return;
+      this.resetTrackpadVelocity();
       this.finishPulse();
       this.surface = io;
       const c: Contact = { ...sample, start: sample, travel: 0, sampled: false };
@@ -571,7 +650,7 @@ export class MobileMouseGestures {
     c.time = time;
     c.travel = Math.max(c.travel, deviation(c.start, c));
     if (phase === "move") {
-      if (this.pair) this.movePair(io, this.pair, c, dx, dy);
+      if (this.pair) this.movePair(io, this.pair, c, dx, dy, dt);
       else this.moveOne(io, c, dx, dy, dt);
       c.sampled = true;
       return;
@@ -594,6 +673,7 @@ export class MobileMouseGestures {
       if (!this.pulse) io.feedback(null);
       this.pendingRight = null;
       this.single = "blocked";
+      this.resetTrackpadVelocity();
       io.commit(this.adjustedViewport);
       this.adjustedViewport = false;
     }

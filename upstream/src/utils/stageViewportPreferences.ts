@@ -10,6 +10,10 @@ import {
   type CustomStageShortcutsMap,
 } from "./customShortcuts.ts";
 import {
+  normalizeCustomRemoteCombos,
+  type CustomRemoteComboItem,
+} from "./customRemoteCombos.ts";
+import {
   normalizeSmartClipboardWindowMinutes,
   type SmartClipboardWindowMinutes,
 } from "./smartClipboard.ts";
@@ -34,6 +38,8 @@ export type StageTopBarMode = "auto" | "pinned" | "auto_hide" | "locked_hidden";
 export type StageNonLockedTopBarMode = Exclude<StageTopBarMode, "locked_hidden">;
 
 export type DesktopStageWindowMode = "tabs" | "separate";
+
+export type DesktopMultiDisplayOpenMode = "single" | "all_tabs" | "separate_windows";
 
 export type FitWindowDisplayTarget = "physical" | "virtual_experimental";
 
@@ -111,6 +117,10 @@ export interface StageShortcutPreferences {
   mobilePcKeyboardLayout: MobilePcKeyboardLayout;
   /** Single-finger long-press action on mobile remote desktop (`"right_click"` default with double-tap-and-drag, or `"drag"` to hold left button). */
   mobileLongPressAction: MobileLongPressAction;
+  /** Enable smooth pointer acceleration curve in mobile trackpad/mouse pointer mode (`false` default). */
+  mobilePointerAcceleration: boolean;
+  /** Cross-platform custom remote combo buttons (Control Center, Mobile Keyboard Dock, Desktop Stage Bar). */
+  customRemoteCombos: CustomRemoteComboItem[];
   /** Default screen orientation behavior when entering a remote control session on a mobile device. */
   mobileDefaultOrientation: MobileStageOrientationMode;
   /** Enables timestamp-aware Smart Clipboard auto-sync upon entering/focusing a remote session and during active control. */
@@ -135,6 +145,8 @@ export interface StageShortcutPreferences {
   mobileTopHudRailRatio: number;
   /** Desktop control window mode: `"tabs"` (Chrome-style multi-tab single window) or `"separate"` (independent window per device). */
   desktopStageWindowMode: DesktopStageWindowMode;
+  /** Default multi-monitor open layout when connecting to a desktop host with 2+ displays. */
+  desktopMultiDisplayOpenMode: DesktopMultiDisplayOpenMode;
   /** Keep the main devices/settings window open independently (`true`), or auto-hide it into a toggle button on the remote control bar (`false`). */
   desktopSeparateStageWindow: boolean;
   /** Show bottom prompt banner when files are copied locally or remotely (`true` default; disable permanently via banner button or Settings). */
@@ -151,8 +163,12 @@ export interface StageShortcutPreferences {
   mobileAutoHideToolbar: boolean;
   /** Show microphone toggle directly inside the mobile floating quick-action bar (`false` default). */
   mobileShowMicInQuickBar: boolean;
+  /** Show translucent floating mouse buttons & wheel strip in mobile trackpad mode (`true` default). */
+  mobileFloatingMouseVisible: boolean;
   /** Automatically create a matching virtual display on mobile when host aspect ratio differs > 4% (`false` default). */
   mobileAutoVddOnAspectMismatch: boolean;
+  /** Automatically enable "Fit Window Resolution" on desktop connects when no per-device policy overrides it (`false` default). */
+  defaultFitWindowResolutionOnConnect: boolean;
   /** Target display strategy for "Fit Window Resolution" (`"physical"` default mutates the current monitor temporarily; `"virtual_experimental"` never mutates physical monitors and uses a session virtual display when ready). */
   fitWindowDisplayTarget: FitWindowDisplayTarget;
   /** User-configurable exclusive stage hotkeys (Ctrl+Alt+F fullscreen toggle, topbar lock, monitor switch, mouse lock, exit stage). */
@@ -181,6 +197,8 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   mobileImeShortcutBarStyle: "standard",
   mobilePcKeyboardLayout: "classic_2page",
   mobileLongPressAction: "right_click",
+  mobilePointerAcceleration: false,
+  customRemoteCombos: [],
   mobileDefaultOrientation: "keep_portrait",
   smartClipboardEnabled: true,
   smartClipboardWindowMinutes: 5,
@@ -190,6 +208,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   stageFloatingBallEnabled: false,
   mobileTopHudRailRatio: 0.26,
   desktopStageWindowMode: "tabs",
+  desktopMultiDisplayOpenMode: "single",
   desktopSeparateStageWindow: true,
   clipboardFilePromptEnabled: true,
   defaultPrivacyBlackoutOnConnect: false,
@@ -198,7 +217,9 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   mobileEdgeTriggersCollapsed: false,
   mobileAutoHideToolbar: false,
   mobileShowMicInQuickBar: false,
+  mobileFloatingMouseVisible: true,
   mobileAutoVddOnAspectMismatch: false,
+  defaultFitWindowResolutionOnConnect: false,
   fitWindowDisplayTarget: "physical",
   customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
 };
@@ -311,6 +332,16 @@ export function normalizeDesktopStageWindowMode(
   fallback: DesktopStageWindowMode = DEFAULT_STAGE_SHORTCUT_PREFS.desktopStageWindowMode
 ): DesktopStageWindowMode {
   if (val === "tabs" || val === "separate") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeDesktopMultiDisplayOpenMode(
+  val: unknown,
+  fallback: DesktopMultiDisplayOpenMode = DEFAULT_STAGE_SHORTCUT_PREFS.desktopMultiDisplayOpenMode
+): DesktopMultiDisplayOpenMode {
+  if (val === "single" || val === "all_tabs" || val === "separate_windows") {
     return val;
   }
   return fallback;
@@ -576,6 +607,37 @@ export function resolveDesiredMobileStageOrientation(params: {
   return params.isDesktopTarget ? "auto_landscape" : "auto";
 }
 
+/**
+ * Scope key for mobile manual stage orientation lock.
+ * Keyed only by connected host ID (excluding monitor/target ID) so switching displays
+ * on the same host preserves manual landscape/portrait rotation, while disconnecting
+ * or switching to a different host resets the manual lock cleanly (#111 Bug 2).
+ */
+export function resolveMobileStageOrientationSessionKey(params: {
+  hostId?: string | null;
+  connected?: boolean;
+}): string {
+  if (!params.connected) return "";
+  return params.hostId?.trim() ?? "";
+}
+
+export function shouldResetMobileStageOrientationLock(params: {
+  previousSessionKey: string;
+  nextSessionKey: string;
+}): boolean {
+  return params.previousSessionKey !== params.nextSessionKey;
+}
+
+export function isManualMobileStageOrientationLocked(params: {
+  manualLockSessionKey: string | null;
+  currentSessionKey: string;
+}): boolean {
+  return (
+    Boolean(params.currentSessionKey) &&
+    params.manualLockSessionKey === params.currentSessionKey
+  );
+}
+
 type StoredStageShortcutPreferences = Partial<StageShortcutPreferences> & {
   keepConnectionOnStageExitExplicit?: boolean;
 };
@@ -681,6 +743,11 @@ function normalizeStageShortcutPreferences(
       parsed.mobileLongPressAction,
       DEFAULT_STAGE_SHORTCUT_PREFS.mobileLongPressAction
     ),
+    mobilePointerAcceleration:
+      typeof parsed.mobilePointerAcceleration === "boolean"
+        ? parsed.mobilePointerAcceleration
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobilePointerAcceleration,
+    customRemoteCombos: normalizeCustomRemoteCombos(parsed.customRemoteCombos),
     mobileDefaultOrientation: normalizeMobileStageOrientationMode(
       parsed.mobileDefaultOrientation,
       DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation
@@ -723,6 +790,10 @@ function normalizeStageShortcutPreferences(
       parsed.desktopStageWindowMode,
       DEFAULT_STAGE_SHORTCUT_PREFS.desktopStageWindowMode
     ),
+    desktopMultiDisplayOpenMode: normalizeDesktopMultiDisplayOpenMode(
+      parsed.desktopMultiDisplayOpenMode,
+      DEFAULT_STAGE_SHORTCUT_PREFS.desktopMultiDisplayOpenMode
+    ),
     desktopSeparateStageWindow:
       typeof parsed.desktopSeparateStageWindow === "boolean"
         ? parsed.desktopSeparateStageWindow
@@ -755,10 +826,18 @@ function normalizeStageShortcutPreferences(
       typeof parsed.mobileShowMicInQuickBar === "boolean"
         ? parsed.mobileShowMicInQuickBar
         : DEFAULT_STAGE_SHORTCUT_PREFS.mobileShowMicInQuickBar,
+    mobileFloatingMouseVisible:
+      typeof parsed.mobileFloatingMouseVisible === "boolean"
+        ? parsed.mobileFloatingMouseVisible
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileFloatingMouseVisible,
     mobileAutoVddOnAspectMismatch:
       typeof parsed.mobileAutoVddOnAspectMismatch === "boolean"
         ? parsed.mobileAutoVddOnAspectMismatch
         : DEFAULT_STAGE_SHORTCUT_PREFS.mobileAutoVddOnAspectMismatch,
+    defaultFitWindowResolutionOnConnect:
+      typeof parsed.defaultFitWindowResolutionOnConnect === "boolean"
+        ? parsed.defaultFitWindowResolutionOnConnect
+        : DEFAULT_STAGE_SHORTCUT_PREFS.defaultFitWindowResolutionOnConnect,
     fitWindowDisplayTarget: normalizeFitWindowDisplayTarget(
       parsed.fitWindowDisplayTarget,
       DEFAULT_STAGE_SHORTCUT_PREFS.fitWindowDisplayTarget
@@ -875,6 +954,14 @@ export function saveStageShortcutPreferences(
             current.mobileLongPressAction
           )
         : current.mobileLongPressAction,
+    mobilePointerAcceleration:
+      patch.mobilePointerAcceleration !== undefined
+        ? patch.mobilePointerAcceleration === true
+        : current.mobilePointerAcceleration,
+    customRemoteCombos:
+      patch.customRemoteCombos !== undefined
+        ? normalizeCustomRemoteCombos(patch.customRemoteCombos)
+        : current.customRemoteCombos,
     mobileDefaultOrientation:
       patch.mobileDefaultOrientation !== undefined
         ? normalizeMobileStageOrientationMode(
@@ -930,6 +1017,13 @@ export function saveStageShortcutPreferences(
             current.desktopStageWindowMode
           )
         : current.desktopStageWindowMode,
+    desktopMultiDisplayOpenMode:
+      patch.desktopMultiDisplayOpenMode !== undefined
+        ? normalizeDesktopMultiDisplayOpenMode(
+            patch.desktopMultiDisplayOpenMode,
+            current.desktopMultiDisplayOpenMode
+          )
+        : current.desktopMultiDisplayOpenMode,
     desktopSeparateStageWindow:
       patch.desktopSeparateStageWindow !== undefined
         ? Boolean(patch.desktopSeparateStageWindow)
@@ -962,10 +1056,18 @@ export function saveStageShortcutPreferences(
       patch.mobileShowMicInQuickBar !== undefined
         ? Boolean(patch.mobileShowMicInQuickBar)
         : current.mobileShowMicInQuickBar,
+    mobileFloatingMouseVisible:
+      patch.mobileFloatingMouseVisible !== undefined
+        ? Boolean(patch.mobileFloatingMouseVisible)
+        : current.mobileFloatingMouseVisible,
     mobileAutoVddOnAspectMismatch:
       patch.mobileAutoVddOnAspectMismatch !== undefined
         ? Boolean(patch.mobileAutoVddOnAspectMismatch)
         : current.mobileAutoVddOnAspectMismatch,
+    defaultFitWindowResolutionOnConnect:
+      patch.defaultFitWindowResolutionOnConnect !== undefined
+        ? Boolean(patch.defaultFitWindowResolutionOnConnect)
+        : current.defaultFitWindowResolutionOnConnect,
     fitWindowDisplayTarget:
       patch.fitWindowDisplayTarget !== undefined
         ? normalizeFitWindowDisplayTarget(
@@ -1040,6 +1142,16 @@ export function saveMobileShowMicInQuickBar(enabled: boolean): boolean {
   return next;
 }
 
+export function loadMobileFloatingMouseVisible(): boolean {
+  return loadStageShortcutPreferences().mobileFloatingMouseVisible;
+}
+
+export function saveMobileFloatingMouseVisible(visible: boolean): boolean {
+  const next = Boolean(visible);
+  saveStageShortcutPreferences({ mobileFloatingMouseVisible: next });
+  return next;
+}
+
 export function loadMobileAutoVddOnAspectMismatch(): boolean {
   return loadStageShortcutPreferences().mobileAutoVddOnAspectMismatch;
 }
@@ -1054,6 +1166,8 @@ export function saveMobileAutoVddOnAspectMismatch(enabled: boolean): boolean {
 
 export type PreferredVideoCodec = "auto" | "h264" | "hevc" | "av1" | "vp9";
 
+export type VideoDecoderMode = "auto" | "hardware" | "software";
+
 export interface StageDisplayPreferences {
   scaleMode: StageScaleMode;
   customPhysicalScale: number;
@@ -1063,6 +1177,8 @@ export interface StageDisplayPreferences {
   preferYuv444: boolean;
   dataSaver: boolean;
   preferredCodec: PreferredVideoCodec;
+  decoderMode: VideoDecoderMode;
+  selectedTargetId?: string | null;
 }
 
 export interface StageHostDisplayPreferencesEntry extends StageDisplayPreferences {
@@ -1087,6 +1203,8 @@ export const DEFAULT_STAGE_DISPLAY_PREFS: StageDisplayPreferences = {
   preferYuv444: false,
   dataSaver: false,
   preferredCodec: "auto",
+  decoderMode: "auto",
+  selectedTargetId: null,
 };
 
 const VALID_STREAM_QUALITY_PRESETS: ReadonlySet<StreamQualityPreset> = new Set<StreamQualityPreset>([
@@ -1157,6 +1275,23 @@ export function normalizePreferredVideoCodec(
   return fallback;
 }
 
+export function normalizeVideoDecoderMode(
+  val: unknown,
+  fallback: VideoDecoderMode = DEFAULT_STAGE_DISPLAY_PREFS.decoderMode
+): VideoDecoderMode {
+  if (val === "auto" || val === "hardware" || val === "software") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeSelectedTargetId(val: unknown): string | null {
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, 96);
+}
+
 function normalizeStageDisplayPrefsRecord(
   raw: Partial<StageDisplayPreferences> | null | undefined,
   fallback: StageDisplayPreferences = DEFAULT_STAGE_DISPLAY_PREFS
@@ -1184,6 +1319,11 @@ function normalizeStageDisplayPrefsRecord(
     dataSaver:
       typeof raw.dataSaver === "boolean" ? raw.dataSaver : fallback.dataSaver,
     preferredCodec: normalizePreferredVideoCodec(raw.preferredCodec, fallback.preferredCodec),
+    decoderMode: normalizeVideoDecoderMode(raw.decoderMode, fallback.decoderMode),
+    selectedTargetId:
+      "selectedTargetId" in raw
+        ? normalizeSelectedTargetId(raw.selectedTargetId)
+        : normalizeSelectedTargetId(fallback.selectedTargetId),
   };
 }
 
@@ -1252,6 +1392,8 @@ export function resolveInitialStageDisplayPrefs(
       preferYuv444: entry.preferYuv444,
       dataSaver: entry.dataSaver,
       preferredCodec: entry.preferredCodec,
+      decoderMode: entry.decoderMode,
+      selectedTargetId: normalizeSelectedTargetId(entry.selectedTargetId),
     };
   }
   return { ...store.globalDefault };
@@ -1283,6 +1425,19 @@ export function savePreferredCodec(
 ): PreferredVideoCodec {
   const next = normalizePreferredVideoCodec(codec);
   saveStageDisplayPreferences(hostId, { preferredCodec: next });
+  return next;
+}
+
+export function loadVideoDecoderMode(hostId?: string | null): VideoDecoderMode {
+  return resolveInitialStageDisplayPrefs(hostId).decoderMode;
+}
+
+export function saveVideoDecoderMode(
+  mode: VideoDecoderMode,
+  hostId?: string | null
+): VideoDecoderMode {
+  const next = normalizeVideoDecoderMode(mode);
+  saveStageDisplayPreferences(hostId, { decoderMode: next });
   return next;
 }
 
@@ -1343,6 +1498,65 @@ export function saveStageDisplayPreferences(
     );
   }
   return resolved;
+}
+
+export function mergeStageDisplayPreferencesFromCloud(
+  remoteByHost: Record<string, Partial<StageHostDisplayPreferencesEntry>>
+): boolean {
+  if (!remoteByHost || typeof remoteByHost !== "object") return false;
+  const store = loadStageDisplayPreferencesStore();
+  const nextByHost: Record<string, StageHostDisplayPreferencesEntry> = { ...store.byHost };
+  let changed = false;
+  for (const [rawHostId, rawEntry] of Object.entries(remoteByHost)) {
+    const hid = rawHostId.trim();
+    if (!hid || !rawEntry || typeof rawEntry !== "object") continue;
+    const remoteTs =
+      typeof rawEntry.updatedAtMs === "number" && Number.isFinite(rawEntry.updatedAtMs)
+        ? Math.round(rawEntry.updatedAtMs)
+        : 0;
+    const localEntry = nextByHost[hid];
+    if (localEntry && localEntry.updatedAtMs >= remoteTs && remoteTs > 0) {
+      continue;
+    }
+    if (localEntry && remoteTs === 0) {
+      continue;
+    }
+    const base = localEntry ?? store.globalDefault;
+    const mergedPrefs = normalizeStageDisplayPrefsRecord(rawEntry, base);
+    nextByHost[hid] = {
+      ...mergedPrefs,
+      updatedAtMs: remoteTs,
+    };
+    changed = true;
+  }
+  if (!changed) return false;
+  const hostEntries = Object.entries(nextByHost)
+    .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
+    .slice(0, MAX_STAGE_DISPLAY_HOST_ENTRIES);
+  const prunedByHost: Record<string, StageHostDisplayPreferencesEntry> = {};
+  for (const [k, v] of hostEntries) {
+    prunedByHost[k] = v;
+  }
+  const nextStore: StageDisplayPreferencesStore = {
+    globalDefault: store.globalDefault,
+    byHost: prunedByHost,
+  };
+  const storage = getStorageSafe();
+  if (storage) {
+    try {
+      storage.setItem(STAGE_DISPLAY_PREFS_STORAGE_KEY, JSON.stringify(nextStore));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(
+      new CustomEvent(STAGE_DISPLAY_PREFS_SYNC_EVENT, {
+        detail: { hostId: null, fromCloud: true },
+      })
+    );
+  }
+  return true;
 }
 
 // ---- Per-Host Remembered Privacy Blackout & Auto-Lock Preferences ----

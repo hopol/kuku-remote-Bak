@@ -741,6 +741,50 @@ pub(crate) const fn watchdog_rearm_interval_ms(streak: u32) -> u64 {
     }
 }
 
+/// Never arm `RegisterRawInputDevices(RIDEV_NOHOTKEYS)` while `WH_KEYBOARD_LL` is installed:
+/// same-process `RIDEV_NOHOTKEYS` does not block `Alt+Tab` and can starve `WH_KEYBOARD_LL`
+/// callbacks whenever the armed stage window is foreground.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const fn should_register_raw_input_nohotkeys(hook_installed: bool) -> bool {
+    !hook_installed
+}
+
+/// Alternates between `exe_module` and `NULL` `hMod` across flat watchdog retries so transient
+/// module-attributed hook blocking can self-recover.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const fn should_reset_watchdog_streak_on_arm(
+    has_armed_hwnd: bool,
+    was_already_armed: bool,
+) -> bool {
+    has_armed_hwnd && !was_already_armed
+}
+
+/// Only clear a watchdog zero-delta streak on window focus once foreground-scoped
+/// callbacks have actually resumed since the last watchdog sample. Never wipe a
+/// confirmed blocked-hook streak just because focus bounced back from Alt+Tab.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const fn should_reset_watchdog_streak_on_focus(
+    fg_cb_count: u64,
+    last_watchdog_cb_count: u64,
+) -> bool {
+    last_watchdog_cb_count != u64::MAX && fg_cb_count > last_watchdog_cb_count
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const fn should_advance_leak_zero_delta_streak(
+    reason_code: usize,
+    fg_matches_armed: bool,
+    prev_cb_count: u64,
+    cb_count: u64,
+) -> bool {
+    reason_code == 4 && fg_matches_armed && (cb_count == 0 || prev_cb_count == cb_count)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const fn should_prefer_null_hmod_on_hook_retry(watchdog_zero_delta_streak: u32) -> bool {
+    watchdog_zero_delta_streak >= 1 && (watchdog_zero_delta_streak % 2) == 1
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::collections::{HashMap, HashSet};
@@ -871,6 +915,11 @@ mod imp {
             ui_num_devices: u32,
             cb_size: u32,
         ) -> i32;
+        fn GetRegisteredRawInputDevices(
+            p_raw_input_devices: *mut RAWINPUTDEVICE,
+            pui_num_devices: *mut u32,
+            cb_size: u32,
+        ) -> u32;
     }
 
     #[link(name = "imm32")]
@@ -934,6 +983,7 @@ mod imp {
             reason_code: usize,
             hook_active: bool,
             cb_count: u64,
+            fg_cb_count: u64,
             last_cb_age_ms: u64,
             raw_fg: isize,
             focus_hwnd: isize,
@@ -951,8 +1001,14 @@ mod imp {
         },
         DiagHookBlockedHint {
             cb_count: u64,
+            fg_cb_count: u64,
             raw_fg: isize,
             hmod_mode: &'static str,
+        },
+        NotifyHookStatus {
+            blocked: bool,
+            cb_count: u64,
+            fg_cb_count: u64,
         },
         ReassertImeSuppression {
             target_top_hwnd: isize,
@@ -1446,6 +1502,9 @@ mod imp {
     static LAST_HOOK_INSTALL_MS: AtomicU64 = AtomicU64::new(0);
     static HOOK_CALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
     static LAST_CALLBACK_MS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_FG_CALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
+    static LAST_FG_CALLBACK_MS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_BLOCKED_REPORTED: AtomicBool = AtomicBool::new(false);
     static LAST_SWALLOWED_WIN_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WIN_PASS_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WIN_ORPHAN_UP_DIAG_MS: AtomicU64 = AtomicU64::new(0);
@@ -1455,6 +1514,7 @@ mod imp {
     static WATCHDOG_ZERO_DELTA_STREAK: AtomicU32 = AtomicU32::new(0);
     static LAST_WATCHDOG_CB_COUNT: AtomicU64 = AtomicU64::new(u64::MAX);
     static HOOK_INSTALLED_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
+    static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
     static LAST_HOOK_HMOD_MODE: AtomicU8 = AtomicU8::new(0);
     static DESIRED_NOHOTKEYS_HWND: AtomicIsize = AtomicIsize::new(0);
     static REGISTERED_NOHOTKEYS_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -1469,51 +1529,93 @@ mod imp {
         }
     }
 
+    fn is_keyboard_raw_input_registered() -> bool {
+        let cb_size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
+        let mut count: u32 = 0;
+        unsafe {
+            let _ = GetRegisteredRawInputDevices(ptr::null_mut(), &mut count, cb_size);
+            if count == 0 || count > 256 {
+                return false;
+            }
+            let mut devs = vec![
+                RAWINPUTDEVICE {
+                    us_usage_page: 0,
+                    us_usage: 0,
+                    dw_flags: 0,
+                    hwnd_target: ptr::null_mut(),
+                };
+                count as usize
+            ];
+            let n = GetRegisteredRawInputDevices(devs.as_mut_ptr(), &mut count, cb_size);
+            if n == u32::MAX {
+                return false;
+            }
+            let len = (n as usize).min(devs.len());
+            devs[..len].iter().any(|d| {
+                d.us_usage_page == HID_USAGE_PAGE_GENERIC
+                    && d.us_usage == HID_USAGE_GENERIC_KEYBOARD
+            })
+        }
+    }
+
     fn apply_desired_raw_input_nohotkeys() {
         let want = DESIRED_NOHOTKEYS_HWND.load(Ordering::Acquire);
         let cur = REGISTERED_NOHOTKEYS_HWND.load(Ordering::Acquire);
-        if want == cur {
-            return;
-        }
-        unsafe {
-            if want != 0 {
-                let dev = RAWINPUTDEVICE {
-                    us_usage_page: HID_USAGE_PAGE_GENERIC,
-                    us_usage: HID_USAGE_GENERIC_KEYBOARD,
-                    dw_flags: RIDEV_NOHOTKEYS,
-                    hwnd_target: want as *mut c_void,
-                };
-                if RegisterRawInputDevices(
-                    &dev,
-                    1,
-                    std::mem::size_of::<RAWINPUTDEVICE>() as u32,
-                ) != 0
-                {
-                    REGISTERED_NOHOTKEYS_HWND.store(want, Ordering::Release);
-                } else {
-                    let err = GetLastError();
-                    kuku_proto::record_diag(
-                        kuku_proto::DiagLevel::Warn,
-                        "input.keyhook",
-                        &format!(
-                            "RegisterRawInputDevices(RIDEV_NOHOTKEYS) failed hwnd=0x{:x} err={err}",
-                            want as usize
-                        ),
-                    );
-                }
-            } else {
+        if want == 0 {
+            if cur == 0 && !is_keyboard_raw_input_registered() {
+                return;
+            }
+            unsafe {
                 let dev = RAWINPUTDEVICE {
                     us_usage_page: HID_USAGE_PAGE_GENERIC,
                     us_usage: HID_USAGE_GENERIC_KEYBOARD,
                     dw_flags: RIDEV_REMOVE,
                     hwnd_target: ptr::null_mut(),
                 };
-                let _ = RegisterRawInputDevices(
+                if RegisterRawInputDevices(
                     &dev,
                     1,
                     std::mem::size_of::<RAWINPUTDEVICE>() as u32,
-                );
+                ) == 0
+                {
+                    let err = GetLastError();
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "input.keyhook",
+                        &format!("RegisterRawInputDevices(RIDEV_REMOVE) failed err={err}"),
+                    );
+                }
                 REGISTERED_NOHOTKEYS_HWND.store(0, Ordering::Release);
+            }
+            return;
+        }
+        if want == cur {
+            return;
+        }
+        unsafe {
+            let dev = RAWINPUTDEVICE {
+                us_usage_page: HID_USAGE_PAGE_GENERIC,
+                us_usage: HID_USAGE_GENERIC_KEYBOARD,
+                dw_flags: RIDEV_NOHOTKEYS,
+                hwnd_target: want as *mut c_void,
+            };
+            if RegisterRawInputDevices(
+                &dev,
+                1,
+                std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+            ) != 0
+            {
+                REGISTERED_NOHOTKEYS_HWND.store(want, Ordering::Release);
+            } else {
+                let err = GetLastError();
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "input.keyhook",
+                    &format!(
+                        "RegisterRawInputDevices(RIDEV_NOHOTKEYS) failed hwnd=0x{:x} err={err}",
+                        want as usize
+                    ),
+                );
             }
         }
     }
@@ -1895,12 +1997,31 @@ mod imp {
         let cb_count = HOOK_CALLBACK_COUNT
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
-        if WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Relaxed) != 0 {
-            WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
-            LAST_WATCHDOG_CB_COUNT.store(u64::MAX, Ordering::Release);
-        }
         let now_ms = monotonic_ms();
         LAST_CALLBACK_MS.store(now_ms, Ordering::Relaxed);
+        if ARMED_COUNT.load(Ordering::Acquire) > 0 {
+            let raw_fg = unsafe { GetForegroundWindow() };
+            if !raw_fg.is_null() && match_armed_hwnd_chain(raw_fg).is_some() {
+                let fg_cb_count = HOOK_FG_CALLBACK_COUNT
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
+                LAST_FG_CALLBACK_MS.store(now_ms, Ordering::Relaxed);
+                if WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Relaxed) != 0 {
+                    WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
+                    LAST_WATCHDOG_CB_COUNT.store(u64::MAX, Ordering::Release);
+                }
+                if HOOK_BLOCKED_REPORTED.load(Ordering::Acquire)
+                    && HOOK_BLOCKED_REPORTED.swap(false, Ordering::AcqRel)
+                    && let Some(tx) = EMIT_TX.get()
+                {
+                    let _ = tx.try_send(HookWorkerMsg::NotifyHookStatus {
+                        blocked: false,
+                        cb_count,
+                        fg_cb_count,
+                    });
+                }
+            }
+        }
         let is_down = match w_param {
             WM_KEYDOWN | WM_SYSKEYDOWN => true,
             WM_KEYUP | WM_SYSKEYUP => false,
@@ -2038,6 +2159,28 @@ mod imp {
         }
     }
 
+    fn emit_hook_status_event(blocked: bool, cb_count: u64, fg_cb_count: u64) {
+        let is_elevated = crate::desktop_host::is_process_elevated();
+        let payload = serde_json::json!({
+            "blocked": blocked,
+            "isElevated": is_elevated,
+            "cbCount": cb_count,
+            "fgCbCount": fg_cb_count,
+        });
+        let windows: Vec<tauri::WebviewWindow> = armed_windows_map()
+            .lock()
+            .map(|map| map.values().map(|(_, w)| w.clone()).collect())
+            .unwrap_or_default();
+        for win in windows {
+            let label = win.label().to_owned();
+            let _ = win.emit_to(
+                tauri::EventTarget::webview_window(&label),
+                "native-system-key-hook-status",
+                payload.clone(),
+            );
+        }
+    }
+
     fn ensure_hook_workers_started() -> u32 {
         let existing_tid = HOOK_THREAD_ID.load(Ordering::Acquire);
         if existing_tid != 0 {
@@ -2119,6 +2262,7 @@ mod imp {
                                 reason_code,
                                 hook_active,
                                 cb_count,
+                                fg_cb_count,
                                 last_cb_age_ms,
                                 raw_fg,
                                 focus_hwnd,
@@ -2140,8 +2284,9 @@ mod imp {
                                 let self_pid = std::process::id();
                                 let is_elevated = crate::desktop_host::is_process_elevated();
                                 let armed_hwnds = format_armed_hwnds_hex();
+                                let raw_kbd = u8::from(is_keyboard_raw_input_registered());
                                 let msg = format!(
-                                    "WH_KEYBOARD_LL refresh requested (reason={reason_str}) hook_active={hook_active} hmod_mode={hmod_mode} cb_count={cb_count} last_cb_age_ms={} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} fg_exe=\"{fg_exe}\" focus_hwnd=0x{:x} focus_pid={focus_pid} focus_exe=\"{focus_exe}\" self_pid={self_pid} is_elevated={is_elevated} armed={armed_count} armed_hwnds=[{armed_hwnds}] since_swallowed_win_ms={since_swallowed_win_ms}",
+                                    "WH_KEYBOARD_LL refresh requested (reason={reason_str}) hook_active={hook_active} hmod_mode={hmod_mode} cb_count={cb_count} fg_cb_count={fg_cb_count} last_cb_age_ms={} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} fg_exe=\"{fg_exe}\" focus_hwnd=0x{:x} focus_pid={focus_pid} focus_exe=\"{focus_exe}\" self_pid={self_pid} is_elevated={is_elevated} armed={armed_count} armed_hwnds=[{armed_hwnds}] since_swallowed_win_ms={since_swallowed_win_ms} raw_kbd={raw_kbd}",
                                     if last_cb_age_ms == u64::MAX { -1i64 } else { last_cb_age_ms as i64 },
                                     raw_fg as usize,
                                     focus_hwnd as usize,
@@ -2179,27 +2324,38 @@ mod imp {
                                 hmod_mode,
                             } => {
                                 let is_elevated = crate::desktop_host::is_process_elevated();
+                                let raw_kbd = u8::from(is_keyboard_raw_input_registered());
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Info,
                                     "input.keyhook",
                                     &format!(
-                                        "WH_KEYBOARD_LL active (armed_windows={armed_windows} hmod_mode={hmod_mode} is_elevated={is_elevated})"
+                                        "WH_KEYBOARD_LL active (armed_windows={armed_windows} hmod_mode={hmod_mode} is_elevated={is_elevated} raw_kbd={raw_kbd})"
                                     ),
                                 );
                             }
                             HookWorkerMsg::DiagHookBlockedHint {
                                 cb_count,
+                                fg_cb_count,
                                 raw_fg,
                                 hmod_mode,
                             } => {
+                                HOOK_BLOCKED_REPORTED.store(true, Ordering::Release);
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Warn,
                                     "input.keyhook",
                                     &format!(
-                                        "WH_KEYBOARD_LL callbacks blocked while foreground matches armed window (cb_count={cb_count} fg=0x{:x} hmod_mode={hmod_mode}): likely blocked by third-party keyboard/anti-keylogger protection (360/火绒/网银安全键盘) for kuku-remote-app.exe",
+                                        "WH_KEYBOARD_LL callbacks blocked while foreground matches armed window (cb_count={cb_count} fg_cb_count={fg_cb_count} fg=0x{:x} hmod_mode={hmod_mode}): likely blocked by third-party keyboard/anti-keylogger protection (360/火绒/网银安全键盘) for kuku-remote-app.exe",
                                         raw_fg as usize
                                     ),
                                 );
+                                emit_hook_status_event(true, cb_count, fg_cb_count);
+                            }
+                            HookWorkerMsg::NotifyHookStatus {
+                                blocked,
+                                cb_count,
+                                fg_cb_count,
+                            } => {
+                                emit_hook_status_event(blocked, cb_count, fg_cb_count);
                             }
                             HookWorkerMsg::ReassertImeSuppression { target_top_hwnd } => {
                                 let win_opt = armed_windows_map().lock().ok().and_then(|map| {
@@ -2218,15 +2374,16 @@ mod imp {
                                         )
                                         .is_ok()
                                 {
-                                    let _ = std::thread::Builder::new()
-                                        .name("kuku-win-ime-reassert".into())
-                                        .spawn(move || {
+                                    let _ = kuku_remote_backend::thread_guard::spawn_guarded_once(
+                                        "kuku-win-ime-reassert",
+                                        move || {
                                             std::thread::sleep(std::time::Duration::from_millis(25));
                                             IME_REASSERT_PENDING.store(false, Ordering::Release);
                                             if is_desired_ime_suppress(win.label()) {
                                                 schedule_window_ime_sync(win);
                                             }
-                                        });
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -2261,7 +2418,7 @@ mod imp {
                 if ARMED_COUNT.load(Ordering::Acquire) > 0 {
                     (*ptr::addr_of_mut!(THREAD_LOCAL_FILTER))
                         .seed_os_modifiers(query_async_os_modifiers());
-                    active_hook = try_install_low_level_keyboard_hook();
+                    active_hook = try_install_low_level_keyboard_hook(false);
                 }
 
                 let mut msg = WINMSG::default();
@@ -2271,10 +2428,11 @@ mod imp {
                         if want && active_hook.is_null() {
                             (*ptr::addr_of_mut!(THREAD_LOCAL_FILTER))
                                 .seed_os_modifiers(query_async_os_modifiers());
-                            active_hook = try_install_low_level_keyboard_hook();
+                            active_hook = try_install_low_level_keyboard_hook(false);
                         } else if !want && !active_hook.is_null() {
                             let _ = UnhookWindowsHookEx(active_hook);
                             active_hook = ptr::null_mut();
+                            HOOK_ACTIVE.store(false, Ordering::Release);
                             let filter = &mut *ptr::addr_of_mut!(THREAD_LOCAL_FILTER);
                             emit_drained_swallowed_releases(filter);
                             filter.reset();
@@ -2288,19 +2446,39 @@ mod imp {
                             let now_ms = monotonic_ms();
                             let reason_code = if msg.w_param == 0 { 1 } else { msg.w_param };
                             let cb_count = HOOK_CALLBACK_COUNT.load(Ordering::Relaxed);
+                            let fg_cb_count = HOOK_FG_CALLBACK_COUNT.load(Ordering::Relaxed);
                             let raw_fg = GetForegroundWindow();
                             if matches!(reason_code, 3 | 4) {
                                 let fg_matches_armed =
                                     !raw_fg.is_null() && match_armed_hwnd_chain(raw_fg).is_some();
+                                let prev_cb_count =
+                                    LAST_WATCHDOG_CB_COUNT.swap(fg_cb_count, Ordering::AcqRel);
+                                if reason_code == 3 {
+                                    if fg_matches_armed && prev_cb_count == fg_cb_count {
+                                        WATCHDOG_ZERO_DELTA_STREAK.fetch_add(1, Ordering::AcqRel);
+                                    } else if prev_cb_count != u64::MAX
+                                        && fg_cb_count > prev_cb_count
+                                    {
+                                        WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
+                                    }
+                                } else if super::should_advance_leak_zero_delta_streak(
+                                    reason_code,
+                                    fg_matches_armed,
+                                    prev_cb_count,
+                                    fg_cb_count,
+                                ) {
+                                    WATCHDOG_ZERO_DELTA_STREAK.fetch_add(1, Ordering::AcqRel);
+                                }
                                 if leak_detector.observe(
                                     reason_code,
                                     !active_hook.is_null(),
                                     fg_matches_armed,
-                                    cb_count,
+                                    fg_cb_count,
                                 ) && let Some(tx) = EMIT_TX.get()
                                 {
                                     let _ = tx.try_send(HookWorkerMsg::DiagHookBlockedHint {
                                         cb_count,
+                                        fg_cb_count,
                                         raw_fg: raw_fg as isize,
                                         hmod_mode: hook_hmod_mode_str(),
                                     });
@@ -2334,6 +2512,7 @@ mod imp {
                                     reason_code,
                                     hook_active: !active_hook.is_null(),
                                     cb_count,
+                                    fg_cb_count,
                                     last_cb_age_ms,
                                     raw_fg: raw_fg as isize,
                                     focus_hwnd: raw_focus as isize,
@@ -2345,7 +2524,7 @@ mod imp {
                             }
                             if active_hook.is_null() {
                                 filter.seed_os_modifiers(query_async_os_modifiers());
-                                active_hook = try_install_low_level_keyboard_hook();
+                                active_hook = try_install_low_level_keyboard_hook(false);
                             } else {
                                 let force_rearm = matches!(reason_code, 2..=4);
                                 if force_rearm
@@ -2372,7 +2551,8 @@ mod imp {
                                     // Make-before-break: install replacement hook BEFORE unhooking
                                     // the active hook so there is zero unhooked race window and
                                     // transient install failures never leave `active_hook = NULL`.
-                                    let new_hook = try_install_low_level_keyboard_hook();
+                                    let new_hook =
+                                        try_install_low_level_keyboard_hook(!active_hook.is_null());
                                     if !new_hook.is_null() {
                                         let _ = UnhookWindowsHookEx(active_hook);
                                         active_hook = new_hook;
@@ -2388,6 +2568,14 @@ mod imp {
 
                 if !active_hook.is_null() {
                     let _ = UnhookWindowsHookEx(active_hook);
+                }
+                if let Ok(mut g) = pair_ref.0.lock() {
+                    *g = 0;
+                    HOOK_ACTIVE.store(false, Ordering::Release);
+                    HOOK_THREAD_ID.store(0, Ordering::Release);
+                } else {
+                    HOOK_ACTIVE.store(false, Ordering::Release);
+                    HOOK_THREAD_ID.store(0, Ordering::Release);
                 }
             });
         if let Err(e) = spawn_res {
@@ -2408,34 +2596,86 @@ mod imp {
         *guard
     }
 
-    fn try_install_low_level_keyboard_hook() -> *mut c_void {
+    fn sync_nohotkeys_fallback_for_hook_state(hook_installed: bool) {
+        if !super::should_register_raw_input_nohotkeys(hook_installed) {
+            let had_desired = DESIRED_NOHOTKEYS_HWND.swap(0, Ordering::AcqRel) != 0;
+            if (had_desired || is_keyboard_raw_input_registered())
+                && let Some(win) = armed_windows_map()
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.values().next().map(|(_, w)| w.clone()))
+            {
+                schedule_raw_input_nohotkeys_sync(&win);
+            }
+            return;
+        }
+        let target = armed_windows_map()
+            .lock()
+            .ok()
+            .and_then(|map| map.values().find(|(h, _)| *h != 0).cloned());
+        if let Some((top_hwnd, win)) = target {
+            DESIRED_NOHOTKEYS_HWND.store(top_hwnd, Ordering::Release);
+            schedule_raw_input_nohotkeys_sync(&win);
+        }
+    }
+
+    fn try_install_low_level_keyboard_hook(has_existing_active_hook: bool) -> *mut c_void {
         unsafe {
-            // Try `GetModuleHandleW(NULL)` first so security/anti-keylogger filters can attribute
-            // the hook cleanly to our EXE module, falling back to `NULL` only if that fails.
-            let hmod = GetModuleHandleW(ptr::null());
-            let (mut hook, mut hmod_mode_code) = if !hmod.is_null() {
+            let prefer_null = super::should_prefer_null_hmod_on_hook_retry(
+                WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Acquire),
+            );
+            let (mut hook, mut hmod_mode_code) = if prefer_null {
                 (
-                    SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, hmod, 0),
-                    1u8,
+                    SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, ptr::null_mut(), 0),
+                    2u8,
                 )
             } else {
-                (ptr::null_mut(), 0u8)
+                // Try `GetModuleHandleW(NULL)` first so security/anti-keylogger filters can attribute
+                // the hook cleanly to our EXE module, falling back to `NULL` only if that fails.
+                let hmod = GetModuleHandleW(ptr::null());
+                if !hmod.is_null() {
+                    (
+                        SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, hmod, 0),
+                        1u8,
+                    )
+                } else {
+                    (ptr::null_mut(), 0u8)
+                }
             };
             if hook.is_null() {
-                let fallback_hook = SetWindowsHookExW(
-                    WH_KEYBOARD_LL,
-                    low_level_keyboard_proc,
-                    ptr::null_mut(),
-                    0,
-                );
-                if !fallback_hook.is_null() {
-                    hook = fallback_hook;
-                    hmod_mode_code = 2u8;
+                if prefer_null {
+                    let hmod = GetModuleHandleW(ptr::null());
+                    if !hmod.is_null() {
+                        let fallback_hook =
+                            SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, hmod, 0);
+                        if !fallback_hook.is_null() {
+                            hook = fallback_hook;
+                            hmod_mode_code = 1u8;
+                        }
+                    }
+                } else {
+                    let fallback_hook = SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        low_level_keyboard_proc,
+                        ptr::null_mut(),
+                        0,
+                    );
+                    if !fallback_hook.is_null() {
+                        hook = fallback_hook;
+                        hmod_mode_code = 2u8;
+                    }
                 }
             }
-            if hook.is_null() {
-                let err = GetLastError();
-                LAST_HOOK_HMOD_MODE.store(0, Ordering::Release);
+            let hook_installed = !hook.is_null();
+            let err = if hook_installed { 0 } else { GetLastError() };
+            if hook_installed || !has_existing_active_hook {
+                HOOK_ACTIVE.store(hook_installed, Ordering::Release);
+                sync_nohotkeys_fallback_for_hook_state(hook_installed);
+            }
+            if !hook_installed {
+                if !has_existing_active_hook {
+                    LAST_HOOK_HMOD_MODE.store(0, Ordering::Release);
+                }
                 if let Some(tx) = EMIT_TX.get() {
                     let _ = tx.try_send(HookWorkerMsg::DiagHookInstallFailed { err });
                 }
@@ -2539,10 +2779,14 @@ mod imp {
             )
         };
 
-        if let Some(top_hwnd) = armed_top_hwnd {
-            WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
-            LAST_WATCHDOG_CB_COUNT.store(u64::MAX, Ordering::Release);
-            DESIRED_NOHOTKEYS_HWND.store(top_hwnd, Ordering::Release);
+        if armed_top_hwnd.is_some() {
+            if super::should_reset_watchdog_streak_on_arm(true, was_already_armed) {
+                WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
+                LAST_WATCHDOG_CB_COUNT.store(u64::MAX, Ordering::Release);
+            }
+            // Keep `RIDEV_NOHOTKEYS` unregistered while `WH_KEYBOARD_LL` is active/expected;
+            // `try_install_low_level_keyboard_hook` enables it only if hook installation fails.
+            DESIRED_NOHOTKEYS_HWND.store(0, Ordering::Release);
             schedule_raw_input_nohotkeys_sync(window);
         } else if !enabled {
             let cur_desired = DESIRED_NOHOTKEYS_HWND.load(Ordering::Acquire);
@@ -2589,9 +2833,22 @@ mod imp {
         let Some((top_hwnd, win)) = win_opt else {
             return;
         };
-        WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
-        LAST_WATCHDOG_CB_COUNT.store(u64::MAX, Ordering::Release);
-        DESIRED_NOHOTKEYS_HWND.store(top_hwnd, Ordering::Release);
+        // Keep `null_fallback` (mode 2) sticky across focus bounces so a working fallback
+        // hook does not snap back to `exe_module`.
+        if LAST_HOOK_HMOD_MODE.load(Ordering::Acquire) != 2
+            && super::should_reset_watchdog_streak_on_focus(
+                HOOK_FG_CALLBACK_COUNT.load(Ordering::Relaxed),
+                LAST_WATCHDOG_CB_COUNT.load(Ordering::Acquire),
+            )
+        {
+            WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
+            LAST_WATCHDOG_CB_COUNT.store(u64::MAX, Ordering::Release);
+        }
+        if super::should_register_raw_input_nohotkeys(HOOK_ACTIVE.load(Ordering::Acquire)) {
+            DESIRED_NOHOTKEYS_HWND.store(top_hwnd, Ordering::Release);
+        } else {
+            DESIRED_NOHOTKEYS_HWND.store(0, Ordering::Release);
+        }
         schedule_raw_input_nohotkeys_sync(&win);
         if is_desired_ime_suppress(window_label) {
             schedule_window_ime_sync(win);
@@ -2635,30 +2892,16 @@ mod imp {
         if cfg!(test) || ARMED_COUNT.load(Ordering::Acquire) == 0 {
             return;
         }
-        let cb_count = HOOK_CALLBACK_COUNT.load(Ordering::Relaxed);
-        let last_cb_ms = LAST_CALLBACK_MS.load(Ordering::Relaxed);
+        let fg_cb_count = HOOK_FG_CALLBACK_COUNT.load(Ordering::Relaxed);
+        let last_fg_cb_ms = LAST_FG_CALLBACK_MS.load(Ordering::Relaxed);
         let now_ms = monotonic_ms();
-        if !super::is_hook_liveness_stale(cb_count, last_cb_ms, now_ms) {
+        if !super::is_hook_liveness_stale(fg_cb_count, last_fg_cb_ms, now_ms) {
             return;
         }
         let prev_streak = WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Acquire);
         let interval_ms = super::watchdog_rearm_interval_ms(prev_streak);
         if !try_claim_diag_window(&LAST_WATCHDOG_REARM_MS, now_ms, interval_ms) {
             return;
-        }
-        let prev_cb = LAST_WATCHDOG_CB_COUNT.swap(cb_count, Ordering::AcqRel);
-        if prev_cb == cb_count {
-            let mut cur = WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Acquire);
-            while let Err(next) = WATCHDOG_ZERO_DELTA_STREAK.compare_exchange_weak(
-                cur,
-                cur.saturating_add(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                cur = next;
-            }
-        } else {
-            WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
         }
         let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
         if tid != 0 {
@@ -3123,6 +3366,7 @@ impl MacSystemKeyFilter {
             || any_cmd
             || (any_ctrl && !any_cmd && (keycode == 0x31 || matches!(keycode, 0x7B..=0x7E)))
             || (any_alt && !any_cmd && keycode == 0x31)
+            || (any_alt && !any_cmd && keycode == 0x30)
             || (any_ctrl && !any_alt && !any_cmd && keycode == 0x30);
 
         self.phys_mods = next_mods;
@@ -4710,6 +4954,51 @@ mod tests {
     }
 
     #[test]
+    fn mac_cg_tap_swallows_option_tab_and_option_shift_tab_with_held_alt() {
+        let mut f = MacSystemKeyFilter::new();
+        // Option (0x3A) down -> not swallowed itself, updates phys_mods.
+        assert_eq!(f.process_key(0x3A, 0x0008_0000, true, false, true), (false, None));
+        // Option+Tab (0x30) down/up -> swallowed!
+        assert_eq!(
+            f.process_key(0x30, 0x0008_0000, true, false, true),
+            (true, Some(("Tab", false, MOD_LALT)))
+        );
+        assert_eq!(
+            f.process_key(0x30, 0x0008_0000, false, false, true),
+            (true, Some(("Tab", false, MOD_LALT)))
+        );
+        // Second Tab tap while Option still held -> swallowed again!
+        assert_eq!(
+            f.process_key(0x30, 0x0008_0000, true, false, true),
+            (true, Some(("Tab", false, MOD_LALT)))
+        );
+        assert_eq!(
+            f.process_key(0x30, 0x0008_0000, false, false, true),
+            (true, Some(("Tab", false, MOD_LALT)))
+        );
+        // Option+Shift+Tab -> swallowed with MOD_LALT | MOD_LSHIFT!
+        assert_eq!(
+            f.process_key(0x38, 0x000A_0000, true, false, true),
+            (false, None)
+        );
+        assert_eq!(
+            f.process_key(0x30, 0x000A_0000, true, false, true),
+            (true, Some(("Tab", false, MOD_LALT | MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x30, 0x000A_0000, false, false, true),
+            (true, Some(("Tab", false, MOD_LALT | MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x38, 0x0008_0000, false, false, true),
+            (false, None)
+        );
+        // Option up -> clears MOD_LALT cleanly.
+        assert_eq!(f.process_key(0x3A, 0, false, false, true), (false, None));
+        assert_eq!(f.phys_mods, 0);
+    }
+
+    #[test]
     fn win_self_injected_helper_distinguishes_kuku_sendinput_from_oem() {
         assert!(is_self_injected_kuku_key(
             LLKHF_INJECTED,
@@ -4722,6 +5011,58 @@ mod tests {
         assert!(!is_self_injected_kuku_key(LLKHF_INJECTED, 0));
         assert!(!is_self_injected_kuku_key(0, KUKU_SYNTHETIC_WIN_EXTRA_INFO));
         assert!(!is_self_injected_kuku_key(0, 0));
+    }
+
+    #[test]
+    fn win_nohotkeys_disabled_while_hook_installed_and_hmod_alternates_on_retry() {
+        assert!(!should_register_raw_input_nohotkeys(true));
+        assert!(should_register_raw_input_nohotkeys(false));
+
+        assert!(!should_prefer_null_hmod_on_hook_retry(0));
+        assert!(should_prefer_null_hmod_on_hook_retry(1));
+        assert!(!should_prefer_null_hmod_on_hook_retry(2));
+        assert!(should_prefer_null_hmod_on_hook_retry(3));
+
+        assert!(should_reset_watchdog_streak_on_arm(true, false));
+        assert!(!should_reset_watchdog_streak_on_arm(true, true));
+        assert!(!should_reset_watchdog_streak_on_arm(false, false));
+
+        assert!(should_advance_leak_zero_delta_streak(4, true, u64::MAX, 0));
+        assert!(should_advance_leak_zero_delta_streak(4, true, 12, 12));
+        assert!(!should_advance_leak_zero_delta_streak(4, true, 12, 15));
+        assert!(!should_advance_leak_zero_delta_streak(4, false, 12, 12));
+        assert!(!should_advance_leak_zero_delta_streak(3, true, 12, 12));
+    }
+
+    #[test]
+    fn win_watchdog_streak_on_focus_resets_only_when_fg_callbacks_resume() {
+        // Before watchdog has sampled (sentinel u64::MAX), streak is already 0 -> no-op.
+        assert!(!should_reset_watchdog_streak_on_focus(0, u64::MAX));
+        assert!(!should_reset_watchdog_streak_on_focus(42, u64::MAX));
+        // Focus bounced back from Alt+Tab with no new foreground callbacks -> preserve streak.
+        assert!(!should_reset_watchdog_streak_on_focus(0, 0));
+        assert!(!should_reset_watchdog_streak_on_focus(5, 5));
+        assert!(!should_reset_watchdog_streak_on_focus(4, 5));
+        // Foreground callbacks genuinely resumed -> safe to clear streak.
+        assert!(should_reset_watchdog_streak_on_focus(1, 0));
+        assert!(should_reset_watchdog_streak_on_focus(6, 5));
+    }
+
+    #[test]
+    fn win_zero_delta_detector_triggers_on_frozen_fg_count_and_recovers_on_advance() {
+        let mut det = WinZeroDeltaLeakDetector::new();
+        // Global callbacks may advance (e.g., unfocused Alt+Tab), while fg_cb_count stays frozen at 3.
+        assert!(!det.observe(3, true, true, 3));
+        assert!(!det.observe(3, true, true, 3));
+        assert!(det.observe(3, true, true, 3));
+        // Once warned, further flat samples do not re-fire.
+        assert!(!det.observe(3, true, true, 3));
+        // Fresh detector observing fg_cb_count advancing recovers without warning.
+        let mut recovering = WinZeroDeltaLeakDetector::new();
+        assert!(!recovering.observe(3, true, true, 3));
+        assert!(!recovering.observe(3, true, true, 3));
+        assert!(!recovering.observe(3, true, true, 4));
+        assert!(!recovering.observe(3, true, true, 4));
     }
 
 }

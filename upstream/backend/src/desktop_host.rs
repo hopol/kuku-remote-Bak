@@ -35,12 +35,28 @@ pub struct DesktopMonitorInfo {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub pixel_width: u32,
+    #[serde(default)]
+    pub pixel_height: u32,
     pub origin_x: i32,
     pub origin_y: i32,
     pub refresh_rate: u32,
     pub is_primary: bool,
     pub is_virtual: bool,
     pub native_id: u64,
+}
+
+impl DesktopMonitorInfo {
+    /// Returns physical framebuffer pixel dimensions when available (`> 0`),
+    /// falling back to logical `(width, height)` on 1x or non-HiDPI platforms.
+    pub fn effective_pixel_resolution(&self) -> (u32, u32) {
+        if self.pixel_width > 0 && self.pixel_height > 0 {
+            (self.pixel_width, self.pixel_height)
+        } else {
+            (self.width, self.height)
+        }
+    }
 }
 
 /// Computes the global virtual-desktop bounding box across all connected physical/virtual displays
@@ -85,6 +101,8 @@ pub fn compute_virtual_desktop_bounds(
         name: "All Displays".to_owned(),
         width: total_w,
         height: total_h,
+        pixel_width: 0,
+        pixel_height: 0,
         origin_x,
         origin_y,
         refresh_rate: if max_hz > 0 { max_hz } else { 60 },
@@ -414,6 +432,18 @@ pub(crate) fn should_respawn_bound_input_worker(
             .is_some_and(|d| !d.is_empty() && !bound_desktop.eq_ignore_ascii_case(d))
 }
 
+/// State for quantizing sub-`WHEEL_DELTA` (`< 120`) scroll events into exact `±120 * k`
+/// Win32 detents when targeting integer-division Win32 consumers (Android emulators such as
+/// LDPlayer / MuMu / BlueStacks / Nox / MEmu and hypervisor VM guest viewports).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WinWheelDetentQuantizer {
+    pub accum_v: f32,
+    pub accum_h: f32,
+    pub last_ms: u64,
+    pub smooth_until_v_ms: u64,
+    pub smooth_until_h_ms: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DesktopInputState {
     pub last_buttons: u8,
@@ -433,6 +463,91 @@ pub struct DesktopInputState {
     pub pending_caps_sync: Option<(bool, u64)>,
     #[cfg(target_os = "windows")]
     pub pending_num_sync: Option<(bool, u64)>,
+    #[cfg(target_os = "windows")]
+    pub routed_via_uac_bridge: bool,
+    #[cfg(target_os = "windows")]
+    pub uac_bridge_buttons: u8,
+    #[cfg(target_os = "windows")]
+    pub uac_bridge_mods: u8,
+    #[cfg(target_os = "windows")]
+    pub win_wheel_quantizer: WinWheelDetentQuantizer,
+}
+
+/// Returns `true` when Windows UIPI requires a `SYSTEM` + `TokenUIAccess = 1` bridge process
+/// to deliver `SendInput` from `(own_il_rid, own_uiaccess)` to `(target_il_rid, target_uiaccess)`.
+///
+/// Windows `win32k` permits direct injection iff `caller_il >= target_il` AND
+/// `(caller_uiaccess >= target_uiaccess || caller_il >= SECURITY_MANDATORY_SYSTEM_RID)`.
+/// Elevated Admin hosts run at `High` (`0x3000`, `UIAccess = 0`), which CANNOT inject into
+/// `consent.exe` (`System` `0x4000`, `UIAccess = 1`) even on `WinSta0\Default`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn uipi_requires_system_bridge(
+    own_il_rid: u32,
+    own_uiaccess: bool,
+    target_il_rid: u32,
+    target_uiaccess: bool,
+) -> bool {
+    const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
+    target_il_rid > own_il_rid
+        || (target_uiaccess && !own_uiaccess && own_il_rid < SECURITY_MANDATORY_SYSTEM_RID)
+}
+
+/// Returns `true` when a `HidKey` press represents a Windows 10/11 system task-switching chord
+/// (`Alt+Tab`, `Alt+Shift+Tab`, `Alt+Esc`, `Win+Tab`) that `explorer.exe` ignores unless injected
+/// from a process token with `TokenUIAccess = 1`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_windows_uiaccess_task_switch_hid(
+    own_uiaccess: bool,
+    usb_hid_usage: u16,
+    pressed: bool,
+    packet_modifiers: u8,
+    held_modifier_mask: u8,
+) -> bool {
+    if own_uiaccess || !pressed {
+        return false;
+    }
+    let eff_mods = packet_modifiers | held_modifier_mask;
+    let alt_or_win_held = (eff_mods & (0x04 | 0x40 | 0x08 | 0x80)) != 0;
+    alt_or_win_held && matches!(usb_hid_usage, 0x2B | 0x29)
+}
+
+/// Returns `true` when a named key-combo string targets the Windows 10/11 task switcher
+/// (`alt+tab`, `alt+shift+tab`, `alt+esc`, `win+tab`, etc.) and the caller lacks `TokenUIAccess`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_windows_uiaccess_task_switch_combo(own_uiaccess: bool, combo: &str) -> bool {
+    if own_uiaccess {
+        return false;
+    }
+    let mut has_alt_or_win = false;
+    let mut has_tab_or_esc = false;
+    for raw in combo.split(['+', '-']) {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "alt" | "lalt" | "ralt" | "option" | "win" | "lwin" | "rwin" | "meta" | "super"
+            | "cmd" => has_alt_or_win = true,
+            "tab" | "esc" | "escape" => has_tab_or_esc = true,
+            _ => {}
+        }
+    }
+    has_alt_or_win && has_tab_or_esc
+}
+
+/// Expands a `held_modifier_mask` bitfield (`0x01..=0x80`) into USB HID modifier usages (`0xE0..=0xE7`)
+/// so modifiers held locally can be asserted cleanly on `--uac-desktop-worker` on bridge entry.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn held_modifier_hid_usages_from_mask(mask: u8) -> Vec<u16> {
+    const MAP: [(u8, u16); 8] = [
+        (0x01, 0xE0),
+        (0x02, 0xE1),
+        (0x04, 0xE2),
+        (0x08, 0xE3),
+        (0x10, 0xE4),
+        (0x20, 0xE5),
+        (0x40, 0xE6),
+        (0x80, 0xE7),
+    ];
+    MAP.into_iter()
+        .filter_map(|(bit, usage)| ((mask & bit) != 0).then_some(usage))
+        .collect()
 }
 
 /// Reconciles `held_modifier_mask` against an incoming `KrpInputPacket::HidKey` packet so that a
@@ -597,6 +712,401 @@ pub fn translate_desktop_multitouch_packet(
     })
 }
 
+/// Returns `true` when the current desktop host supports native OS multi-touch injection
+/// (`InitializeTouchInjection` / `InjectTouchInput` on Windows 8+).
+pub fn supports_native_multitouch() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        platform::supports_native_multitouch()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_MAX_TOUCH_CONTACTS: usize = 10;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_PT_TOUCH: u32 = 2;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_INRANGE: u32 = 0x2;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_INCONTACT: u32 = 0x4;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_PRIMARY: u32 = 0x2000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_CONFIDENCE: u32 = 0x4000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_CANCELED: u32 = 0x8000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_DOWN: u32 = 0x10000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_UPDATE: u32 = 0x20000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_UP: u32 = 0x40000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_TOUCH_MASK_CONTACTAREA: u32 = 0x1;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_TOUCH_MASK_ORIENTATION: u32 = 0x2;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_TOUCH_MASK_PRESSURE: u32 = 0x4;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_TOUCH_FEEDBACK_DEFAULT: u32 = 0x1;
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WinPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WinRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Exact Win32 `POINTER_INFO` ABI (`winuser.h`, 96 bytes on 64-bit Windows).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WinPointerInfo {
+    pub pointer_type: u32,
+    pub pointer_id: u32,
+    pub frame_id: u32,
+    pub pointer_flags: u32,
+    pub source_device: *mut std::ffi::c_void,
+    pub hwnd_target: *mut std::ffi::c_void,
+    pub pt_pixel_location: WinPoint,
+    pub pt_himetric_location: WinPoint,
+    pub pt_pixel_location_raw: WinPoint,
+    pub pt_himetric_location_raw: WinPoint,
+    pub dw_time: u32,
+    pub history_count: u32,
+    pub input_data: i32,
+    pub dw_key_states: u32,
+    pub performance_count: u64,
+    pub button_change_type: i32,
+}
+
+/// Exact Win32 `POINTER_TOUCH_INFO` ABI (`winuser.h`, 144 bytes on 64-bit Windows).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WinPointerTouchInfo {
+    pub pointer_info: WinPointerInfo,
+    pub touch_flags: u32,
+    pub touch_mask: u32,
+    pub rc_contact: WinRect,
+    pub rc_contact_raw: WinRect,
+    pub orientation: u32,
+    pub pressure: u32,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WinTouchContactInput {
+    pub slot: u32,
+    pub tracking_id: i32,
+    pub px: i32,
+    pub py: i32,
+    pub pressure: u16,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+struct ActiveWinTouch {
+    tracking_id: i32,
+    px: i32,
+    py: i32,
+    pressure: u16,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn make_win_pointer_touch_info(
+    pointer_id: u32,
+    pointer_flags: u32,
+    px: i32,
+    py: i32,
+    pressure_raw: u16,
+    active: bool,
+) -> WinPointerTouchInfo {
+    let rc = WinRect {
+        left: px.saturating_sub(2),
+        top: py.saturating_sub(2),
+        right: px.saturating_add(2),
+        bottom: py.saturating_add(2),
+    };
+    let pressure = if active {
+        ((u32::from(pressure_raw) * 1024) / 1000).clamp(1, 1024)
+    } else {
+        0
+    };
+    WinPointerTouchInfo {
+        pointer_info: WinPointerInfo {
+            pointer_type: WIN_PT_TOUCH,
+            pointer_id,
+            frame_id: 0,
+            pointer_flags,
+            source_device: std::ptr::null_mut(),
+            hwnd_target: std::ptr::null_mut(),
+            pt_pixel_location: WinPoint { x: px, y: py },
+            pt_himetric_location: WinPoint { x: 0, y: 0 },
+            pt_pixel_location_raw: WinPoint { x: px, y: py },
+            pt_himetric_location_raw: WinPoint { x: 0, y: 0 },
+            dw_time: 0,
+            history_count: 0,
+            input_data: 0,
+            dw_key_states: 0,
+            performance_count: 0,
+            button_change_type: 0,
+        },
+        touch_flags: 0,
+        touch_mask: WIN_TOUCH_MASK_CONTACTAREA | WIN_TOUCH_MASK_ORIENTATION | WIN_TOUCH_MASK_PRESSURE,
+        rc_contact: rc,
+        rc_contact_raw: rc,
+        orientation: 90,
+        pressure,
+    }
+}
+
+/// Stateful per-slot Windows `InjectTouchInput` frame builder (pure, cross-platform testable).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Default)]
+pub struct WinTouchState {
+    active: [Option<ActiveWinTouch>; WIN_MAX_TOUCH_CONTACTS],
+    primary_slot: Option<usize>,
+    pub initialized: bool,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl WinTouchState {
+    pub fn has_active(&self) -> bool {
+        self.active.iter().any(|c| c.is_some())
+    }
+
+    pub fn clear_active(&mut self) {
+        self.active = [None; WIN_MAX_TOUCH_CONTACTS];
+        self.primary_slot = None;
+    }
+
+    /// Builds an optional rollover-cancel pre-frame and the primary `InjectTouchInput` frame.
+    ///
+    /// Guarantees:
+    /// - Idle lift sweeps (`!self.has_active()` and no incoming active contact) return `(None, vec![])`.
+    /// - Duplicate slot entries in one batch collapse with last-entry-wins semantics.
+    /// - `tracking_id` changes on an active slot emit a pre-frame lifting the old contact with
+    ///   `UP | CANCELED` while keeping other active fingers as `UPDATE | INRANGE | INCONTACT | CONFIDENCE`.
+    /// - Every currently active finger is included in the primary frame so Windows never drops
+    ///   untouched contacts during multi-finger gestures.
+    /// - At most one contact per frame carries `WIN_POINTER_FLAG_PRIMARY`, locked to the initial
+    ///   contact slot until it lifts/cancels; remaining contacts are never promoted mid-gesture.
+    pub fn build_frames(
+        &mut self,
+        incoming: &[WinTouchContactInput],
+    ) -> (Option<Vec<WinPointerTouchInfo>>, Vec<WinPointerTouchInfo>) {
+        let mut dedup: [Option<WinTouchContactInput>; WIN_MAX_TOUCH_CONTACTS] =
+            [None; WIN_MAX_TOUCH_CONTACTS];
+        for item in incoming {
+            let idx = item.slot as usize;
+            if idx < WIN_MAX_TOUCH_CONTACTS {
+                dedup[idx] = Some(*item);
+            }
+        }
+
+        let any_incoming_active = dedup
+            .iter()
+            .flatten()
+            .any(|c| c.tracking_id >= 0 && c.pressure > 0);
+        if !self.has_active() && !any_incoming_active {
+            return (None, Vec::new());
+        }
+        if let Some(p) = self.primary_slot
+            && self.active.get(p).copied().flatten().is_none()
+        {
+            self.primary_slot = None;
+        }
+
+        let mut rollover_slots = [false; WIN_MAX_TOUCH_CONTACTS];
+        let mut has_rollover = false;
+        for i in 0..WIN_MAX_TOUCH_CONTACTS {
+            if let (Some(prev), Some(inp)) = (self.active[i], dedup[i])
+                && inp.tracking_id >= 0
+                && inp.pressure > 0
+                && inp.tracking_id != prev.tracking_id
+            {
+                rollover_slots[i] = true;
+                has_rollover = true;
+            }
+        }
+
+        let pre_frame = if has_rollover {
+            let pre_primary = self.primary_slot;
+            let mut frame = Vec::new();
+            for (i, (&is_rollover, active_slot)) in rollover_slots
+                .iter()
+                .zip(self.active.iter())
+                .enumerate()
+            {
+                if let Some(prev) = *active_slot {
+                    let primary_flag = if pre_primary == Some(i) {
+                        WIN_POINTER_FLAG_PRIMARY
+                    } else {
+                        0
+                    };
+                    if is_rollover {
+                        frame.push(make_win_pointer_touch_info(
+                            i as u32,
+                            WIN_POINTER_FLAG_UP | WIN_POINTER_FLAG_CANCELED | primary_flag,
+                            prev.px,
+                            prev.py,
+                            0,
+                            false,
+                        ));
+                    } else {
+                        frame.push(make_win_pointer_touch_info(
+                            i as u32,
+                            WIN_POINTER_FLAG_UPDATE
+                                | WIN_POINTER_FLAG_INRANGE
+                                | WIN_POINTER_FLAG_INCONTACT
+                                | WIN_POINTER_FLAG_CONFIDENCE
+                                | primary_flag,
+                            prev.px,
+                            prev.py,
+                            prev.pressure,
+                            true,
+                        ));
+                    }
+                }
+            }
+            for (i, (&is_rollover, active_slot)) in rollover_slots
+                .iter()
+                .zip(self.active.iter_mut())
+                .enumerate()
+            {
+                if is_rollover {
+                    *active_slot = None;
+                    if self.primary_slot == Some(i) {
+                        self.primary_slot = None;
+                    }
+                }
+            }
+            Some(frame)
+        } else {
+            None
+        };
+
+        if self.primary_slot.is_none() && !self.has_active() {
+            self.primary_slot = dedup.iter().enumerate().find_map(|(i, entry)| match *entry {
+                Some(inp) if inp.tracking_id >= 0 && inp.pressure > 0 => Some(i),
+                _ => None,
+            });
+        }
+        let frame_primary = self.primary_slot;
+
+        let mut primary_frame = Vec::new();
+        for (i, entry) in dedup.iter().enumerate() {
+            let primary_flag = if frame_primary == Some(i) {
+                WIN_POINTER_FLAG_PRIMARY
+            } else {
+                0
+            };
+            match *entry {
+                Some(inp) if inp.tracking_id >= 0 && inp.pressure > 0 => {
+                    let base = if self.active[i].is_some() {
+                        WIN_POINTER_FLAG_UPDATE
+                    } else {
+                        WIN_POINTER_FLAG_DOWN
+                    };
+                    let flags = base
+                        | WIN_POINTER_FLAG_INRANGE
+                        | WIN_POINTER_FLAG_INCONTACT
+                        | WIN_POINTER_FLAG_CONFIDENCE
+                        | primary_flag;
+                    self.active[i] = Some(ActiveWinTouch {
+                        tracking_id: inp.tracking_id,
+                        px: inp.px,
+                        py: inp.py,
+                        pressure: inp.pressure,
+                    });
+                    primary_frame.push(make_win_pointer_touch_info(
+                        i as u32,
+                        flags,
+                        inp.px,
+                        inp.py,
+                        inp.pressure,
+                        true,
+                    ));
+                }
+                Some(_) => {
+                    if let Some(prev) = self.active[i].take() {
+                        if self.primary_slot == Some(i) {
+                            self.primary_slot = None;
+                        }
+                        // Win32 InjectTouchInput requires POINTER_FLAG_UP ptPixelLocation to
+                        // exactly match the previous active frame or it returns ERROR_INVALID_PARAMETER.
+                        primary_frame.push(make_win_pointer_touch_info(
+                            i as u32,
+                            WIN_POINTER_FLAG_UP | WIN_POINTER_FLAG_CONFIDENCE | primary_flag,
+                            prev.px,
+                            prev.py,
+                            0,
+                            false,
+                        ));
+                    }
+                }
+                None => {
+                    if let Some(prev) = self.active[i] {
+                        primary_frame.push(make_win_pointer_touch_info(
+                            i as u32,
+                            WIN_POINTER_FLAG_UPDATE
+                                | WIN_POINTER_FLAG_INRANGE
+                                | WIN_POINTER_FLAG_INCONTACT
+                                | WIN_POINTER_FLAG_CONFIDENCE
+                                | primary_flag,
+                            prev.px,
+                            prev.py,
+                            prev.pressure,
+                            true,
+                        ));
+                    }
+                }
+            }
+        }
+
+        (pre_frame, primary_frame)
+    }
+
+    pub fn build_cancel_all_frame(&mut self) -> Vec<WinPointerTouchInfo> {
+        let frame_primary = self.primary_slot.take();
+        let mut frame = Vec::new();
+        for (i, slot) in self.active.iter_mut().enumerate() {
+            if let Some(prev) = slot.take() {
+                let primary_flag = if frame_primary == Some(i) {
+                    WIN_POINTER_FLAG_PRIMARY
+                } else {
+                    0
+                };
+                frame.push(make_win_pointer_touch_info(
+                    i as u32,
+                    WIN_POINTER_FLAG_UP | WIN_POINTER_FLAG_CANCELED | primary_flag,
+                    prev.px,
+                    prev.py,
+                    0,
+                    false,
+                ));
+            }
+        }
+        frame
+    }
+}
+
 /// Computes a deterministic 64-bit FNV-1a signature over a monitor topology slice so hosts can
 /// detect hotplug / resolution / DPI layout changes in `O(N)` without string allocations.
 pub fn hash_monitor_topology(monitors: &[DesktopMonitorInfo]) -> u64 {
@@ -610,6 +1120,7 @@ pub fn hash_monitor_topology(monitors: &[DesktopMonitorInfo]) -> u64 {
     for m in monitors {
         mix(m.native_id);
         mix((u64::from(m.width) << 32) | u64::from(m.height));
+        mix((u64::from(m.pixel_width) << 32) | u64::from(m.pixel_height));
         mix(((m.origin_x as i64 as u64) << 32) ^ (m.origin_y as i64 as u32 as u64));
         mix(
             u64::from(m.refresh_rate)
@@ -717,37 +1228,48 @@ pub struct WinSmartRelativeCursorSample {
     pub has_hcursor: bool,
     pub is_tight_clip: bool,
     pub is_sub_monitor_clip: bool,
+    pub cursor_in_clip_rect: bool,
+    pub is_shell_foreground: bool,
+    pub cursor_pos: (i32, i32),
+    pub remote_move_dist_px: u64,
     pub last_remote_move_ms: u64,
+    pub last_remote_key_ms: u64,
 }
 
 /// Stateful hysteresis detector that identifies when a Windows host app (e.g., FPS/3D game)
 /// has entered relative pointer capture while ignoring typing auto-hide, video player idle hide,
-/// and headless/touch cursor suppression.
+/// free-moving `cursor: none` web UIs, work-area clip rects, shell foreground, and touch suppression.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[derive(Debug, Clone, Default)]
 pub struct WinSmartRelativeCursorDetector {
     active: bool,
     hidden_since_ms: u64,
     visible_since_ms: u64,
-    hidden_motion_seen: bool,
+    hidden_anchor_pos: Option<(i32, i32)>,
+    hidden_base_move_dist_px: u64,
+    post_hide_motion_since_ms: u64,
+    max_cursor_disp_px: u64,
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 impl WinSmartRelativeCursorDetector {
     pub fn update(&mut self, sample: WinSmartRelativeCursorSample) -> bool {
-        if !sample.mouse_present || sample.cursor_suppressed {
+        if !sample.mouse_present || sample.cursor_suppressed || sample.is_shell_foreground {
             *self = Self::default();
             return false;
         }
         let cursor_hidden = !sample.cursor_showing || !sample.has_hcursor;
         if !cursor_hidden {
             self.hidden_since_ms = 0;
-            self.hidden_motion_seen = false;
+            self.hidden_anchor_pos = None;
+            self.hidden_base_move_dist_px = 0;
+            self.post_hide_motion_since_ms = 0;
+            self.max_cursor_disp_px = 0;
             if self.active {
                 if self.visible_since_ms == 0 {
                     self.visible_since_ms = sample.now_ms.max(1);
                 }
-                if sample.now_ms.saturating_sub(self.visible_since_ms) >= 100 {
+                if sample.now_ms.saturating_sub(self.visible_since_ms) >= 50 {
                     self.active = false;
                     self.visible_since_ms = 0;
                 }
@@ -758,24 +1280,468 @@ impl WinSmartRelativeCursorDetector {
         self.visible_since_ms = 0;
         if self.hidden_since_ms == 0 {
             self.hidden_since_ms = sample.now_ms.max(1);
+            self.hidden_anchor_pos = Some(sample.cursor_pos);
+            self.hidden_base_move_dist_px = sample.remote_move_dist_px;
+            self.post_hide_motion_since_ms = 0;
+            self.max_cursor_disp_px = 0;
         }
-        if sample.last_remote_move_ms >= self.hidden_since_ms
-            && sample.now_ms.saturating_sub(sample.last_remote_move_ms) <= 1500
+
+        if self.post_hide_motion_since_ms == 0
+            && sample.last_remote_move_ms <= self.hidden_since_ms.saturating_add(80)
         {
-            self.hidden_motion_seen = true;
+            self.hidden_base_move_dist_px = sample.remote_move_dist_px;
+            self.hidden_anchor_pos = Some(sample.cursor_pos);
         }
+
+        let post_hide_dist = sample
+            .remote_move_dist_px
+            .saturating_sub(self.hidden_base_move_dist_px);
+        if post_hide_dist > 0
+            && sample.last_remote_move_ms > self.hidden_since_ms.saturating_add(80)
+            && sample.now_ms.saturating_sub(sample.last_remote_move_ms) <= 1500
+            && self.post_hide_motion_since_ms == 0
+        {
+            self.post_hide_motion_since_ms = sample.now_ms.max(1);
+        }
+
+        let anchor = self.hidden_anchor_pos.unwrap_or(sample.cursor_pos);
+        let dx = i64::from(sample.cursor_pos.0) - i64::from(anchor.0);
+        let dy = i64::from(sample.cursor_pos.1) - i64::from(anchor.1);
+        let cur_disp = ((dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))) as f64)
+            .sqrt()
+            .round() as u64;
+        self.max_cursor_disp_px = self.max_cursor_disp_px.max(cur_disp);
+
+        let cursor_pinned_or_warped = (post_hide_dist >= 64 && self.max_cursor_disp_px <= 24)
+            || (post_hide_dist >= 80 && cur_disp.saturating_mul(4) < post_hide_dist);
+
         if !self.active {
             let hidden_elapsed = sample.now_ms.saturating_sub(self.hidden_since_ms);
-            if (sample.is_tight_clip && hidden_elapsed >= 150)
-                || ((sample.is_sub_monitor_clip
-                    || (self.hidden_motion_seen && !sample.has_hcursor))
-                    && hidden_elapsed >= 180)
-            {
+            // Branch A: Tight cursor clip box with the cursor actually inside it.
+            let tight_lock = sample.is_tight_clip
+                && sample.cursor_in_clip_rect
+                && hidden_elapsed >= 200;
+            let recent_typing = sample.last_remote_key_ms > 0
+                && sample.now_ms.saturating_sub(sample.last_remote_key_ms) < 1200;
+            // Branch B: Truly hidden cursor (`!has_hcursor`) + sustained post-hide motion +
+            // pinned or repeatedly warped cursor (UE4/Unity/RawInput camera capture), excluding
+            // recent remote typing auto-hide.
+            let hidden_camera_lock = !sample.has_hcursor
+                && !recent_typing
+                && self.post_hide_motion_since_ms > 0
+                && sample.now_ms.saturating_sub(self.post_hide_motion_since_ms) >= 250
+                && cursor_pinned_or_warped;
+            // Branch C: Viewport-sized sub-monitor ClipCursor + hidden cursor (e.g. VMware
+            // Workstation grabbed guest without VMware Tools or optimized for games), requiring
+            // sustained post-hide motion and pinned/warped cursor so absolute apps never trigger.
+            let sub_monitor_clip_lock = sample.is_sub_monitor_clip
+                && sample.cursor_in_clip_rect
+                && !sample.cursor_showing
+                && !recent_typing
+                && self.post_hide_motion_since_ms > 0
+                && sample.now_ms.saturating_sub(self.post_hide_motion_since_ms) >= 250
+                && cursor_pinned_or_warped;
+            if tight_lock || hidden_camera_lock || sub_monitor_clip_lock {
                 self.active = true;
             }
         }
         self.active
     }
+}
+
+/// Returns `true` when a Windows host-side `ClipCursor` rectangle is a sub-virtual-screen
+/// confinement (e.g. VMware Workstation/Player guest grab) and an absolute button-down click
+/// targets coordinates strictly outside that rectangle, so the host should call `ClipCursor(NULL)`
+/// to let the remote controller click outside the grabbed VM window.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn should_clear_host_clip_cursor(
+    relative: bool,
+    has_btn_down: bool,
+    target_x: i32,
+    target_y: i32,
+    clip_rect: (i32, i32, i32, i32),
+    virtual_rect: (i32, i32, i32, i32),
+) -> bool {
+    if relative || !has_btn_down {
+        return false;
+    }
+    let clip_w = clip_rect.2.saturating_sub(clip_rect.0);
+    let clip_h = clip_rect.3.saturating_sub(clip_rect.1);
+    let virt_w = virtual_rect.2.saturating_sub(virtual_rect.0);
+    let virt_h = virtual_rect.3.saturating_sub(virtual_rect.1);
+    if clip_w <= 0 || clip_h <= 0 || virt_w <= 0 || virt_h <= 0 {
+        return false;
+    }
+    if clip_w.saturating_add(4) >= virt_w && clip_h.saturating_add(4) >= virt_h {
+        return false;
+    }
+    target_x < clip_rect.0
+        || target_x >= clip_rect.2
+        || target_y < clip_rect.1
+        || target_y >= clip_rect.3
+}
+
+/// Computes the tracked modifier bitmask for the Windows UAC/SYSTEM desktop input bridge,
+/// clearing stale Ctrl, Shift, Alt, and Win pairs symmetrically when caller reports them up
+/// on an unrelated key-up event.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn compute_uac_bridge_next_mods(
+    prev_mods: u8,
+    usb_hid_usage: u16,
+    pressed: bool,
+    modifiers: u8,
+) -> u8 {
+    let mod_bit: u8 = match usb_hid_usage {
+        0xE0 => 0x01,
+        0xE1 => 0x02,
+        0xE2 => 0x04,
+        0xE3 => 0x08,
+        0xE4 => 0x10,
+        0xE5 => 0x20,
+        0xE6 => 0x40,
+        0xE7 => 0x80,
+        _ => 0,
+    };
+    let mut next = prev_mods;
+    if mod_bit != 0 {
+        if pressed {
+            next |= mod_bit;
+        } else {
+            next &= !mod_bit;
+        }
+    }
+    // Combine caller-reported modifier bits without clearing held Right-side bits
+    // unless both sides are released.
+    if !pressed {
+        for &(left, right) in &[
+            (0x01u8, 0x10u8), // Ctrl
+            (0x02, 0x20),     // Shift
+            (0x04, 0x40),     // Alt
+            (0x08, 0x80),     // Win
+        ] {
+            let pair = left | right;
+            if (modifiers & pair) == 0 && (mod_bit & pair) == 0 {
+                next &= !pair;
+            }
+        }
+    } else {
+        next |= modifiers;
+    }
+    next
+}
+
+/// Returns `true` for hypervisor guest viewport window classes whose windowed desktop uses a
+/// sub-monitor `ClipCursor` grab (e.g. VMware Workstation/Player/VMRC, VirtualBox, QEMU).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_vm_guest_window_class(class_name: &str) -> bool {
+    let cls = class_name.trim();
+    cls.eq_ignore_ascii_case("MKSEmbedded")
+        || cls.eq_ignore_ascii_case("VMUIFrame")
+        || cls.eq_ignore_ascii_case("VMPlayerFrame")
+        || cls.eq_ignore_ascii_case("VMRC")
+        || cls.eq_ignore_ascii_case("VMRCFrame")
+        || cls.eq_ignore_ascii_case("VirtualBoxVM")
+        || cls.eq_ignore_ascii_case("QEMU")
+        || cls
+            .get(.."MKSWindow".len())
+            .is_some_and(|head| head.eq_ignore_ascii_case("MKSWindow"))
+}
+
+/// Returns `true` for hypervisor guest process executable basenames (case-insensitive), used as a
+/// fallback when a guest viewport window uses a generic or versioned window class.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_vm_guest_process_name(exe_name: &str) -> bool {
+    let name = exe_name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("");
+    name.eq_ignore_ascii_case("vmware.exe")
+        || name.eq_ignore_ascii_case("vmware-vmx.exe")
+        || name.eq_ignore_ascii_case("vmware-vmx-debug.exe")
+        || name.eq_ignore_ascii_case("vmware-vmx-stats.exe")
+        || name.eq_ignore_ascii_case("vmware-kvm.exe")
+        || name.eq_ignore_ascii_case("mkssandbox.exe")
+        || name.eq_ignore_ascii_case("mkssandbox-debug.exe")
+        || name.eq_ignore_ascii_case("mkssandbox-stats.exe")
+        || name.eq_ignore_ascii_case("vmplayer.exe")
+        || name.eq_ignore_ascii_case("vmrc.exe")
+        || name.eq_ignore_ascii_case("virtualboxvm.exe")
+        || (name
+            .get(.."qemu-system-".len())
+            .is_some_and(|head| head.eq_ignore_ascii_case("qemu-system-"))
+            && name
+                .len()
+                .checked_sub(4)
+                .and_then(|start| name.get(start..))
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe")))
+}
+
+/// Returns `true` for desktop input packets that should route through the Windows
+/// `SYSTEM` + `TokenUIAccess = 1` UAC bridge whenever a hypervisor VM guest window
+/// (VMware Workstation/Player/VMRC `MKSEmbedded` / `VMUIFrame`, VirtualBox, QEMU) owns
+/// foreground or keyboard focus, unifying guest input (`vmware-vmx` / `mkssandbox`) and
+/// outer-menu `ClipCursor(NULL)` escape clicks in a single `TokenUIAccess = 1` context.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_vm_guest_uac_bridge_packet(packet: &kuku_proto::KrpInputPacket) -> bool {
+    match packet {
+        kuku_proto::KrpInputPacket::HidKey { .. }
+        | kuku_proto::KrpInputPacket::TextCommit(_)
+        | kuku_proto::KrpInputPacket::PointerMouse { .. }
+        | kuku_proto::KrpInputPacket::WheelScroll { .. }
+        | kuku_proto::KrpInputPacket::Multitouch { .. }
+        | kuku_proto::KrpInputPacket::TrackpadGesture { .. } => true,
+        kuku_proto::KrpInputPacket::NavAction(_)
+        | kuku_proto::KrpInputPacket::Gamepad { .. }
+        | kuku_proto::KrpInputPacket::ReleaseAll
+        | kuku_proto::KrpInputPacket::TargetBind { .. } => false,
+    }
+}
+
+/// Returns `true` for unmistakable Windows Android emulator window classes (e.g. LDPlayer
+/// `LDPlayerMainFrame` / `subWin`, BlueStacks `BlueStacksApp`, MuMu `nemudisplay`, Nox
+/// `ScreenBoardClassWindow`). Kept intentionally separate from `is_windows_vm_guest_window_class`
+/// so `ClipCursor` grab detection and `KEYEVENTF_UNICODE` CJK text input stay unaffected.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_android_emulator_window_class(class_name: &str) -> bool {
+    let cls = class_name.trim();
+    cls.eq_ignore_ascii_case("LDPlayerMainFrame")
+        || cls.eq_ignore_ascii_case("subWin")
+        || cls.eq_ignore_ascii_case("BlueStacksApp")
+        || cls.eq_ignore_ascii_case("nemudisplay")
+        || cls.eq_ignore_ascii_case("ScreenBoardClassWindow")
+}
+
+/// Returns `true` for Windows Android emulator process executable basenames (LDPlayer, MuMu,
+/// BlueStacks, Nox, MEmu, Tencent GameLoop, WSA, Google Play Games). Generic child classes
+/// such as `RenderWindow` or `Qt5156QWindowIcon` are matched safely via owning PID image name.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_android_emulator_process_name(exe_name: &str) -> bool {
+    let name = exe_name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("");
+    name.eq_ignore_ascii_case("dnplayer.exe")
+        || name.eq_ignore_ascii_case("ldplayer.exe")
+        || name.eq_ignore_ascii_case("ldplayer4.exe")
+        || name.eq_ignore_ascii_case("ldplayer9.exe")
+        || name.eq_ignore_ascii_case("ld9boxheadless.exe")
+        || name.eq_ignore_ascii_case("ldvboxheadless.exe")
+        || name.eq_ignore_ascii_case("ldboxheadless.exe")
+        || name.eq_ignore_ascii_case("mumuplayer.exe")
+        || name.eq_ignore_ascii_case("mumunxmain.exe")
+        || name.eq_ignore_ascii_case("mumunxdevice.exe")
+        || name.eq_ignore_ascii_case("mumuvmmheadless.exe")
+        || name.eq_ignore_ascii_case("mumuvmsvc.exe")
+        || name.eq_ignore_ascii_case("nemuplayer.exe")
+        || name.eq_ignore_ascii_case("nemuheadless.exe")
+        || name.eq_ignore_ascii_case("hd-player.exe")
+        || name.eq_ignore_ascii_case("bluestacks.exe")
+        || name.eq_ignore_ascii_case("bstksvc.exe")
+        || name.eq_ignore_ascii_case("nox.exe")
+        || name.eq_ignore_ascii_case("noxvmhandle.exe")
+        || name.eq_ignore_ascii_case("memu.exe")
+        || name.eq_ignore_ascii_case("memuheadless.exe")
+        || name.eq_ignore_ascii_case("androidemulator.exe")
+        || name.eq_ignore_ascii_case("androidemulatoren.exe")
+        || name.eq_ignore_ascii_case("androidemulatorex.exe")
+        || name.eq_ignore_ascii_case("aow_exe.exe")
+        || name.eq_ignore_ascii_case("wsaclient.exe")
+        || name.eq_ignore_ascii_case("crosvm.exe")
+}
+
+/// Quantizes Win32 `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL` deltas into exact integer
+/// multiples of `WHEEL_DELTA` (`120`) when targeting Android emulators or VM guest windows
+/// (`quantize_120 == true`), while passing sub-120 pixel deltas straight through for regular
+/// Win32/Chromium/UWP apps (`quantize_120 == false`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn quantize_windows_wheel_detents(
+    q: &mut WinWheelDetentQuantizer,
+    raw_v: Option<i32>,
+    raw_h: Option<i32>,
+    phase_flags: u8,
+    line_units: bool,
+    quantize_120: bool,
+    now_ms: u64,
+) -> (Option<i32>, Option<i32>) {
+    if !quantize_120 {
+        *q = WinWheelDetentQuantizer::default();
+        return (raw_v, raw_h);
+    }
+    if q.last_ms == 0 || now_ms.saturating_sub(q.last_ms) > 800 {
+        q.accum_v = 0.0;
+        q.accum_h = 0.0;
+        q.smooth_until_v_ms = 0;
+        q.smooth_until_h_ms = 0;
+    }
+    q.last_ms = now_ms.max(1);
+
+    let v_abs = raw_v.map_or(0, |v| v.saturating_abs());
+    let h_abs = raw_h.map_or(0, |h| h.saturating_abs());
+    if phase_flags != 0 || (!line_units && v_abs > 0 && v_abs < 55) {
+        q.smooth_until_v_ms = now_ms.saturating_add(180);
+    }
+    if phase_flags != 0 || (!line_units && h_abs > 0 && h_abs < 55) {
+        q.smooth_until_h_ms = now_ms.saturating_add(180);
+    }
+    let in_smooth_v = phase_flags != 0 || now_ms < q.smooth_until_v_ms;
+    let in_smooth_h = phase_flags != 0 || now_ms < q.smooth_until_h_ms;
+
+    let quantize_axis = |raw: Option<i32>, accum: &mut f32, in_smooth_stream: bool| -> Option<i32> {
+        let d = raw?;
+        if d == 0 {
+            return None;
+        }
+        if (*accum > 0.0 && d < 0) || (*accum < 0.0 && d > 0) {
+            *accum = 0.0;
+        }
+        *accum += d as f32;
+        if !in_smooth_stream && !line_units && (55..120).contains(&d.saturating_abs()) {
+            if (*accum).abs() >= 120.0 {
+                let steps = (*accum / 120.0).trunc() as i32;
+                *accum -= (steps * 120) as f32;
+                return Some(steps.saturating_mul(120));
+            }
+            *accum = 0.0;
+            return Some(d.signum() * 120);
+        }
+        let steps = (*accum / 120.0).trunc() as i32;
+        if steps != 0 {
+            *accum -= (steps * 120) as f32;
+            Some(steps.saturating_mul(120))
+        } else {
+            None
+        }
+    };
+
+    let out_v = quantize_axis(raw_v, &mut q.accum_v, in_smooth_v);
+    let out_h = quantize_axis(raw_h, &mut q.accum_h, in_smooth_h);
+    (out_v, out_h)
+}
+
+/// Packs `(wParam, lParam)` for Win32 `WM_MOUSEWHEEL` (`0x020A`) / `WM_MOUSEHWHEEL` (`0x020E`)
+/// with signed 16-bit wheel delta, `MK_*` button/modifier flags, and signed screen coordinates.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn encode_win_mousewheel_message_params(
+    wheel_delta: i32,
+    buttons: u8,
+    held_mods: u8,
+    screen_x: i32,
+    screen_y: i32,
+) -> (usize, isize) {
+    let mut mk: usize = 0;
+    if (buttons & 0x01) != 0 {
+        mk |= 0x0001; // MK_LBUTTON
+    }
+    if (buttons & 0x02) != 0 {
+        mk |= 0x0002; // MK_RBUTTON
+    }
+    if (held_mods & 0x22) != 0 {
+        mk |= 0x0004; // MK_SHIFT
+    }
+    if (held_mods & 0x11) != 0 {
+        mk |= 0x0008; // MK_CONTROL
+    }
+    if (buttons & 0x04) != 0 {
+        mk |= 0x0010; // MK_MBUTTON
+    }
+    if (buttons & 0x08) != 0 {
+        mk |= 0x0020; // MK_XBUTTON1
+    }
+    if (buttons & 0x10) != 0 {
+        mk |= 0x0040; // MK_XBUTTON2
+    }
+    let clamped_delta = wheel_delta.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16;
+    let wparam = ((clamped_delta as usize) << 16) | mk;
+    let lx = (screen_x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16) as usize;
+    let ly = (screen_y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16) as usize;
+    let lparam = ((ly << 16) | lx) as isize;
+    (wparam, lparam)
+}
+
+/// Computes the worker/bridge reply timeout for a Windows `SendInput` dispatch.
+/// Non-`TextCommit` packets keep the tight `280ms` interactive budget; paced `TextCommit`
+/// batches scale with character count so long inputs do not prematurely time out and trigger
+/// concurrent retry/fallback double-typing.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn compute_win_input_dispatch_timeout_ms(packet: &kuku_proto::KrpInputPacket) -> u64 {
+    match packet {
+        kuku_proto::KrpInputPacket::TextCommit(text) => {
+            (600u64.saturating_add((text.chars().count() as u64).saturating_mul(12)))
+                .clamp(600, 15_000)
+        }
+        _ => 280,
+    }
+}
+
+/// Returns `true` for nested remote-desktop, console, SSH, Java, X11, or VNC window classes that
+/// need single-character paced `TextCommit` dispatch instead of 16-unit bursts.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_paced_text_window_class(class_name: &str) -> bool {
+    let cls = class_name.trim();
+    if cls.is_empty() {
+        return false;
+    }
+    if cls.eq_ignore_ascii_case("TscShellContainerClass")
+        || cls.eq_ignore_ascii_case("InputCaptureWindow")
+        || cls.eq_ignore_ascii_case("ConsoleWindowClass")
+        || cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS")
+        || cls.eq_ignore_ascii_case("PuTTY")
+        || cls.eq_ignore_ascii_case("KiTTY")
+        || cls.eq_ignore_ascii_case("mintty")
+        || cls.eq_ignore_ascii_case("VirtualConsoleClass")
+        || cls.eq_ignore_ascii_case("CtxICADisp")
+        || cls.eq_ignore_ascii_case("Transparent Windows Client")
+        || cls.eq_ignore_ascii_case("TvnWindowClass")
+        || cls.eq_ignore_ascii_case("vwr::CDesktopWindow")
+        || cls.eq_ignore_ascii_case("SunAwtFrame")
+        || cls.eq_ignore_ascii_case("SunAwtDialog")
+        || cls.eq_ignore_ascii_case("cygwin/x")
+        || cls.eq_ignore_ascii_case("Xming")
+        || cls.eq_ignore_ascii_case("VcXsrv")
+    {
+        return true;
+    }
+    let lower = cls.to_ascii_lowercase();
+    lower.starts_with("afx:")
+        || lower.starts_with("afxframeorview")
+        || lower.contains("xshell")
+        || lower.contains("putty")
+        || lower.contains("mobaxterm")
+        || lower.contains("securecrt")
+        || lower.contains("terminal")
+        || lower.contains("xterm")
+        || lower.contains("vnc")
+}
+
+/// Returns `true` for window classes that drop or corrupt `KEYEVENTF_UNICODE` (`VK_PACKET`)
+/// `wScan` payloads and must translate printable ASCII via `VkKeyScanExW` into real VK/scancode
+/// events. Standard Unicode Win32/Chromium/UWP/RDP windows are intentionally excluded so
+/// `KEYEVENTF_UNICODE` continues bypassing Chinese TSF IME composition.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_vk_ascii_text_window_class(class_name: &str) -> bool {
+    if is_windows_vm_guest_window_class(class_name) {
+        return true;
+    }
+    let cls = class_name.trim();
+    if cls.is_empty() {
+        return false;
+    }
+    if cls.eq_ignore_ascii_case("cygwin/x")
+        || cls.eq_ignore_ascii_case("Xming")
+        || cls.eq_ignore_ascii_case("VcXsrv")
+        || cls.eq_ignore_ascii_case("TvnWindowClass")
+        || cls.eq_ignore_ascii_case("vwr::CDesktopWindow")
+        || cls.eq_ignore_ascii_case("SDL_app")
+    {
+        return true;
+    }
+    let lower = cls.to_ascii_lowercase();
+    lower.contains("cygwin/x")
+        || lower.contains("xming")
+        || lower.contains("vcxsrv")
+        || lower.contains("vnc")
 }
 
 /// Classifies a custom monochrome/ARGB cursor visibility mask (`vis.len() == w * h`) + hotspot
@@ -1174,6 +2140,8 @@ pub struct DesktopPermissionStatus {
     #[serde(default)]
     pub is_elevated: bool,
     #[serde(default)]
+    pub service_bridge_ready: bool,
+    #[serde(default)]
     pub firewall_ready: bool,
     #[serde(default)]
     pub virtual_display_ready: bool,
@@ -1189,6 +2157,12 @@ pub struct DesktopPermissionStatus {
     pub wayland_restore_token_saved: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portal_session_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_bundle_path: Option<String>,
+    #[serde(default)]
+    pub macos_app_translocated: bool,
+    #[serde(default)]
+    pub macos_outside_applications: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1827,13 +2801,15 @@ fn extract_bitfield_u8(px: u32, mask: u32) -> u8 {
     }
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 struct BoundedVecWriter {
     buf: Vec<u8>,
     max: usize,
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 impl std::io::Write for BoundedVecWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if self.buf.len().saturating_add(data.len()) > self.max {
@@ -1849,6 +2825,279 @@ impl std::io::Write for BoundedVecWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+const CLIPBOARD_PNG_DOWNSCALE_FACTORS: &[f64] = &[0.75, 0.5, 0.35, 0.25];
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+fn pack_rgb_if_opaque(rgba: &[u8]) -> Option<Vec<u8>> {
+    let pixels = rgba.as_chunks::<4>().0;
+    if pixels.iter().any(|px| px[3] < 255) {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(pixels.len() * 3);
+    for px in pixels {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    Some(rgb)
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+fn encode_png_bounded(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color_type: png::ColorType,
+    compression: png::Compression,
+) -> Option<Vec<u8>> {
+    let mut bounded = BoundedVecWriter {
+        buf: Vec::new(),
+        max: kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES,
+    };
+    {
+        let mut enc = png::Encoder::new(&mut bounded, width, height);
+        enc.set_color(color_type);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(compression);
+        enc.set_filter(png::Filter::Adaptive);
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(pixels).ok()?;
+    }
+    Some(bounded.buf)
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+fn downscale_area_u8(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    channels: usize,
+) -> Vec<u8> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut dst = vec![0u8; dw * dh * channels];
+    let x_scale = sw as f64 / dw as f64;
+    let y_scale = sh as f64 / dh as f64;
+    let mut acc = [0.0f64; 4];
+
+    for dy in 0..dh {
+        let y0 = dy as f64 * y_scale;
+        let y1 = (dy + 1) as f64 * y_scale;
+        let sy0 = (y0.floor() as usize).min(sh - 1);
+        let sy1 = (y1.ceil() as usize).min(sh);
+        for dx in 0..dw {
+            let x0 = dx as f64 * x_scale;
+            let x1 = (dx + 1) as f64 * x_scale;
+            let sx0 = (x0.floor() as usize).min(sw - 1);
+            let sx1 = (x1.ceil() as usize).min(sw);
+            for v in &mut acc[..channels] {
+                *v = 0.0;
+            }
+            let mut weight_sum = 0.0f64;
+            for sy in sy0..sy1 {
+                let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
+                let row_off = sy * sw * channels;
+                for sx in sx0..sx1 {
+                    let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
+                    let w = wx * wy;
+                    let s_off = row_off + sx * channels;
+                    for c in 0..channels {
+                        acc[c] += src[s_off + c] as f64 * w;
+                    }
+                    weight_sum += w;
+                }
+            }
+            let d_off = (dy * dw + dx) * channels;
+            if weight_sum > 0.0 {
+                for c in 0..channels {
+                    dst[d_off + c] = (acc[c] / weight_sum).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    dst
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+fn fit_pixels_to_clipboard_png(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    channels: usize,
+) -> Option<Vec<u8>> {
+    let color_type = match channels {
+        3 => png::ColorType::Rgb,
+        4 => png::ColorType::Rgba,
+        _ => return None,
+    };
+    if let Some(buf) =
+        encode_png_bounded(pixels, width, height, color_type, png::Compression::Balanced)
+    {
+        return Some(buf);
+    }
+    if let Some(buf) =
+        encode_png_bounded(pixels, width, height, color_type, png::Compression::High)
+    {
+        return Some(buf);
+    }
+    for &scale in CLIPBOARD_PNG_DOWNSCALE_FACTORS {
+        let nw = ((f64::from(width) * scale).round() as u32).max(1);
+        let nh = ((f64::from(height) * scale).round() as u32).max(1);
+        if nw == width && nh == height {
+            continue;
+        }
+        let scaled = downscale_area_u8(pixels, width, height, nw, nh, channels);
+        if let Some(buf) =
+            encode_png_bounded(&scaled, nw, nh, color_type, png::Compression::Balanced)
+        {
+            return Some(buf);
+        }
+        if let Some(buf) = encode_png_bounded(&scaled, nw, nh, color_type, png::Compression::High) {
+            return Some(buf);
+        }
+    }
+    None
+}
+
+/// Ensures a raw clipboard PNG buffer is a valid PNG fitting within
+/// `kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES` (4 MiB). Opaque RGBA PNGs are
+/// stripped to RGB, recompressed with `Default`/`Best` + `Adaptive` filtering,
+/// and progressively area-downscaled if still oversized.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+pub(crate) fn fit_clipboard_png_bytes(raw_png: Vec<u8>) -> Option<Vec<u8>> {
+    if raw_png.len() < CLIPBOARD_PNG_MAGIC.len() || raw_png[..8] != CLIPBOARD_PNG_MAGIC {
+        return None;
+    }
+    if raw_png.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES {
+        return Some(raw_png);
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&raw_png));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    let width = info.width;
+    let height = info.height;
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || u64::from(width) * u64::from(height) > 16_777_216
+    {
+        return None;
+    }
+    let buf_len = reader.output_buffer_size()?;
+    if buf_len > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut decoded = vec![0u8; buf_len];
+    let out_info = reader.next_frame(&mut decoded).ok()?;
+    let src = &decoded[..out_info.buffer_size()];
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    match out_info.color_type {
+        png::ColorType::Rgb => {
+            if src.len() < pixel_count.checked_mul(3)? {
+                return None;
+            }
+            fit_pixels_to_clipboard_png(&src[..pixel_count * 3], width, height, 3)
+        }
+        png::ColorType::Rgba => {
+            let needed = pixel_count.checked_mul(4)?;
+            if src.len() < needed {
+                return None;
+            }
+            let rgba = &src[..needed];
+            if let Some(rgb) = pack_rgb_if_opaque(rgba) {
+                fit_pixels_to_clipboard_png(&rgb, width, height, 3)
+            } else {
+                fit_pixels_to_clipboard_png(rgba, width, height, 4)
+            }
+        }
+        png::ColorType::Grayscale => {
+            if src.len() < pixel_count {
+                return None;
+            }
+            let mut rgb = Vec::with_capacity(pixel_count * 3);
+            for &g in &src[..pixel_count] {
+                rgb.extend_from_slice(&[g, g, g]);
+            }
+            fit_pixels_to_clipboard_png(&rgb, width, height, 3)
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let needed = pixel_count.checked_mul(2)?;
+            if src.len() < needed {
+                return None;
+            }
+            let mut rgba = Vec::with_capacity(pixel_count * 4);
+            for px in src[..needed].as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            if let Some(rgb) = pack_rgb_if_opaque(&rgba) {
+                fit_pixels_to_clipboard_png(&rgb, width, height, 3)
+            } else {
+                fit_pixels_to_clipboard_png(&rgba, width, height, 4)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Detects clipboard text buffers that actually contain a raw or mojibaked binary PNG stream
+/// (e.g., UTF-8/CP1252-decoded `\x89PNG\r\n\x1a\n` or stripped `PNG\r\n\x1a\nIHDR` header),
+/// preventing binary payloads from syncing as plain text or suppressing image probing.
+pub fn looks_like_binary_png_text(s: &str) -> bool {
+    let head = if s.len() > 64 {
+        let mut end = 64;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    } else {
+        s
+    };
+    let head_no_bom = head.strip_prefix('\u{FEFF}').unwrap_or(head);
+    if head_no_bom.starts_with("\u{0089}PNG\r\n")
+        || head_no_bom.starts_with("\u{2030}PNG\r\n")
+        || head_no_bom.starts_with("\u{FFFD}PNG\r\n")
+        || head_no_bom.starts_with("PNG\r\n\x1a\n")
+    {
+        return true;
+    }
+    // Raw PNG signature within the first 32 bytes: ordered `PNG` + `\x1a\n` + `IHDR`.
+    let bytes = head_no_bom.as_bytes();
+    let window = &bytes[..bytes.len().min(32)];
+    if let Some(png_pos) = window.windows(3).position(|w| w == b"PNG") {
+        let after_png = &window[png_pos + 3..];
+        if let Some(sub_pos) = after_png.windows(2).position(|w| w == b"\x1a\n") {
+            let after_sub = &after_png[sub_pos + 2..];
+            if after_sub.windows(4).any(|w| w == b"IHDR") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Converts a Windows `CF_DIB` / `CF_DIBV5` memory block (`BITMAPINFOHEADER` / `V4` / `V5`)
@@ -1895,9 +3144,9 @@ pub fn dib_to_png_bytes(dib: &[u8]) -> Option<Vec<u8>> {
         ((width as usize).checked_mul(3)?.checked_add(3)?) & !3
     };
     let pixel_bytes = row_stride.checked_mul(height as usize)?;
-    // Windows GDI appends 12 duplicate bitmask bytes when synthesizing CF_DIBV5 (`bi_size == 124`)
-    // with `BI_BITFIELDS` from `CF_BITMAP` / `CF_DIB`.
-    if bi_size == 124
+    // Windows GDI appends 12 duplicate bitmask bytes when synthesizing CF_DIBV4 (`bi_size == 108`)
+    // or CF_DIBV5 (`bi_size == 124`) with `BI_BITFIELDS` from `CF_BITMAP` / `CF_DIB`.
+    if (bi_size == 108 || bi_size == 124)
         && compression == 3
         && clr_used == 0
         && dib.len() >= pixel_offset.checked_add(12)?.checked_add(pixel_bytes)?
@@ -1984,19 +3233,11 @@ pub fn dib_to_png_bytes(dib: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    let mut bounded = BoundedVecWriter {
-        buf: Vec::new(),
-        max: kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES,
-    };
-    {
-        let mut enc = png::Encoder::new(&mut bounded, width, height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
-        let mut writer = enc.write_header().ok()?;
-        writer.write_image_data(&rgba).ok()?;
+    if let Some(rgb) = pack_rgb_if_opaque(&rgba) {
+        fit_pixels_to_clipboard_png(&rgb, width, height, 3)
+    } else {
+        fit_pixels_to_clipboard_png(&rgba, width, height, 4)
     }
-    Some(bounded.buf)
 }
 
 /// Decodes a validated PNG payload (`<= MAX_CLIPBOARD_IMAGE_PNG_BYTES`) into a bottom-up 32bpp
@@ -2445,6 +3686,41 @@ pub use platform::{
     write_local_clipboard_image,
 };
 
+/// Queries the current cursor shape scoped to `target_id` on Windows (preventing cross-monitor
+/// smart-relative false triggers) or delegates to `current_cursor_shape()` on non-Windows hosts.
+pub fn current_cursor_shape_for_target(target_id: &str) -> kuku_proto::CursorShapeSync {
+    #[cfg(target_os = "windows")]
+    {
+        platform::current_cursor_shape_for_target(target_id)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target_id;
+        current_cursor_shape()
+    }
+}
+
+/// Wakes a specific capture target (`target_id`) on Windows when its worker is still warm, or
+/// wakes the platform capture loop unconditionally on non-Windows targets.
+pub fn wake_capture_for_target(target_id: &str, wake_fps: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        platform::wake_capture_for_target(target_id, wake_fps)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target_id;
+        wake_capture(wake_fps);
+        true
+    }
+}
+
+/// Performs verified OS lockscreen / pre-login password-field probe (`None`) or submission
+/// (`Some(secret)`). Returns `false` when unlocked, unverified, or unsupported.
+pub fn desktop_unlock_password_field(password: Option<&str>) -> bool {
+    platform::unlock_password_field(password)
+}
+
 #[cfg(target_os = "macos")]
 pub use self::platform::{
     activate_app_foreground, clear_local_event_suppression, has_any_active_capture_stream,
@@ -2459,6 +3735,55 @@ pub fn request_screen_capture_tcc_once() {
     #[cfg(target_os = "macos")]
     {
         platform::request_screen_capture_tcc_once();
+    }
+}
+
+/// Logs macOS bundle location, TCC preflight state, and codesign summary on a background thread;
+/// no-op on non-macOS platforms.
+pub fn log_macos_tcc_boot_diagnostics() {
+    #[cfg(target_os = "macos")]
+    {
+        platform::log_macos_tcc_boot_diagnostics();
+    }
+}
+
+/// Explicitly resets macOS ScreenCapture & Accessibility TCC grants for `com.kukuvm.remote`,
+/// clears cached probe state, re-prompts, and opens System Settings.
+/// Must ONLY be called after an explicit user click (`macos_tcc_reset`).
+pub fn reset_macos_tcc_permissions() -> Result<DesktopPermissionStatus, String> {
+    #[cfg(target_os = "macos")]
+    {
+        platform::reset_macos_tcc_permissions()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("unsupported platform".to_owned())
+    }
+}
+
+/// Registers the macOS Carbon global disconnect hotkey slot (`id = 2`, distinct from Boss Key
+/// `id = 1`, works without Accessibility permission); returns `false` on non-macOS platforms.
+pub fn register_macos_disconnect_hotkey(
+    keycode: u32,
+    mods: u32,
+    cb: extern "C" fn(),
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        platform::register_disconnect_hotkey(keycode, mods, cb)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (keycode, mods, cb);
+        false
+    }
+}
+
+/// Unregisters the macOS Carbon global disconnect hotkey slot (`id = 2`); no-op on non-macOS.
+pub fn unregister_macos_disconnect_hotkey() {
+    #[cfg(target_os = "macos")]
+    {
+        platform::unregister_disconnect_hotkey();
     }
 }
 
@@ -2710,7 +4035,9 @@ pub use platform::sync_controller_app_nap_keepawake;
 pub use platform::{
     UacBoundCaptureState, UacHelperCaptureOutcome, bind_fresh_thread_to_active_input_desktop,
     capture_monitor_rgba_now, capture_rebind_epoch, dispatch_input_on_bound_desktop,
-    ensure_windows_firewall_rules_if_elevated, exclude_hwnd_from_capture,
+    dispatch_key_combo_on_bound_desktop,
+    apply_firewall_rules_elevated_direct, ensure_windows_firewall_rules_if_elevated,
+    exclude_hwnd_from_capture, set_win_window_rounded_corners,
     has_active_remote_session_flag, init_worker_dpi_and_timer, is_process_elevated,
     is_screen_off_virtual_takeover_active, last_capture_tenths_ms_for, latest_capture_seq_for,
     latest_captured_rgba_arc, latest_gpu_move_hint_for, mark_system_desktop_worker_mode,
@@ -3277,6 +4604,8 @@ mod tests {
             name: "Display 2".into(),
             width: 2560,
             height: 1440,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 1920,
             origin_y: -200,
             refresh_rate: 120,
@@ -3364,6 +4693,8 @@ mod tests {
             name: "Display 1".into(),
             width: 1920,
             height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 60,
@@ -3527,6 +4858,8 @@ mod tests {
             name: "Display 1 (Primary)".into(),
             width: 1920,
             height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 60,
@@ -3543,6 +4876,8 @@ mod tests {
             name: "All Displays".into(),
             width: 1920,
             height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 60,
@@ -3561,6 +4896,8 @@ mod tests {
                 name: "Display 1 (Primary)".into(),
                 width: 1920,
                 height: 1080,
+                pixel_width: 0,
+                pixel_height: 0,
                 origin_x: 0,
                 origin_y: 0,
                 refresh_rate: 60,
@@ -3573,6 +4910,8 @@ mod tests {
                 name: "Display 2".into(),
                 width: 2560,
                 height: 1440,
+                pixel_width: 0,
+                pixel_height: 0,
                 origin_x: -2560,
                 origin_y: -360,
                 refresh_rate: 144,
@@ -3626,6 +4965,8 @@ mod tests {
             name: "Left".into(),
             width: 1920,
             height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: -1920,
             origin_y: 0,
             refresh_rate: 60,
@@ -3638,6 +4979,8 @@ mod tests {
             name: "Right".into(),
             width: 1920,
             height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 60,
@@ -4000,7 +5343,8 @@ mod tests {
         let mut reader = dec.read_info().unwrap();
         let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut buf).unwrap();
-        assert_eq!(&buf[..info.buffer_size()], &[0, 255, 0, 255]);
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(&buf[..info.buffer_size()], &[0, 255, 0]);
 
         // 2) Excessive biClrUsed (> 256) must be rejected cleanly instead of shifting offsets:
         let mut bad_clr = vec![0u8; 40 + 4];
@@ -4029,6 +5373,140 @@ mod tests {
         assert!(is_valid_png_bytes(&bomb_png));
         let err = png_to_dib_bytes(&bomb_png).unwrap_err();
         assert!(err.contains("CLIPBOARD_IMAGE_TOO_MANY_PIXELS"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn dib_to_png_encodes_opaque_as_rgb_and_preserves_transparent_rgba() {
+        let w = 64u32;
+        let h = 64u32;
+        let pixel_bytes = (w * h * 4) as usize;
+
+        // 1. Opaque noisy 32bpp DIB (all alpha = 255) -> ColorType::Rgb and smaller than RGBA PNG
+        let mut dib_opaque = vec![0u8; 40 + pixel_bytes];
+        dib_opaque[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib_opaque[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+        dib_opaque[8..12].copy_from_slice(&(-(h as i32)).to_le_bytes());
+        dib_opaque[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib_opaque[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_opaque[16..20].copy_from_slice(&0u32.to_le_bytes());
+        dib_opaque[20..24].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+
+        let mut rgba_ref = vec![0u8; pixel_bytes];
+        let mut seed = 0x1234_5678u32;
+        for i in 0..(w * h) as usize {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let r = (seed >> 24) as u8;
+            let g = (seed >> 16) as u8;
+            let b = (seed >> 8) as u8;
+            let off = i * 4;
+            dib_opaque[40 + off] = b;
+            dib_opaque[40 + off + 1] = g;
+            dib_opaque[40 + off + 2] = r;
+            dib_opaque[40 + off + 3] = 255;
+            rgba_ref[off] = r;
+            rgba_ref[off + 1] = g;
+            rgba_ref[off + 2] = b;
+            rgba_ref[off + 3] = 255;
+        }
+
+        let opaque_png = dib_to_png_bytes(&dib_opaque).expect("opaque DIB must encode");
+        assert!(is_valid_png_bytes(&opaque_png));
+        let rgba_baseline = encode_png_bounded(
+            &rgba_ref,
+            w,
+            h,
+            png::ColorType::Rgba,
+            png::Compression::Balanced,
+        )
+        .expect("RGBA baseline must encode");
+        assert!(
+            opaque_png.len() < rgba_baseline.len(),
+            "RGB PNG ({}) should be smaller than RGBA PNG ({})",
+            opaque_png.len(),
+            rgba_baseline.len()
+        );
+        let dec = png::Decoder::new(std::io::Cursor::new(&opaque_png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(info.width, w);
+        assert_eq!(info.height, h);
+        assert_eq!(&buf[..3], &rgba_ref[..3]);
+
+        // 2. Transparent 32bpp BITMAPV5HEADER with BI_BITFIELDS -> preserves ColorType::Rgba
+        let mut dib_trans = vec![0u8; 124 + pixel_bytes];
+        dib_trans[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dib_trans[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+        dib_trans[8..12].copy_from_slice(&(-(h as i32)).to_le_bytes());
+        dib_trans[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib_trans[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_trans[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dib_trans[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib_trans[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib_trans[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib_trans[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        for i in 0..(w * h) as usize {
+            let off = 124 + i * 4;
+            let a = if i == 0 { 128u8 } else { 255u8 };
+            dib_trans[off..off + 4].copy_from_slice(&[10, 20, 30, a]);
+        }
+
+        let trans_png = dib_to_png_bytes(&dib_trans).expect("transparent DIB must encode");
+        assert!(is_valid_png_bytes(&trans_png));
+        let dec = png::Decoder::new(std::io::Cursor::new(&trans_png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!(&buf[..4], &[30, 20, 10, 128]);
+    }
+
+    #[test]
+    fn fit_clipboard_png_bytes_compresses_and_downscales_oversized_png() {
+        // Invalid header rejected
+        assert!(fit_clipboard_png_bytes(b"not-a-png".to_vec()).is_none());
+
+        // Oversized (> 4 MiB) opaque RGBA noisy PNG -> re-encoded as RGB and downscaled to <= 4 MiB
+        let w = 1280u32;
+        let h = 1152u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let mut seed = 0xDEAD_BEEFu32;
+        for px in rgba.as_chunks_mut::<4>().0 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let s2 = seed.rotate_left(13).wrapping_mul(2246822519);
+            px[0] = (seed >> 24) as u8;
+            px[1] = (seed >> 16) as u8;
+            px[2] = (s2 >> 24) as u8;
+            px[3] = 255;
+        }
+        let mut oversized_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut oversized_png, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&rgba).unwrap();
+        }
+        assert!(
+            oversized_png.len() > kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES,
+            "expected test PNG > 4 MiB, got {} bytes",
+            oversized_png.len()
+        );
+
+        let fitted =
+            fit_clipboard_png_bytes(oversized_png).expect("oversized PNG must fit <= 4 MiB");
+        assert!(fitted.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES);
+        assert!(is_valid_png_bytes(&fitted));
+
+        let dec = png::Decoder::new(std::io::Cursor::new(&fitted));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert!(info.width > 0 && info.height > 0);
+        assert!(info.width <= w && info.height <= h);
     }
 
     #[test]
@@ -4133,7 +5611,12 @@ mod tests {
                 has_hcursor: false,
                 is_tight_clip: true,
                 is_sub_monitor_clip: true,
+                cursor_in_clip_rect: true,
+                is_shell_foreground: false,
+                cursor_pos: (960, 540),
+                remote_move_dist_px: t,
                 last_remote_move_ms: t,
+                last_remote_key_ms: 0,
             }));
         }
         // Touch-suppressed (`cursor_suppressed = true`) stays false and resets active state.
@@ -4145,27 +5628,88 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: true,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
         }));
         assert!(det.update(WinSmartRelativeCursorSample {
-            now_ms: 1160,
+            now_ms: 1200,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: false,
             has_hcursor: true,
             is_tight_clip: true,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
         }));
         assert!(!det.update(WinSmartRelativeCursorSample {
-            now_ms: 1200,
+            now_ms: 1240,
             mouse_present: true,
             cursor_suppressed: true,
             cursor_showing: false,
             has_hcursor: false,
             is_tight_clip: true,
             is_sub_monitor_clip: false,
-            last_remote_move_ms: 1200,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 200,
+            last_remote_move_ms: 1240,
+            last_remote_key_ms: 0,
+        }));
+        // Shell foreground (`Progman`/`WorkerW`/`Shell_TrayWnd`) also resets immediately.
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 2000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
+        }));
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 2210,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
+        }));
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 2250,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: true,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 300,
+            last_remote_move_ms: 2250,
+            last_remote_key_ms: 0,
         }));
     }
 
@@ -4181,7 +5725,12 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (500, 500),
+            remote_move_dist_px: 100,
             last_remote_move_ms: 500,
+            last_remote_key_ms: 1000,
         }));
         assert!(!det.update(WinSmartRelativeCursorSample {
             now_ms: 6000,
@@ -4191,7 +5740,12 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (500, 500),
+            remote_move_dist_px: 100,
             last_remote_move_ms: 500,
+            last_remote_key_ms: 5900,
         }));
         // Instant show on mouse move keeps detector false.
         assert!(!det.update(WinSmartRelativeCursorSample {
@@ -4202,13 +5756,66 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (520, 500),
+            remote_move_dist_px: 120,
             last_remote_move_ms: 6010,
+            last_remote_key_ms: 5900,
         }));
     }
 
     #[test]
     fn win_smart_relative_detector_engages_on_tight_clip_and_hysteresis_exits() {
         let mut det = WinSmartRelativeCursorDetector::default();
+        // Tight clip with cursor OUTSIDE clip rect must NOT trigger.
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 500,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (100, 100),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
+        }));
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 800,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (100, 100),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
+        }));
+
+        // Reset via visible tick, then tight clip with cursor inside engages at 200ms.
+        let _ = det.update(WinSmartRelativeCursorSample {
+            now_ms: 900,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
+        });
         assert!(!det.update(WinSmartRelativeCursorSample {
             now_ms: 1000,
             mouse_present: true,
@@ -4217,28 +5824,43 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: true,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
         }));
         assert!(!det.update(WinSmartRelativeCursorSample {
-            now_ms: 1149,
+            now_ms: 1199,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: false,
             has_hcursor: true,
             is_tight_clip: true,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
         }));
-        // Engages at 150ms hidden with tight clip.
+        // Engages at 200ms hidden with tight clip + cursor inside clip rect.
         assert!(det.update(WinSmartRelativeCursorSample {
-            now_ms: 1150,
+            now_ms: 1200,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: false,
             has_hcursor: true,
             is_tight_clip: true,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
         }));
         // Remains locked during idle pause while hidden.
         assert!(det.update(WinSmartRelativeCursorSample {
@@ -4249,9 +5871,14 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 0,
+            last_remote_key_ms: 0,
         }));
-        // Exits only after 100ms of visible cursor.
+        // Exits only after 50ms of visible cursor.
         assert!(det.update(WinSmartRelativeCursorSample {
             now_ms: 5100,
             mouse_present: true,
@@ -4260,66 +5887,49 @@ mod tests {
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
             last_remote_move_ms: 5100,
+            last_remote_key_ms: 0,
         }));
         assert!(det.update(WinSmartRelativeCursorSample {
-            now_ms: 5199,
+            now_ms: 5149,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: true,
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
-            last_remote_move_ms: 5199,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 5149,
+            last_remote_key_ms: 0,
         }));
         assert!(!det.update(WinSmartRelativeCursorSample {
-            now_ms: 5200,
+            now_ms: 5150,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: true,
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
-            last_remote_move_ms: 5200,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 5150,
+            last_remote_key_ms: 0,
         }));
     }
 
     #[test]
-    fn win_smart_relative_detector_engages_on_sub_monitor_clip_or_hidden_motion() {
-        // 1. Sub-monitor clip engages at 180ms.
-        let mut det_clip = WinSmartRelativeCursorDetector::default();
-        assert!(!det_clip.update(WinSmartRelativeCursorSample {
-            now_ms: 2000,
-            mouse_present: true,
-            cursor_suppressed: false,
-            cursor_showing: false,
-            has_hcursor: true,
-            is_tight_clip: false,
-            is_sub_monitor_clip: true,
-            last_remote_move_ms: 0,
-        }));
-        assert!(!det_clip.update(WinSmartRelativeCursorSample {
-            now_ms: 2179,
-            mouse_present: true,
-            cursor_suppressed: false,
-            cursor_showing: false,
-            has_hcursor: true,
-            is_tight_clip: false,
-            is_sub_monitor_clip: true,
-            last_remote_move_ms: 0,
-        }));
-        assert!(det_clip.update(WinSmartRelativeCursorSample {
-            now_ms: 2180,
-            mouse_present: true,
-            cursor_suppressed: false,
-            cursor_showing: false,
-            has_hcursor: true,
-            is_tight_clip: false,
-            is_sub_monitor_clip: true,
-            last_remote_move_ms: 0,
-        }));
-
-        // 2. UE4 ShowCursor(FALSE) with no clip rect but remote motion while hidden engages at 180ms.
+    fn win_smart_relative_detector_engages_on_pinned_hidden_motion_and_rejects_free_cursor_none() {
+        // 1. UE4/Unity/RawInput: hidden cursor (`has_hcursor = false`) + sustained post-hide
+        //    motion + cursor pinned/warped engages after 250ms of post-hide motion.
         let mut det_ue4 = WinSmartRelativeCursorDetector::default();
         assert!(!det_ue4.update(WinSmartRelativeCursorSample {
             now_ms: 3000,
@@ -4329,55 +5939,202 @@ mod tests {
             has_hcursor: false,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 100,
             last_remote_move_ms: 2900,
+            last_remote_key_ms: 0,
         }));
         assert!(!det_ue4.update(WinSmartRelativeCursorSample {
-            now_ms: 3179,
+            now_ms: 3150,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: false,
             has_hcursor: false,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (966, 542),
+            remote_move_dist_px: 180,
             last_remote_move_ms: 3150,
+            last_remote_key_ms: 0,
         }));
-        assert!(det_ue4.update(WinSmartRelativeCursorSample {
-            now_ms: 3180,
+        assert!(!det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3399,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: false,
             has_hcursor: false,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
-            last_remote_move_ms: 3150,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 260,
+            last_remote_move_ms: 3399,
+            last_remote_key_ms: 0,
         }));
-        // Opening pause menu (`cursor_showing = true`, `has_hcursor = true`) exits after 100ms.
         assert!(det_ue4.update(WinSmartRelativeCursorSample {
-            now_ms: 3200,
+            now_ms: 3400,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 260,
+            last_remote_move_ms: 3399,
+            last_remote_key_ms: 0,
+        }));
+        // Opening pause menu (`cursor_showing = true`, `has_hcursor = true`) exits after 50ms.
+        assert!(det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3450,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: true,
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
-            last_remote_move_ms: 3200,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (980, 550),
+            remote_move_dist_px: 280,
+            last_remote_move_ms: 3450,
+            last_remote_key_ms: 0,
+        }));
+        assert!(det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3499,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (990, 555),
+            remote_move_dist_px: 290,
+            last_remote_move_ms: 3499,
+            last_remote_key_ms: 0,
         }));
         assert!(!det_ue4.update(WinSmartRelativeCursorSample {
-            now_ms: 3300,
+            now_ms: 3500,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: true,
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: false,
-            last_remote_move_ms: 3300,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (1000, 560),
+            remote_move_dist_px: 300,
+            last_remote_move_ms: 3500,
+            last_remote_key_ms: 0,
+        }));
+
+        // 2. Free-moving CSS `cursor: none` browser/video player (`has_hcursor = false`, cursor
+        //    displacement matches remote move distance) MUST be rejected.
+        let mut det_web = WinSmartRelativeCursorDetector::default();
+        assert!(!det_web.update(WinSmartRelativeCursorSample {
+            now_ms: 4000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (400, 300),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 3900,
+            last_remote_key_ms: 0,
+        }));
+        for (t, x, dist) in [
+            (4150u64, 480, 80u64),
+            (4300, 580, 180),
+            (4500, 700, 300),
+            (4800, 850, 450),
+        ] {
+            assert!(!det_web.update(WinSmartRelativeCursorSample {
+                now_ms: t,
+                mouse_present: true,
+                cursor_suppressed: false,
+                cursor_showing: false,
+                has_hcursor: false,
+                is_tight_clip: false,
+                is_sub_monitor_clip: false,
+                cursor_in_clip_rect: false,
+                is_shell_foreground: false,
+                cursor_pos: (x, 300),
+                remote_move_dist_px: dist,
+                last_remote_move_ms: t,
+                last_remote_key_ms: 0,
+            }));
+        }
+
+        // 3. Warped cursor (`post_hide_dist = 200`, moved out to 60px then warped back to 10px)
+        //    satisfies `cur_disp * 4 < post_hide_dist` and engages after 250ms.
+        let mut det_warp = WinSmartRelativeCursorDetector::default();
+        assert!(!det_warp.update(WinSmartRelativeCursorSample {
+            now_ms: 5000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 4900,
+            last_remote_key_ms: 0,
+        }));
+        assert!(!det_warp.update(WinSmartRelativeCursorSample {
+            now_ms: 5120,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (1020, 540),
+            remote_move_dist_px: 60,
+            last_remote_move_ms: 5120,
+            last_remote_key_ms: 0,
+        }));
+        assert!(det_warp.update(WinSmartRelativeCursorSample {
+            now_ms: 5380,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (970, 540),
+            remote_move_dist_px: 200,
+            last_remote_move_ms: 5380,
+            last_remote_key_ms: 0,
         }));
     }
 
     #[test]
-    fn win_smart_relative_detector_ignores_unclipped_typing_or_mode_switch_hide_with_hcursor() {
+    fn win_smart_relative_detector_rejects_sub_monitor_clip_typing_hide_and_idle_first_nudge() {
+        // 4. Work-area `is_sub_monitor_clip` + `SPI_GETMOUSEVANISH` typing hide (`cursor_showing = false`,
+        //    `has_hcursor = true`) MUST be rejected even with sustained remote motion.
         let mut det = WinSmartRelativeCursorDetector::default();
-        for t in [1000u64, 1150, 1300, 1800, 2500] {
+        for t in [1000u64, 1150, 1300, 1800, 2600] {
             assert!(!det.update(WinSmartRelativeCursorSample {
                 now_ms: t,
                 mouse_present: true,
@@ -4385,20 +6142,207 @@ mod tests {
                 cursor_showing: false,
                 has_hcursor: true,
                 is_tight_clip: false,
-                is_sub_monitor_clip: false,
+                is_sub_monitor_clip: true,
+                cursor_in_clip_rect: true,
+                is_shell_foreground: false,
+                cursor_pos: (500, 500),
+                remote_move_dist_px: t - 1000,
                 last_remote_move_ms: t,
+                last_remote_key_ms: t,
             }));
         }
-        // Tight or sub-monitor clip still engages even if `has_hcursor == true`.
-        assert!(det.update(WinSmartRelativeCursorSample {
-            now_ms: 2600,
+
+        // 5. Idle-hide first-nudge: after a long idle hide, first motion does NOT fire in 8ms
+        //    (requires 250ms of sustained post-hide motion + pinned/warped cursor).
+        let mut det_idle = WinSmartRelativeCursorDetector::default();
+        assert!(!det_idle.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 500,
+            last_remote_move_ms: 900,
+            last_remote_key_ms: 0,
+        }));
+        assert!(!det_idle.update(WinSmartRelativeCursorSample {
+            now_ms: 6000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 620,
+            last_remote_move_ms: 6000,
+            last_remote_key_ms: 0,
+        }));
+        assert!(!det_idle.update(WinSmartRelativeCursorSample {
+            now_ms: 6008,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 640,
+            last_remote_move_ms: 6008,
+            last_remote_key_ms: 0,
+        }));
+        assert!(!det_idle.update(WinSmartRelativeCursorSample {
+            now_ms: 6249,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 700,
+            last_remote_move_ms: 6249,
+            last_remote_key_ms: 0,
+        }));
+        assert!(det_idle.update(WinSmartRelativeCursorSample {
+            now_ms: 6250,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 700,
+            last_remote_move_ms: 6249,
+            last_remote_key_ms: 0,
+        }));
+
+        // 6. Recent typing (< 1200ms) blocks unclipped hidden-camera lock even when `!has_hcursor`
+        //    and cursor is pinned; once typing age reaches 1200ms it can engage.
+        let mut det_type = WinSmartRelativeCursorDetector::default();
+        assert!(!det_type.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 900,
+            last_remote_key_ms: 1000,
+        }));
+        assert!(!det_type.update(WinSmartRelativeCursorSample {
+            now_ms: 1200,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 120,
+            last_remote_move_ms: 1200,
+            last_remote_key_ms: 1000,
+        }));
+        assert!(!det_type.update(WinSmartRelativeCursorSample {
+            now_ms: 2199,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 200,
+            last_remote_move_ms: 2199,
+            last_remote_key_ms: 1000,
+        }));
+        assert!(det_type.update(WinSmartRelativeCursorSample {
+            now_ms: 2200,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            cursor_in_clip_rect: false,
+            is_shell_foreground: false,
+            cursor_pos: (960, 540),
+            remote_move_dist_px: 200,
+            last_remote_move_ms: 2199,
+            last_remote_key_ms: 1000,
+        }));
+
+        // 7. VMware-style sub-monitor ClipCursor + hidden cursor (`cursor_showing=false` even when
+        //    `has_hcursor=true`) engages Branch C after 250ms with post-hide motion, and stays off
+        //    during recent typing.
+        let mut det_vm = WinSmartRelativeCursorDetector::default();
+        assert!(!det_vm.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
             mouse_present: true,
             cursor_suppressed: false,
             cursor_showing: false,
             has_hcursor: true,
             is_tight_clip: false,
             is_sub_monitor_clip: true,
-            last_remote_move_ms: 2600,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (800, 450),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 900,
+            last_remote_key_ms: 1000,
+        }));
+        assert!(!det_vm.update(WinSmartRelativeCursorSample {
+            now_ms: 1300,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (860, 470),
+            remote_move_dist_px: 80,
+            last_remote_move_ms: 1300,
+            last_remote_key_ms: 1000,
+        }));
+        assert!(det_vm.update(WinSmartRelativeCursorSample {
+            now_ms: 2250,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (805, 452),
+            remote_move_dist_px: 120,
+            last_remote_move_ms: 2250,
+            last_remote_key_ms: 1000,
         }));
     }
 
@@ -4497,5 +6441,865 @@ mod tests {
             "Winlogon",
             None
         ));
+    }
+
+    #[test]
+    fn uipi_requires_system_bridge_covers_admin_vs_system_consent_and_uiaccess() {
+        const MEDIUM_IL: u32 = 0x2000;
+        const HIGH_IL: u32 = 0x3000;
+        const SYSTEM_IL: u32 = 0x4000;
+
+        // Medium -> Medium / High / System
+        assert!(!super::uipi_requires_system_bridge(
+            MEDIUM_IL, false, MEDIUM_IL, false
+        ));
+        assert!(super::uipi_requires_system_bridge(
+            MEDIUM_IL, false, HIGH_IL, false
+        ));
+        assert!(super::uipi_requires_system_bridge(
+            MEDIUM_IL, false, MEDIUM_IL, true
+        ));
+        // Elevated Admin host (`High`, UIAccess=0) -> normal Admin window
+        assert!(!super::uipi_requires_system_bridge(
+            HIGH_IL, false, HIGH_IL, false
+        ));
+        // Elevated Admin host -> UIAccess window (`osk.exe`, Windows Security)
+        assert!(super::uipi_requires_system_bridge(
+            HIGH_IL, false, HIGH_IL, true
+        ));
+        // Elevated Admin host -> `consent.exe` on `WinSta0\Default` (`System`, UIAccess=1)
+        assert!(super::uipi_requires_system_bridge(
+            HIGH_IL, false, SYSTEM_IL, true
+        ));
+        // SYSTEM + UIAccess worker -> anything on desktop
+        assert!(!super::uipi_requires_system_bridge(
+            SYSTEM_IL, true, SYSTEM_IL, true
+        ));
+    }
+
+    #[test]
+    fn windows_uiaccess_task_switch_detection_covers_alt_tab_and_win_tab() {
+        // Alt+Tab / Alt+Shift+Tab / Alt+Esc / Win+Tab without UIAccess
+        assert!(super::is_windows_uiaccess_task_switch_hid(
+            false, 0x2B, true, 0x04, 0x00
+        ));
+        assert!(super::is_windows_uiaccess_task_switch_hid(
+            false, 0x2B, true, 0x00, 0x40
+        ));
+        assert!(super::is_windows_uiaccess_task_switch_hid(
+            false, 0x29, true, 0x04, 0x00
+        ));
+        assert!(super::is_windows_uiaccess_task_switch_hid(
+            false, 0x2B, true, 0x08, 0x00
+        ));
+        // Key-up, plain Tab, or caller already possessing UIAccess
+        assert!(!super::is_windows_uiaccess_task_switch_hid(
+            false, 0x2B, false, 0x04, 0x00
+        ));
+        assert!(!super::is_windows_uiaccess_task_switch_hid(
+            false, 0x2B, true, 0x00, 0x00
+        ));
+        assert!(!super::is_windows_uiaccess_task_switch_hid(
+            true, 0x2B, true, 0x04, 0x00
+        ));
+
+        assert!(super::is_windows_uiaccess_task_switch_combo(
+            false, "Alt+Tab"
+        ));
+        assert!(super::is_windows_uiaccess_task_switch_combo(
+            false,
+            "alt+shift+tab"
+        ));
+        assert!(super::is_windows_uiaccess_task_switch_combo(
+            false, "Win+Tab"
+        ));
+        assert!(super::is_windows_uiaccess_task_switch_combo(
+            false, "Alt-Esc"
+        ));
+        assert!(!super::is_windows_uiaccess_task_switch_combo(
+            true, "Alt+Tab"
+        ));
+        assert!(!super::is_windows_uiaccess_task_switch_combo(
+            false, "Ctrl+Shift+Esc"
+        ));
+
+        assert_eq!(
+            super::held_modifier_hid_usages_from_mask(0x04 | 0x02),
+            vec![0xE1, 0xE2]
+        );
+        assert!(super::held_modifier_hid_usages_from_mask(0).is_empty());
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn win_pointer_touch_info_matches_win32_x64_abi_sizes() {
+        assert_eq!(std::mem::size_of::<super::WinPointerInfo>(), 96);
+        assert_eq!(std::mem::size_of::<super::WinPointerTouchInfo>(), 144);
+    }
+
+    #[test]
+    fn win_touch_state_single_tap_and_idle_sweep_noop() {
+        let mut st = super::WinTouchState::default();
+        // Idle 10-slot lift sweep is a complete no-op.
+        let sweep: Vec<_> = (0..10u32)
+            .map(|slot| super::WinTouchContactInput {
+                slot,
+                tracking_id: -1,
+                px: 0,
+                py: 0,
+                pressure: 0,
+            })
+            .collect();
+        let (pre, pri) = st.build_frames(&sweep);
+        assert!(pre.is_none());
+        assert!(pri.is_empty());
+        assert!(!st.has_active());
+
+        // Single finger DOWN.
+        let (pre, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 0,
+            tracking_id: 7,
+            px: 400,
+            py: 300,
+            pressure: 500,
+        }]);
+        assert!(pre.is_none());
+        assert_eq!(pri.len(), 1);
+        assert_eq!(pri[0].pointer_info.pointer_id, 0);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(pri[0].pressure, (500 * 1024) / 1000);
+        assert_eq!(pri[0].orientation, 90);
+        assert_eq!(
+            pri[0].rc_contact,
+            super::WinRect {
+                left: 398,
+                top: 298,
+                right: 402,
+                bottom: 302,
+            }
+        );
+        assert_eq!(
+            pri[0].touch_mask,
+            super::WIN_TOUCH_MASK_CONTACTAREA
+                | super::WIN_TOUCH_MASK_ORIENTATION
+                | super::WIN_TOUCH_MASK_PRESSURE
+        );
+        assert!(st.has_active());
+
+        // Lift with (0, 0) reuses last known coordinates (400, 300) and retains PRIMARY | CONFIDENCE.
+        let (pre, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 0,
+            tracking_id: -1,
+            px: 0,
+            py: 0,
+            pressure: 0,
+        }]);
+        assert!(pre.is_none());
+        assert_eq!(pri.len(), 1);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(
+            pri[0].pointer_info.pt_pixel_location,
+            super::WinPoint { x: 400, y: 300 }
+        );
+        assert_eq!(pri[0].pressure, 0);
+        assert!(!st.has_active());
+
+        // Second tap on a different slot acquires PRIMARY cleanly after full lift.
+        let (_, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 2,
+            tracking_id: 8,
+            px: 200,
+            py: 150,
+            pressure: 400,
+        }]);
+        assert_eq!(pri.len(), 1);
+        assert_eq!(pri[0].pointer_info.pointer_id, 2);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+    }
+
+    #[test]
+    fn win_touch_state_pinch_preserves_untouched_active_finger_and_dedups() {
+        let mut st = super::WinTouchState::default();
+        let (_, pri) = st.build_frames(&[
+            super::WinTouchContactInput {
+                slot: 0,
+                tracking_id: 1,
+                px: 100,
+                py: 200,
+                pressure: 600,
+            },
+            super::WinTouchContactInput {
+                slot: 1,
+                tracking_id: 2,
+                px: 300,
+                py: 400,
+                pressure: 600,
+            },
+            // Out-of-range slot ignored, duplicate slot 1 last-entry wins.
+            super::WinTouchContactInput {
+                slot: 10,
+                tracking_id: 99,
+                px: 1,
+                py: 1,
+                pressure: 100,
+            },
+            super::WinTouchContactInput {
+                slot: 1,
+                tracking_id: 2,
+                px: 320,
+                py: 420,
+                pressure: 700,
+            },
+        ]);
+        assert_eq!(pri.len(), 2);
+        assert_eq!(
+            pri.iter()
+                .filter(|c| (c.pointer_info.pointer_flags & super::WIN_POINTER_FLAG_PRIMARY) != 0)
+                .count(),
+            1
+        );
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(
+            pri[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+        assert_eq!(pri[1].pointer_info.pt_pixel_location, super::WinPoint { x: 320, y: 420 });
+
+        // Update only slot 1; slot 0 must still be emitted as UPDATE | INRANGE | INCONTACT | CONFIDENCE | PRIMARY.
+        let (pre, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 1,
+            tracking_id: 2,
+            px: 360,
+            py: 460,
+            pressure: 700,
+        }]);
+        assert!(pre.is_none());
+        assert_eq!(pri.len(), 2);
+        assert_eq!(pri[0].pointer_info.pointer_id, 0);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UPDATE
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(pri[0].pointer_info.pt_pixel_location, super::WinPoint { x: 100, y: 200 });
+        assert_eq!(pri[1].pointer_info.pointer_id, 1);
+        assert_eq!(
+            pri[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UPDATE
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+        assert_eq!(pri[1].pointer_info.pt_pixel_location, super::WinPoint { x: 360, y: 460 });
+
+        // Primary slot 0 lifts while slot 1 stays down: slot 0 keeps PRIMARY on UP,
+        // and slot 1 is NOT promoted mid-gesture.
+        let (_, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 0,
+            tracking_id: -1,
+            px: 0,
+            py: 0,
+            pressure: 0,
+        }]);
+        assert_eq!(pri.len(), 2);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(
+            pri[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UPDATE
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+        let (_, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 1,
+            tracking_id: 2,
+            px: 380,
+            py: 480,
+            pressure: 700,
+        }]);
+        assert_eq!(pri.len(), 1);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags & super::WIN_POINTER_FLAG_PRIMARY,
+            0
+        );
+    }
+
+    #[test]
+    fn win_touch_state_rollover_emits_pre_cancel_and_preserves_other_fingers() {
+        let mut st = super::WinTouchState::default();
+        let _ = st.build_frames(&[
+            super::WinTouchContactInput {
+                slot: 0,
+                tracking_id: 1,
+                px: 10,
+                py: 20,
+                pressure: 500,
+            },
+            super::WinTouchContactInput {
+                slot: 1,
+                tracking_id: 2,
+                px: 50,
+                py: 60,
+                pressure: 500,
+            },
+        ]);
+
+        // Slot 0 changes tracking_id from 1 -> 9 while slot 1 stays down.
+        let (pre_opt, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 0,
+            tracking_id: 9,
+            px: 15,
+            py: 25,
+            pressure: 400,
+        }]);
+        let pre = pre_opt.expect("rollover must emit pre-cancel frame");
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0].pointer_info.pointer_id, 0);
+        assert_eq!(
+            pre[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP
+                | super::WIN_POINTER_FLAG_CANCELED
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(pre[0].pointer_info.pt_pixel_location, super::WinPoint { x: 10, y: 20 });
+        assert_eq!(pre[1].pointer_info.pointer_id, 1);
+        assert_eq!(
+            pre[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UPDATE
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+        assert!(
+            pre.iter()
+                .filter(|c| (c.pointer_info.pointer_flags & super::WIN_POINTER_FLAG_PRIMARY) != 0)
+                .count()
+                <= 1
+        );
+
+        // Primary frame starts new DOWN on slot 0 and keeps slot 1 updated without promoting mid-gesture.
+        assert_eq!(pri.len(), 2);
+        assert_eq!(pri[0].pointer_info.pointer_id, 0);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+        assert_eq!(pri[0].pointer_info.pt_pixel_location, super::WinPoint { x: 15, y: 25 });
+        assert_eq!(pri[1].pointer_info.pointer_id, 1);
+        assert_eq!(
+            pri[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UPDATE
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+    }
+
+    #[test]
+    fn win_touch_state_build_cancel_all_frame_clears_active() {
+        let mut st = super::WinTouchState::default();
+        let _ = st.build_frames(&[
+            super::WinTouchContactInput {
+                slot: 0,
+                tracking_id: 1,
+                px: 10,
+                py: 20,
+                pressure: 500,
+            },
+            super::WinTouchContactInput {
+                slot: 3,
+                tracking_id: 4,
+                px: 70,
+                py: 80,
+                pressure: 500,
+            },
+        ]);
+        let cancel = st.build_cancel_all_frame();
+        assert_eq!(cancel.len(), 2);
+        assert_eq!(
+            cancel[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP
+                | super::WIN_POINTER_FLAG_CANCELED
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(
+            cancel[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP | super::WIN_POINTER_FLAG_CANCELED
+        );
+        for c in &cancel {
+            assert_eq!(c.pressure, 0);
+        }
+        assert!(!st.has_active());
+        assert!(st.build_cancel_all_frame().is_empty());
+
+        // Subsequent touch after cancel-all acquires PRIMARY cleanly on the new lowest slot.
+        let (_, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 3,
+            tracking_id: 10,
+            px: 90,
+            py: 100,
+            pressure: 500,
+        }]);
+        assert_eq!(pri.len(), 1);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+    }
+
+    #[test]
+    fn win_clip_cursor_escape_policy_handles_vmware_sub_monitor_clip() {
+        let virt = (0, 0, 2560, 1440);
+        let vmware_clip = (300, 150, 1900, 1150);
+        // Inside clip -> false
+        assert!(!super::should_clear_host_clip_cursor(
+            false, true, 500, 500, vmware_clip, virt
+        ));
+        // Hover only outside clip -> false
+        assert!(!super::should_clear_host_clip_cursor(
+            false, false, 100, 100, vmware_clip, virt
+        ));
+        // Relative delta -> false
+        assert!(!super::should_clear_host_clip_cursor(
+            true, true, 100, 100, vmware_clip, virt
+        ));
+        // Full virtual screen clip -> false
+        assert!(!super::should_clear_host_clip_cursor(
+            false, true, -10, 100, (0, 0, 2560, 1440), virt
+        ));
+        // Button-down strictly outside sub-monitor clip -> true
+        assert!(super::should_clear_host_clip_cursor(
+            false, true, 100, 100, vmware_clip, virt
+        ));
+        assert!(super::should_clear_host_clip_cursor(
+            false, true, 1900, 500, vmware_clip, virt
+        ));
+    }
+
+    #[test]
+    fn win_uac_bridge_next_mods_clears_shift_ctrl_alt_win_symmetrically() {
+        // Unrelated non-modifier key-up with modifiers=0 clears all stale modifier families
+        // including Shift (0x02 | 0x20).
+        let stale = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x80;
+        assert_eq!(super::compute_uac_bridge_next_mods(stale, 0x04, false, 0), 0);
+
+        // Releasing LShift alone while RShift is reported held keeps RShift (0x20).
+        assert_eq!(
+            super::compute_uac_bridge_next_mods(0x02 | 0x20, 0xE1, false, 0x20),
+            0x20
+        );
+        // Releasing LShift when caller reports no Shift bits clears LShift and keeps unrelated Ctrl.
+        assert_eq!(
+            super::compute_uac_bridge_next_mods(0x01 | 0x02, 0xE1, false, 0x01),
+            0x01
+        );
+        // Pressing Shift sets both key bit and caller modifiers.
+        assert_eq!(
+            super::compute_uac_bridge_next_mods(0, 0xE1, true, 0x02),
+            0x02
+        );
+    }
+
+    #[test]
+    fn win_vm_guest_window_class_matches_known_hypervisors() {
+        assert!(super::is_windows_vm_guest_window_class("MKSEmbedded"));
+        assert!(super::is_windows_vm_guest_window_class("vmuiframe"));
+        assert!(super::is_windows_vm_guest_window_class("VMPlayerFrame"));
+        assert!(super::is_windows_vm_guest_window_class("VMRC"));
+        assert!(super::is_windows_vm_guest_window_class("vmrcframe"));
+        assert!(super::is_windows_vm_guest_window_class("MKSWindow"));
+        assert!(super::is_windows_vm_guest_window_class("mkswindow#0"));
+        assert!(super::is_windows_vm_guest_window_class("VirtualBoxVM"));
+        assert!(super::is_windows_vm_guest_window_class("qemu"));
+        assert!(!super::is_windows_vm_guest_window_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn looks_like_binary_png_text_guards_raw_headers_and_allows_normal_text() {
+        assert!(super::looks_like_binary_png_text("\u{0089}PNG\r\n\x1a\n"));
+        assert!(super::looks_like_binary_png_text("\u{2030}PNG\r\n\x1a\n\0\0\0\rIHDR"));
+        assert!(super::looks_like_binary_png_text("\u{FFFD}PNG\r\n\x1a\n"));
+        assert!(super::looks_like_binary_png_text("PNG\r\n\x1a\n"));
+        assert!(super::looks_like_binary_png_text("PNG\r\n\x1a\n\0\0\0\rIHDR"));
+        assert!(super::looks_like_binary_png_text("\u{FEFF}\u{0089}PNG\r\n\x1a\n"));
+        assert!(super::looks_like_binary_png_text("xPNG\x1a\n\0\0\0\rIHDRrest"));
+
+        assert!(!super::looks_like_binary_png_text(""));
+        assert!(!super::looks_like_binary_png_text("PNG"));
+        assert!(!super::looks_like_binary_png_text("hello.png"));
+        assert!(!super::looks_like_binary_png_text(
+            "The PNG spec starts with an IHDR chunk."
+        ));
+        assert!(!super::looks_like_binary_png_text("PNG\nnot binary\nIHDR"));
+        assert!(!super::looks_like_binary_png_text(
+            &format!("{}PNG\x1a\n\0\0\0\rIHDR", "a".repeat(32))
+        ));
+    }
+
+    #[test]
+    fn dibv4_bitfields_duplicate_masks_decode_properly() {
+        let mut dibv4 = vec![0u8; 108 + 12 + 4];
+        dibv4[0..4].copy_from_slice(&108u32.to_le_bytes());
+        dibv4[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dibv4[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // top-down
+        dibv4[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dibv4[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dibv4[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dibv4[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // R
+        dibv4[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+        dibv4[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // B
+        dibv4[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // A
+        let dup_masks = dibv4[40..52].to_vec();
+        dibv4[108..120].copy_from_slice(&dup_masks);
+        // Pixel: ARGB blue = 0xFF0000FF -> LE [0xFF, 0x00, 0x00, 0xFF]
+        dibv4[120..124].copy_from_slice(&[0xFF, 0x00, 0x00, 0xFF]);
+        let png = dib_to_png_bytes(&dibv4).expect("CF_DIBV4 with duplicate masks must decode");
+        let dec = png::Decoder::new(std::io::Cursor::new(&png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(&buf[..info.buffer_size()], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn win_vm_guest_process_name_matches_known_hypervisors() {
+        assert!(super::is_windows_vm_guest_process_name("vmware.exe"));
+        assert!(super::is_windows_vm_guest_process_name("VMWARE-VMX.EXE"));
+        assert!(super::is_windows_vm_guest_process_name("vmware-vmx-debug.exe"));
+        assert!(super::is_windows_vm_guest_process_name("vmware-vmx-stats.exe"));
+        assert!(super::is_windows_vm_guest_process_name("vmware-kvm.exe"));
+        assert!(super::is_windows_vm_guest_process_name("mkssandbox.exe"));
+        assert!(super::is_windows_vm_guest_process_name("MKSSANDBOX-DEBUG.EXE"));
+        assert!(super::is_windows_vm_guest_process_name("mkssandbox-stats.exe"));
+        assert!(super::is_windows_vm_guest_process_name("vmplayer.exe"));
+        assert!(super::is_windows_vm_guest_process_name("VMRC.exe"));
+        assert!(super::is_windows_vm_guest_process_name("VirtualBoxVM.exe"));
+        assert!(super::is_windows_vm_guest_process_name(
+            "qemu-system-x86_64.exe"
+        ));
+        assert!(super::is_windows_vm_guest_process_name(
+            r"C:\Program Files (x86)\VMware\VMware Workstation\vmware.exe"
+        ));
+        assert!(super::is_windows_vm_guest_process_name(
+            r"C:\Program Files (x86)\VMware\VMware Workstation\x64\mkssandbox.exe"
+        ));
+        assert!(!super::is_windows_vm_guest_process_name("notepad.exe"));
+        assert!(!super::is_windows_vm_guest_process_name("qemu-system-x86_64"));
+    }
+
+    #[test]
+    fn win_vm_guest_uac_bridge_packet_classifies_all_krp_variants() {
+        use kuku_core::TouchSlotCommand;
+        use kuku_proto::{
+            KrpInputPacket, NavActionCode, TrackpadGestureKind, TrackpadGesturePhase,
+        };
+
+        assert!(super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::HidKey {
+                usb_hid_usage: 0x04,
+                pressed: true,
+                modifiers: 0,
+                lock_flags: 0,
+            }
+        ));
+        assert!(super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::TextCommit("hello".into())
+        ));
+        assert!(super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0x01,
+                x_or_dx: 1000,
+                y_or_dy: 2000,
+            }
+        ));
+        assert!(super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::WheelScroll {
+                line_units: true,
+                dx: 0.0,
+                dy: -1.0,
+                phase_flags: 0,
+            }
+        ));
+        assert!(super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::Multitouch {
+                normalized: true,
+                slots: vec![TouchSlotCommand {
+                    slot: 0,
+                    tracking_id: 1,
+                    x: 100,
+                    y: 200,
+                    pressure: 512,
+                }],
+            }
+        ));
+        assert!(super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::TrackpadGesture {
+                kind: TrackpadGestureKind::Magnify,
+                phase: TrackpadGesturePhase::Changed,
+                value: 0.1,
+                aux_value: 0.0,
+            }
+        ));
+
+        assert!(!super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::NavAction(NavActionCode::Back)
+        ));
+        assert!(!super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::Gamepad {
+                buttons: 0,
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                lt: 0,
+                rt: 0,
+            }
+        ));
+        assert!(!super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::ReleaseAll
+        ));
+        assert!(!super::is_windows_vm_guest_uac_bridge_packet(
+            &KrpInputPacket::TargetBind {
+                target_id: "display-0".into(),
+            }
+        ));
+    }
+
+    #[test]
+    fn win_text_commit_classification_and_timeouts_behave_deterministically() {
+        use kuku_proto::KrpInputPacket;
+
+        // Timeout scaling
+        assert_eq!(
+            super::compute_win_input_dispatch_timeout_ms(&KrpInputPacket::ReleaseAll),
+            280
+        );
+        assert_eq!(
+            super::compute_win_input_dispatch_timeout_ms(&KrpInputPacket::TextCommit(
+                "hi".into()
+            )),
+            624
+        );
+        let long_txt = "a".repeat(200);
+        assert_eq!(
+            super::compute_win_input_dispatch_timeout_ms(&KrpInputPacket::TextCommit(long_txt)),
+            3_000
+        );
+        let huge_txt = "x".repeat(5_000);
+        assert_eq!(
+            super::compute_win_input_dispatch_timeout_ms(&KrpInputPacket::TextCommit(huge_txt)),
+            15_000
+        );
+
+        // Paced terminal/SSH/RDP/Java/X11/VNC classes
+        assert!(super::is_windows_paced_text_window_class("TscShellContainerClass"));
+        assert!(super::is_windows_paced_text_window_class("CASCADIA_HOSTING_WINDOW_CLASS"));
+        assert!(super::is_windows_paced_text_window_class("ConsoleWindowClass"));
+        assert!(super::is_windows_paced_text_window_class("AfxFrameOrView140u"));
+        assert!(super::is_windows_paced_text_window_class("Afx:00400000:8:00010003:00000006"));
+        assert!(super::is_windows_paced_text_window_class("PuTTY"));
+        assert!(super::is_windows_paced_text_window_class("mintty"));
+        assert!(super::is_windows_paced_text_window_class("MobaXtermForm"));
+        assert!(super::is_windows_paced_text_window_class("SunAwtFrame"));
+        assert!(super::is_windows_paced_text_window_class("TvnWindowClass"));
+        assert!(!super::is_windows_paced_text_window_class("Chrome_WidgetWin_1"));
+        assert!(!super::is_windows_paced_text_window_class(""));
+
+        // VK-ASCII window classes (VM guests + X11/VNC/SDL, excluding standard Unicode/RDP)
+        assert!(super::is_windows_vk_ascii_text_window_class("MKSEmbedded"));
+        assert!(super::is_windows_vk_ascii_text_window_class("cygwin/x"));
+        assert!(super::is_windows_vk_ascii_text_window_class("Xming"));
+        assert!(super::is_windows_vk_ascii_text_window_class("VcXsrv"));
+        assert!(super::is_windows_vk_ascii_text_window_class("TvnWindowClass"));
+        assert!(super::is_windows_vk_ascii_text_window_class("vwr::CDesktopWindow"));
+        assert!(super::is_windows_vk_ascii_text_window_class("SDL_app"));
+        assert!(!super::is_windows_vk_ascii_text_window_class("TscShellContainerClass"));
+        assert!(!super::is_windows_vk_ascii_text_window_class("Chrome_WidgetWin_1"));
+        assert!(!super::is_windows_vk_ascii_text_window_class("CASCADIA_HOSTING_WINDOW_CLASS"));
+    }
+
+    #[test]
+    fn win_android_emulator_classification_matches_ldplayer_mumu_bluestacks_and_skips_regular_apps() {
+        assert!(super::is_windows_android_emulator_window_class("LDPlayerMainFrame"));
+        assert!(super::is_windows_android_emulator_window_class("subWin"));
+        assert!(super::is_windows_android_emulator_window_class("BlueStacksApp"));
+        assert!(super::is_windows_android_emulator_window_class("nemudisplay"));
+        assert!(!super::is_windows_android_emulator_window_class("Chrome_WidgetWin_1"));
+        assert!(!super::is_windows_android_emulator_window_class("TXGuiFoundation"));
+        assert!(!super::is_windows_android_emulator_window_class("RenderWindow"));
+        // Android emulators must NOT be forced onto VK-ASCII text commit so CJK chat keeps KEYEVENTF_UNICODE.
+        assert!(!super::is_windows_vk_ascii_text_window_class("LDPlayerMainFrame"));
+        assert!(!super::is_windows_vk_ascii_text_window_class("subWin"));
+
+        assert!(super::is_windows_android_emulator_process_name("dnplayer.exe"));
+        assert!(super::is_windows_android_emulator_process_name(
+            r"D:\LDPlayer\LDPlayer9\dnplayer.exe"
+        ));
+        assert!(super::is_windows_android_emulator_process_name("Ld9BoxHeadless.exe"));
+        assert!(super::is_windows_android_emulator_process_name("MuMuNxDevice.exe"));
+        assert!(super::is_windows_android_emulator_process_name("MuMuPlayer.exe"));
+        assert!(super::is_windows_android_emulator_process_name("HD-Player.exe"));
+        assert!(super::is_windows_android_emulator_process_name("Nox.exe"));
+        assert!(super::is_windows_android_emulator_process_name("MEmu.exe"));
+        assert!(super::is_windows_android_emulator_process_name("AndroidEmulatorEx.exe"));
+        assert!(!super::is_windows_android_emulator_process_name("explorer.exe"));
+        assert!(!super::is_windows_android_emulator_process_name("chrome.exe"));
+        assert!(!super::is_windows_android_emulator_process_name("QQ.exe"));
+    }
+
+    #[test]
+    fn win_wheel_detent_quantizer_promotes_discrete_dpi_notches_and_accumulates_smooth_streams() {
+        let mut q = super::WinWheelDetentQuantizer::default();
+
+        // 1. Regular non-emulator windows pass sub-120 pixel deltas straight through.
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-26), None, 0, false, false, 100),
+            (Some(-26), None)
+        );
+
+        // 2. Legacy 0.1.9.040 controller (-115) & Windows 125%-200% DPI discrete wheel ticks
+        //    (-96, -80, -60) immediately promote to full ±120 WHEEL_DELTA detents.
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-115), None, 0, false, true, 200),
+            (Some(-120), None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-80), None, 0, false, true, 240),
+            (Some(-120), None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(60), None, 0, false, true, 280),
+            (Some(120), None)
+        );
+
+        // 3. Coalesced 2-notch DPI event (-160) emits -120 and carries -40 remainder into next -80 notch.
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-160), None, 0, false, true, 320),
+            (Some(-120), None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-80), None, 0, false, true, 350),
+            (Some(-120), None)
+        );
+
+        // 4. Mobile touch scroll / Precision Touchpad stream (-26 steps) accumulates smoothly to -120.
+        let mut emitted = Vec::new();
+        for i in 0..5 {
+            let (v, _) = super::quantize_windows_wheel_detents(
+                &mut q,
+                Some(-26),
+                None,
+                0,
+                false,
+                true,
+                1_200 + i * 16,
+            );
+            emitted.push(v);
+        }
+        assert_eq!(emitted, vec![None, None, None, None, Some(-120)]);
+
+        // Mid-gesture Precision Touchpad flick frame (-70 within 16ms of smooth stream) accumulates
+        // instead of double-promoting (-10 remainder + -70 = -80 -> None, then -50 -> Some(-120)).
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-70), None, 0, false, true, 1_280),
+            (None, None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-50), None, 0, false, true, 1_296),
+            (Some(-120), None)
+        );
+
+        // 5. Direction reversal resets stale remainder cleanly.
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(120), None, 0, false, true, 1_320),
+            (Some(120), None)
+        );
+
+        // 6. Per-axis smooth tracking: a horizontal micro-pan (`dx = 15`) 20ms earlier MUST NOT
+        //    suppress vertical discrete 150% DPI wheel promotion (`dy = -80` -> `-120`), and
+        //    diagonal wheel tilt (`dy = -96`, `dx = 8`) promotes vertical while accumulating `dx`.
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, None, Some(15), 0, false, true, 1_600),
+            (None, None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-80), None, 0, false, true, 1_620),
+            (Some(-120), None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(
+                &mut q,
+                Some(-96),
+                Some(8),
+                0,
+                false,
+                true,
+                1_660,
+            ),
+            (Some(-120), None)
+        );
+        assert_eq!(
+            super::quantize_windows_wheel_detents(&mut q, Some(-96), None, 0, false, true, 1_690),
+            (Some(-120), None)
+        );
+    }
+
+    #[test]
+    fn encode_win_mousewheel_message_params_packs_signed_delta_modifiers_and_negative_coords() {
+        let (wparam, lparam) =
+            super::encode_win_mousewheel_message_params(-120, 0x01, 0x12, -500, 320);
+        let hi_delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
+        let lo_mk = (wparam & 0xFFFF) as u16;
+        let x = ((lparam as usize) & 0xFFFF) as u16 as i16;
+        let y = (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16;
+        assert_eq!(hi_delta, -120);
+        assert_eq!(lo_mk, 0x0001 | 0x0004 | 0x0008); // MK_LBUTTON | MK_SHIFT | MK_CONTROL
+        assert_eq!((x, y), (-500, 320));
     }
 }

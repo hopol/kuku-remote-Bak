@@ -40,7 +40,7 @@ pub(crate) fn stream_quality_max_height_px(
 }
 
 pub fn render_remote_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
-    if state.active_remote.is_some() {
+    if state.active_remote().is_some() && !state.remote_view_show_hub {
         render_active_viewer(state, ui);
     } else {
         render_device_hub(state, ui);
@@ -118,26 +118,107 @@ fn format_last_seen_ago(last_seen_ms: u64, lang: Lang) -> String {
         lang.pick("刚刚离线", "Just went offline").to_owned()
     } else if elapsed_sec < 3600 {
         let m = elapsed_sec / 60;
-        if lang == Lang::Zh {
+        if lang == Lang::ZhCn {
             format!("{m} 分钟前在线")
         } else {
             format!("{m}m ago")
         }
     } else if elapsed_sec < 86_400 {
         let h = elapsed_sec / 3600;
-        if lang == Lang::Zh {
+        if lang == Lang::ZhCn {
             format!("{h} 小时前在线")
         } else {
             format!("{h}h ago")
         }
     } else {
         let d = elapsed_sec / 86_400;
-        if lang == Lang::Zh {
+        if lang == Lang::ZhCn {
             format!("{d} 天前在线")
         } else {
             format!("{d}d ago")
         }
     }
+}
+
+fn find_connected_remote_for_device(state: &LiteAppState, device_id: &str) -> Option<String> {
+    if device_id.is_empty() {
+        return None;
+    }
+    state
+        .remote_sessions
+        .iter()
+        .find(|s| s.host_id == device_id)
+        .map(|s| s.host_id.clone())
+}
+
+fn extract_bookmark_peer_code(bm: &SavedHostBookmark) -> Option<String> {
+    if let Some(code) = bm
+        .peer_code
+        .as_deref()
+        .map(kuku_proto::normalize_peer_code)
+        .filter(|c| !c.is_empty())
+    {
+        return Some(code);
+    }
+    if let Some(raw) = bm.host_id.strip_prefix("peer:") {
+        let code = kuku_proto::normalize_peer_code(raw);
+        if !code.is_empty() {
+            return Some(code);
+        }
+    }
+    if let Some(raw) = bm.host_id.strip_prefix("peer-") {
+        let code = kuku_proto::normalize_peer_code(raw);
+        if !code.is_empty() {
+            return Some(code);
+        }
+    }
+    if let Some(raw) = bm.addr.strip_prefix("peer:") {
+        let raw = raw.trim();
+        let code = if remote_session::is_kcremote_host_id(raw) {
+            kuku_proto::derive_peer_code(raw)
+        } else {
+            kuku_proto::normalize_peer_code(raw)
+        };
+        if !code.is_empty() {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn normalize_bookmark_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower
+        .strip_prefix("udp://")
+        .or_else(|| lower.strip_prefix("tcp://"))
+        .unwrap_or(&lower)
+        .trim()
+        .to_owned()
+}
+
+fn find_connected_remote_for_bookmark(
+    state: &LiteAppState,
+    bm: &SavedHostBookmark,
+) -> Option<String> {
+    if let Some(id) = find_connected_remote_for_device(state, &bm.host_id) {
+        return Some(id);
+    }
+    let bm_code = extract_bookmark_peer_code(bm);
+    let bm_addr = normalize_bookmark_addr(&bm.addr);
+    for s in &state.remote_sessions {
+        if let Some(ref code) = bm_code {
+            let active_code = kuku_proto::derive_peer_code(&s.host_id);
+            if !active_code.is_empty() && *code == active_code {
+                return Some(s.host_id.clone());
+            }
+        }
+        let active_addr = normalize_bookmark_addr(&s.addr);
+        if !bm_addr.is_empty() && !active_addr.is_empty() && bm_addr == active_addr {
+            return Some(s.host_id.clone());
+        }
+    }
+    None
 }
 
 #[cfg(feature = "cloud")]
@@ -296,20 +377,45 @@ pub fn render_mesh_device_row(
                         );
                     });
 
+                    let row_key = format!("mesh:{}", node.device_id);
+                    let row_connecting = state.is_connecting_target(&row_key);
+                    let matched_host_id =
+                        find_connected_remote_for_device(state, &node.device_id);
+                    let is_active_here = matched_host_id.is_some();
+                    let is_current_tab = matched_host_id.as_deref()
+                        == state.active_remote_host_id.as_deref()
+                        && is_active_here;
+                    let btn_label = if is_current_tab {
+                        lang.pick("返回远控", "Resume")
+                    } else if is_active_here {
+                        lang.pick("切换画面", "Switch")
+                    } else {
+                        lang.pick("连接控制", "Connect")
+                    };
+                    let btn_icon = if is_active_here {
+                        IconName::Monitor
+                    } else {
+                        IconName::Play
+                    };
                     if ui
-                        .button(lang.pick("连接控制", "Connect"))
-                        .icon(IconName::Play)
+                        .button(btn_label)
+                        .icon(btn_icon)
                         .primary()
                         .small()
-                        .loading(connecting)
+                        .loading(!is_active_here && row_connecting)
+                        .disabled(!is_active_here && connecting && !row_connecting)
                         .clicked()
                     {
-                        if let Some(addr) = live_lan_addr.clone()
-                            && !node.online
-                        {
-                            state.connect_direct_addr(addr, None);
-                        } else {
-                            state.connect_mesh_node(node.clone());
+                        if let Some(hid) = matched_host_id {
+                            state.switch_active_remote(&hid);
+                        } else if !connecting {
+                            if let Some(addr) = live_lan_addr.clone()
+                                && !node.online
+                            {
+                                state.connect_direct_addr_with_key(addr, None, row_key);
+                            } else {
+                                state.connect_mesh_node(node.clone());
+                            }
                         }
                     }
                 }
@@ -567,6 +673,142 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let theme = ui.theme();
 
     ui.column().w_fill().gap(14).children(|ui| {
+        // Active Sessions Banner when returning to Device Hub without disconnecting
+        if state.has_any_remote() {
+            let active_hid = state
+                .active_remote()
+                .map(|s| s.host_id.clone())
+                .unwrap_or_default();
+            let sessions_meta: Vec<(String, String, String, &'static str, u32, bool, bool)> = state
+                .remote_sessions
+                .iter()
+                .map(|s| {
+                    (
+                        s.host_id.clone(),
+                        s.host_name.clone(),
+                        s.host_platform.clone(),
+                        s.transport_label(),
+                        s.client.live_rtt_ms(),
+                        s.host_id == active_hid,
+                        s.is_hibernated(),
+                    )
+                })
+                .collect();
+            let mut switch_to: Option<String> = None;
+            let mut disconnect_one: Option<String> = None;
+            let mut disconnect_all = false;
+            let sess_count = sessions_meta.len();
+            ui.card().w_fill().children(|ui| {
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .gap(8)
+                        .items_center()
+                        .flex_wrap()
+                        .children(|ui| {
+                            ui.icon(IconName::Monitor)
+                                .size(16)
+                                .text_color(theme.accent);
+                            ui.text(format!(
+                                "{} ({sess_count})",
+                                lang.pick("已连接远程桌面", "Active Remote Sessions")
+                            ))
+                            .font_semibold();
+                            ui.spacer();
+                            if sess_count > 1
+                                && ui
+                                    .button(lang.pick("全部断开", "Disconnect All"))
+                                    .icon(IconName::Close)
+                                    .danger()
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                            {
+                                disconnect_all = true;
+                            }
+                        });
+
+                    for (hid, host_name, host_platform, transport_lbl, live_rtt, is_cur, is_hib) in
+                        &sessions_meta
+                    {
+                        ui.row()
+                            .w_fill()
+                            .gap(8)
+                            .items_center()
+                            .flex_wrap()
+                            .children(|ui| {
+                                ui.column()
+                                    .w(8)
+                                    .h(8)
+                                    .rounded_full()
+                                    .bg(Color::hex(0x22c55e));
+                                ui.column().w_fill().min_w(0).gap(1).children(|ui| {
+                                    ui.row().gap(6).items_center().flex_wrap().children(|ui| {
+                                        ui.text(format!("{host_name} [{host_platform}]"))
+                                            .font_semibold()
+                                            .truncate();
+                                        if *is_cur {
+                                            ui.badge(lang.pick("当前", "Active")).primary();
+                                        } else if *is_hib {
+                                            ui.badge(lang.pick("后台休眠", "Hibernated"));
+                                        }
+                                    });
+                                    ui.text(format!("{transport_lbl} · {live_rtt} ms"))
+                                        .text_sm()
+                                        .muted()
+                                        .truncate();
+                                });
+                                if ui
+                                    .button(if *is_cur {
+                                        lang.pick("返回远控", "Resume")
+                                    } else {
+                                        lang.pick("切换画面", "Switch")
+                                    })
+                                    .icon(IconName::Monitor)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    switch_to = Some(hid.clone());
+                                }
+                                if ui
+                                    .button(lang.pick("断开", "Disconnect"))
+                                    .icon(IconName::Close)
+                                    .danger()
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    disconnect_one = Some(hid.clone());
+                                }
+                            });
+                    }
+
+                    let perf_tip = lang.pick(
+                        "提示：后台标签会自动休眠视频软解以节省资源；ARM 或低配 CPU 纯软解可能存在性能瓶颈，不建议同时开启过多桌面。",
+                        "Tip: Background tabs hibernate decoding to save CPU. Software decoding on ARM or low-end CPUs may bottleneck; avoid opening too many sessions at once.",
+                    );
+                    if sess_count >= 3 {
+                        ui.badge(perf_tip).warning();
+                    } else {
+                        ui.text(perf_tip).text_sm().muted();
+                    }
+                });
+            });
+            if disconnect_all {
+                state.shutdown_all_remotes();
+                state.toast(
+                    lang.pick("已断开全部远程控制", "Disconnected all sessions"),
+                    false,
+                );
+            } else if let Some(hid) = disconnect_one {
+                state.disconnect_remote_session(&hid);
+                state.toast(lang.pick("已断开远程控制", "Disconnected"), false);
+            } else if let Some(hid) = switch_to {
+                state.switch_active_remote(&hid);
+            }
+        }
+
         // Inline Failure / Timeout Switch-IP Retry Card (Option 1a)
         if let Some(ctx) = state.failed_connect_ctx.clone() {
             let candidates = state.collect_device_endpoints(&ctx.node, None);
@@ -589,12 +831,12 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .size(18)
                             .text_color(Color::hex(0xf59e0b));
                         ui.heading(if ctx.failed_pinned_addr.is_some() {
-                            if lang == Lang::Zh {
+                            if lang == Lang::ZhCn {
                                 format!("指定地址连接「{}」失败", ctx.node.display_name)
                             } else {
                                 format!("Pinned address failed for {}", ctx.node.display_name)
                             }
-                        } else if lang == Lang::Zh {
+                        } else if lang == Lang::ZhCn {
                             format!("连接「{}」失败 — 换条线路试试", ctx.node.display_name)
                         } else {
                             format!("Failed to connect to {} — Try another route", ctx.node.display_name)
@@ -758,11 +1000,13 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 .password()
                                 .revealable()
                                 .w(165);
+                            let qc_connecting = state.is_connecting_target("quick:direct");
                             if ui
                                 .button(lang.pick("连接控制", "Connect"))
                                 .icon(IconName::Play)
                                 .primary()
-                                .loading(connecting)
+                                .loading(qc_connecting)
+                                .disabled(connecting && !qc_connecting)
                                 .clicked()
                                 && !connecting
                             {
@@ -787,7 +1031,7 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                             "quick_connect routed to peer_id target={addr}"
                                         ),
                                     );
-                                    state.busy_flags.insert("remote_connect", true);
+                                    state.begin_remote_connect("quick:direct");
                                     state.spawn_backend(async move {
                                         LiteMsg::RemoteConnected(
                                             remote_session::connect_quick_peer_id(
@@ -802,7 +1046,11 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         )
                                     });
                                 } else {
-                                    state.connect_direct_addr(addr, None);
+                                    state.connect_direct_addr_with_key(
+                                        addr,
+                                        None,
+                                        "quick:direct".to_owned(),
+                                    );
                                 }
                             }
                             if ui
@@ -886,11 +1134,13 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 .password()
                                 .revealable()
                                 .w(150);
+                            let qr_connecting = state.is_connecting_target("quick:relay");
                             if ui
                                 .button(lang.pick("连接控制", "Connect"))
                                 .icon(IconName::Play)
                                 .primary()
-                                .loading(connecting)
+                                .loading(qr_connecting)
+                                .disabled(connecting && !qr_connecting)
                                 .clicked()
                                 && !connecting
                             {
@@ -915,7 +1165,7 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                             "connect_quick_peer_id start target={code}"
                                         ),
                                     );
-                                    state.busy_flags.insert("remote_connect", true);
+                                    state.begin_remote_connect("quick:relay");
                                     state.spawn_backend(async move {
                                         LiteMsg::RemoteConnected(
                                             remote_session::connect_quick_peer_id(
@@ -939,7 +1189,7 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                             relay.name,
                                         ),
                                     );
-                                    state.busy_flags.insert("remote_connect", true);
+                                    state.begin_remote_connect("quick:relay");
                                     state.spawn_backend(async move {
                                         LiteMsg::RemoteConnected(
                                             remote_session::connect_self_hosted_peer(
@@ -1241,15 +1491,46 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     .truncate();
                                 });
                                 ui.row().gap(6).items_center().children(|ui| {
+                                    let row_key = format!("lan:{}", peer.addr);
+                                    let row_connecting = state.is_connecting_target(&row_key);
+                                    let matched_host_id = find_connected_remote_for_device(
+                                        state,
+                                        &peer.beacon.host_id,
+                                    );
+                                    let is_active_here = matched_host_id.is_some();
+                                    let is_current_tab = matched_host_id.as_deref()
+                                        == state.active_remote_host_id.as_deref()
+                                        && is_active_here;
+                                    let btn_label = if is_current_tab {
+                                        lang.pick("返回远控", "Resume")
+                                    } else if is_active_here {
+                                        lang.pick("切换画面", "Switch")
+                                    } else {
+                                        lang.pick("局域网连接", "Connect")
+                                    };
+                                    let btn_icon = if is_active_here {
+                                        IconName::Monitor
+                                    } else {
+                                        IconName::Play
+                                    };
                                     if ui
-                                        .button(lang.pick("局域网连接", "Connect"))
-                                        .icon(IconName::Play)
+                                        .button(btn_label)
+                                        .icon(btn_icon)
                                         .primary()
                                         .small()
-                                        .loading(connecting)
+                                        .loading(!is_active_here && row_connecting)
+                                        .disabled(!is_active_here && connecting && !row_connecting)
                                         .clicked()
                                     {
-                                        state.connect_direct_addr(peer.addr.clone(), None);
+                                        if let Some(hid) = matched_host_id {
+                                            state.switch_active_remote(&hid);
+                                        } else if !connecting {
+                                            state.connect_direct_addr_with_key(
+                                                peer.addr.clone(),
+                                                None,
+                                                row_key,
+                                            );
+                                        }
                                     }
                                     if ui
                                         .button(lang.pick("收藏", "Bookmark"))
@@ -1353,41 +1634,69 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     ui.text(&subtitle).text_sm().muted().mono().truncate();
                                 });
                                 ui.row().gap(6).items_center().children(|ui| {
+                                    let row_key = format!("bm:{}:{}", bm.host_id, bm.addr);
+                                    let row_connecting = state.is_connecting_target(&row_key);
+                                    let matched_host_id =
+                                        find_connected_remote_for_bookmark(state, &bm);
+                                    let is_active_here = matched_host_id.is_some();
+                                    let is_current_tab = matched_host_id.as_deref()
+                                        == state.active_remote_host_id.as_deref()
+                                        && is_active_here;
+                                    let btn_label = if is_current_tab {
+                                        lang.pick("返回远控", "Resume")
+                                    } else if is_active_here {
+                                        lang.pick("切换画面", "Switch")
+                                    } else {
+                                        lang.pick("连接控制", "Connect")
+                                    };
+                                    let btn_icon = if is_active_here {
+                                        IconName::Monitor
+                                    } else {
+                                        IconName::Play
+                                    };
                                     if ui
-                                        .button(lang.pick("连接控制", "Connect"))
-                                        .icon(IconName::Play)
+                                        .button(btn_label)
+                                        .icon(btn_icon)
                                         .primary()
                                         .small()
-                                        .loading(connecting)
+                                        .loading(!is_active_here && row_connecting)
+                                        .disabled(!is_active_here && connecting && !row_connecting)
                                         .clicked()
-                                        && !connecting
                                     {
-                                        if is_demo {
-                                            state.connect_direct_addr(
-                                                bm.addr.clone(),
-                                                bm.security_pin.clone(),
-                                            );
-                                        } else {
-                                            let bm_c = bm.clone();
-                                            let pref_off = (!state
-                                                .preferred_official_relay_id
-                                                .trim()
-                                                .is_empty())
-                                            .then(|| {
-                                                state.preferred_official_relay_id.trim().to_owned()
-                                            });
-                                            let b = Arc::clone(&backend);
-                                            let ui_port = Arc::clone(&state.ui_port);
-                                            let tx = state.tx.clone();
-                                            state.busy_flags.insert("remote_connect", true);
-                                            state.spawn_backend(async move {
-                                                LiteMsg::RemoteConnected(
-                                                    remote_session::connect_bookmark(
-                                                        bm_c, pref_off, b, ui_port, tx,
+                                        if let Some(hid) = matched_host_id {
+                                            state.switch_active_remote(&hid);
+                                        } else if !connecting {
+                                            if is_demo {
+                                                state.connect_direct_addr_with_key(
+                                                    bm.addr.clone(),
+                                                    bm.security_pin.clone(),
+                                                    row_key,
+                                                );
+                                            } else {
+                                                let bm_c = bm.clone();
+                                                let pref_off = (!state
+                                                    .preferred_official_relay_id
+                                                    .trim()
+                                                    .is_empty())
+                                                .then(|| {
+                                                    state
+                                                        .preferred_official_relay_id
+                                                        .trim()
+                                                        .to_owned()
+                                                });
+                                                let b = Arc::clone(&backend);
+                                                let ui_port = Arc::clone(&state.ui_port);
+                                                let tx = state.tx.clone();
+                                                state.begin_remote_connect(row_key);
+                                                state.spawn_backend(async move {
+                                                    LiteMsg::RemoteConnected(
+                                                        remote_session::connect_bookmark(
+                                                            bm_c, pref_off, b, ui_port, tx,
+                                                        )
+                                                        .await,
                                                     )
-                                                    .await,
-                                                )
-                                            });
+                                                });
+                                            }
                                         }
                                     }
                                     if ui
@@ -1426,6 +1735,8 @@ struct HudBarActions {
     quality_changed: bool,
     yuv444_changed: bool,
     data_saver_changed: bool,
+    scale_mode_changed: bool,
+    rotation_changed: bool,
     hybrid_gfx_changed: bool,
     refresh_display_modes: bool,
     apply_display: Option<ApplyDisplayRequest>,
@@ -1433,6 +1744,7 @@ struct HudBarActions {
     remove_virtual_display: Option<String>,
     display_popover_open: bool,
     switch_route: Option<(Option<kuku_remote::p2p_config::ConnectionRouteMode>, Option<String>)>,
+    show_device_hub: bool,
     disconnect_now: bool,
     toggle_fullscreen: bool,
 }
@@ -1538,7 +1850,7 @@ fn render_endpoint_popover_body(
                                 ));
                             } else {
                                 state.toast(
-                                    if lang == Lang::Zh {
+                                    if lang == Lang::ZhCn {
                                         format!("已设为优先直连：{}", cand.display_addr)
                                     } else {
                                         format!("Pinned endpoint: {}", cand.display_addr)
@@ -1599,7 +1911,7 @@ fn render_endpoint_popover_body(
                         state.custom_endpoint_draft.clear();
                         state.set_preferred_endpoint(&node.device_id, Some(norm.clone()));
                         state.toast(
-                            if lang == Lang::Zh {
+                            if lang == Lang::ZhCn {
                                 format!("已设为优先直连：{norm}")
                             } else {
                                 format!("Pinned endpoint: {norm}")
@@ -1650,24 +1962,49 @@ fn render_hud_bar(
         .bg_surface()
         .bordered()
         .rounded_md()
-        .px(10)
-        .py(6)
-        .gap(8)
+        .px(8)
+        .py(5)
+        .gap(6)
         .items_center()
         .flex_wrap()
         .children_with_response(|ui| {
-            let transport = match session.transport_kind {
+            let (transport_short, transport_full) = match session.transport_kind {
                 TransportPathKind::DirectP2p => match session.client.direct_network() {
-                    Some(DirectNetwork::Lan) => lang.pick("局域网 P2P · 同子网", "LAN P2P · Same subnet"),
-                    Some(DirectNetwork::RoutedLan) => lang.pick("局域网 P2P · 跨子网", "LAN P2P · Routed"),
-                    Some(DirectNetwork::Wan) => lang.pick("公网 P2P", "WAN P2P"),
-                    Some(DirectNetwork::Overlay) => lang.pick("虚拟组网 P2P", "Overlay P2P"),
-                    Some(DirectNetwork::Other) => lang.pick("跨网 P2P", "Off-LAN P2P"),
-                    None => lang.pick("P2P · 未确认", "P2P · Unknown"),
+                    Some(DirectNetwork::Lan) => (
+                        lang.pick("局域网 P2P", "LAN P2P"),
+                        lang.pick("局域网 P2P · 同子网", "LAN P2P · Same subnet"),
+                    ),
+                    Some(DirectNetwork::RoutedLan) => (
+                        lang.pick("局域网 P2P", "LAN P2P"),
+                        lang.pick("局域网 P2P · 跨子网", "LAN P2P · Routed"),
+                    ),
+                    Some(DirectNetwork::Wan) => (
+                        lang.pick("公网 P2P", "WAN P2P"),
+                        lang.pick("公网 P2P", "WAN P2P"),
+                    ),
+                    Some(DirectNetwork::Overlay) => (
+                        lang.pick("虚拟组网", "Overlay"),
+                        lang.pick("虚拟组网 P2P", "Overlay P2P"),
+                    ),
+                    Some(DirectNetwork::Other) => (
+                        lang.pick("跨网 P2P", "Off-LAN P2P"),
+                        lang.pick("跨网 P2P", "Off-LAN P2P"),
+                    ),
+                    None => (
+                        "P2P",
+                        lang.pick("P2P · 未确认", "P2P · Unknown"),
+                    ),
                 },
-                _ => session.transport_label(),
+                _ => {
+                    let lbl = session.transport_label();
+                    (lbl, lbl)
+                }
             };
-            ui.badge(transport).success();
+            let enc_label = match session.client.effective_encryption_mode {
+                kuku_proto::DirectCipherMode::Full => lang.pick("完全加密", "Full E2EE"),
+                kuku_proto::DirectCipherMode::Weak => lang.pick("弱加密", "Light Enc"),
+                kuku_proto::DirectCipherMode::None => lang.pick("不加密", "Unencrypted"),
+            };
             if let Some(src_node) = session.source_node.clone() {
                 let candidates = state.collect_device_endpoints(&src_node, Some(&session.addr));
                 let default_port = if src_node.krp_port > 0 {
@@ -1684,15 +2021,19 @@ fn render_hud_bar(
                     .get(&src_node.device_id)
                     .cloned()
                     .unwrap_or_default();
+                let route_tip = format!(
+                    "{transport_full} · {enc_label}\n{}",
+                    lang.pick(
+                        "点击探测并热切换连接 IP / 中继",
+                        "Click to probe & hot-switch connection IP / relay",
+                    )
+                );
                 let route_btn = ui
-                    .button(lang.pick("换线", "Switch IP"))
+                    .button(transport_short)
                     .icon(IconName::Globe)
                     .outline()
                     .small()
-                    .tooltip(lang.pick(
-                        "探测并热切换连接 IP / 中继",
-                        "Probe & hot-switch connection IP / relay",
-                    ))
+                    .tooltip(&route_tip)
                     .response();
                 if route_btn.clicked() && !candidates.is_empty() {
                     let addrs = candidates.iter().map(|c| c.addr.clone()).collect();
@@ -1720,32 +2061,20 @@ fn render_hud_bar(
                 {
                     out.display_popover_open = true;
                 }
-            }
-            match session.client.effective_encryption_mode {
-                kuku_proto::DirectCipherMode::Full => {
-                    ui.badge(lang.pick("完全加密", "Full E2EE")).primary();
-                }
-                kuku_proto::DirectCipherMode::Weak => {
-                    ui.badge(lang.pick("弱加密", "Light Enc"));
-                }
-                kuku_proto::DirectCipherMode::None => {
-                    ui.badge(lang.pick("不加密", "Unencrypted")).warning();
-                }
-            }
-            ui.text(format!(
-                "{} [{}] · {} ms",
-                session.host_name, session.host_platform, rtt
-            ))
-            .font_semibold()
-            .truncate();
-            if let Some(ref f) = *latest_frame {
-                ui.badge(format!(
-                    "{}x{} · {}fps · {}",
-                    f.width, f.height, fps_measured, f.codec_label
-                ))
-                .primary();
             } else {
-                ui.badge(lang.pick("等待画面...", "Waiting frame..."))
+                ui.badge(transport_short).success();
+            }
+            if session.client.effective_encryption_mode == kuku_proto::DirectCipherMode::None {
+                ui.badge(lang.pick("不加密", "Unencrypted")).warning();
+            }
+            ui.text(format!("{} · {} ms", session.host_name, rtt))
+                .font_semibold()
+                .truncate();
+            if let Some(ref f) = *latest_frame {
+                ui.badge(format!("{}×{} · {}fps", f.width, f.height, fps_measured))
+                    .primary();
+            } else {
+                ui.badge(lang.pick("等待画面...", "Waiting..."))
                     .warning();
             }
             ui.spacer();
@@ -1775,14 +2104,9 @@ fn render_hud_bar(
                         .filter(|&(w, h)| w > 0 && h > 0)
                 })
                 .or_else(|| latest_frame.as_ref().map(|f| (f.width, f.height)));
-            let scale_pct = session
-                .display_modes
-                .as_ref()
-                .and_then(|s| s.current_scale_percent);
-            let disp_label = match (cur_res, scale_pct) {
-                (Some((w, h)), Some(pct)) => format!("{w}×{h} · {pct}%"),
-                (Some((w, h)), None) => format!("{w}×{h}"),
-                (None, _) => lang.pick("分辨率", "Display").to_owned(),
+            let disp_label = match cur_res {
+                Some((w, h)) => format!("{w}×{h}"),
+                None => lang.pick("分辨率", "Display").to_owned(),
             };
             let disp_btn = ui
                 .button(&disp_label)
@@ -1901,8 +2225,9 @@ fn render_hud_bar(
                                                 btn.outline()
                                             };
                                             if resp.clicked() {
-                                                let hi_dpi = if mode.has_hi_dpi && !mode.has_lo_dpi
-                                                {
+                                                let hi_dpi = if !snap.scale_options.is_empty() {
+                                                    None
+                                                } else if mode.has_hi_dpi && !mode.has_lo_dpi {
                                                     Some(true)
                                                 } else if !mode.has_hi_dpi && mode.has_lo_dpi {
                                                     Some(false)
@@ -2001,12 +2326,38 @@ fn render_hud_bar(
                                     .text_sm()
                                     .font_medium();
                                 ui.spacer();
-                                ui.segmented(&mut session.display_modes_permanent)
+                                let prev_scope = session.display_resolution_scope;
+                                ui.segmented(&mut session.display_resolution_scope)
                                     .small()
                                     .children(|g| {
-                                        g.item(false, lang.pick("仅本次", "Session"));
-                                        g.item(true, lang.pick("永久", "Permanent"));
+                                        g.item(
+                                            crate::host_display_prefs::LiteDisplayScope::SessionOnly,
+                                            lang.pick("仅本次", "Session"),
+                                        );
+                                        g.item(
+                                            crate::host_display_prefs::LiteDisplayScope::OnConnect,
+                                            lang.pick("每次连接", "On Connect"),
+                                        );
+                                        g.item(
+                                            crate::host_display_prefs::LiteDisplayScope::Permanent,
+                                            lang.pick("永久", "Permanent"),
+                                        );
                                     });
+                                if session.display_resolution_scope != prev_scope
+                                    && matches!(
+                                        session.display_resolution_scope,
+                                        crate::host_display_prefs::LiteDisplayScope::SessionOnly
+                                            | crate::host_display_prefs::LiteDisplayScope::OnConnect
+                                    )
+                                {
+                                    crate::host_display_prefs::save_lite_preferred_display_scope_on_connect(
+                                        &state.backend.data_dir,
+                                        session.display_resolution_scope
+                                            == crate::host_display_prefs::LiteDisplayScope::OnConnect,
+                                    );
+                                    #[cfg(feature = "cloud")]
+                                    state.schedule_lite_session_prefs_cloud_push();
+                                }
                             });
                         } else if session.display_modes_loading {
                             ui.text(lang.pick(
@@ -2102,240 +2453,450 @@ fn render_hud_bar(
                 out.display_popover_open = true;
             }
 
-            let quality_opts = [
-                (StreamQualityPreset::Original, lang.pick("原画", "Original")),
-                (StreamQualityPreset::Ultra, lang.pick("超清", "Ultra")),
-                (StreamQualityPreset::Balanced, lang.pick("均衡", "Balanced")),
-                (StreamQualityPreset::Smooth, lang.pick("流畅", "Smooth")),
-                (StreamQualityPreset::Auto, lang.pick("自动", "Auto")),
-            ];
-            if ui.select(&mut session.quality_preset, &quality_opts).changed() {
-                out.quality_changed = true;
-            }
-
-            let codec_opts = [
-                (CodecPref::AutoH264, "H.264 / Auto"),
-                (CodecPref::LosslessZlib, "Zlib RGBA"),
-            ];
-            if ui.select(&mut session.codec_pref, &codec_opts).changed() {
-                out.codec_or_fps_changed = true;
-            }
-
-            if session.codec_pref == CodecPref::AutoH264 {
-                let eff_yuv444 = session.yuv444_enabled && !session.data_saver;
-                let yuv_label = if eff_yuv444 && session.live_yuv444 {
-                    "4:4:4 ✓"
-                } else {
-                    "4:4:4"
-                };
-                let yuv_tip = if session.data_saver && session.yuv444_enabled {
-                    lang.pick(
-                        "省流模式下已自动暂停 4:4:4（点击退出省流并恢复 4:4:4）",
-                        "4:4:4 paused by Data Saver (click to disable Saver & resume 4:4:4)",
-                    )
-                } else if eff_yuv444 {
-                    lang.pick(
-                        "已开启 YUV 4:4:4 无损色度（点击切回 4:2:0）",
-                        "YUV 4:4:4 full chroma enabled (click to switch to 4:2:0)",
-                    )
-                } else {
-                    lang.pick(
-                        "开启 YUV 4:4:4 锐利文字色度（双路 H.264）",
-                        "Enable YUV 4:4:4 crisp text chroma (dual H.264)",
-                    )
-                };
-                let btn = ui.button(yuv_label).small().tooltip(yuv_tip);
-                let resp = if eff_yuv444 {
-                    btn.primary()
-                } else {
-                    btn.outline()
-                };
-                if resp.clicked() {
-                    if session.data_saver {
-                        session.data_saver = false;
-                        session.yuv444_enabled = true;
-                        out.data_saver_changed = true;
-                    } else {
-                        session.yuv444_enabled = !session.yuv444_enabled;
-                    }
-                    out.yuv444_changed = true;
-                }
-            }
-
-            let saver_label = if session.data_saver {
-                lang.pick("省流 ✓", "Saver ✓")
-            } else {
-                lang.pick("省流", "Saver")
-            };
-            let saver_tip = if session.data_saver {
-                lang.pick(
-                    "省流模式已开启：优先保清晰度、限制帧率并暂停 4:4:4（点击关闭）",
-                    "Data Saver active: preserves text clarity while capping FPS & pausing 4:4:4 (click to disable)",
-                )
-            } else {
-                lang.pick(
-                    "开启省流模式（优先保证文字清晰度，自动收敛帧率与流量）",
-                    "Enable Data Saver (preserves text clarity while reducing FPS & traffic)",
-                )
-            };
-            let saver_btn = ui.button(saver_label).small().tooltip(saver_tip);
-            let saver_resp = if session.data_saver {
-                saver_btn.primary()
-            } else {
-                saver_btn.outline()
-            };
-            if saver_resp.clicked() {
-                session.data_saver = !session.data_saver;
-                out.data_saver_changed = true;
-            }
-
             let gfx_active =
                 session.live_hybrid_mode != kuku_proto::HybridGfxPipelineMode::ClassicVideo;
-            let gfx_label = match session.live_hybrid_mode {
-                kuku_proto::HybridGfxPipelineMode::PureTileLite => {
-                    format!("GFX Tile {}%", session.video_buf.sharp_coverage_pct().round() as u32)
-                }
-                kuku_proto::HybridGfxPipelineMode::HybridGfxV1 => {
-                    format!("GFX {}%", session.video_buf.sharp_coverage_pct().round() as u32)
-                }
-                kuku_proto::HybridGfxPipelineMode::ClassicVideo => {
-                    if session.hybrid_gfx_enabled {
-                        "GFX ...".to_owned()
-                    } else {
-                        "GFX".to_owned()
-                    }
-                }
-            };
-            let gfx_tip = if gfx_active {
-                let dec_ms = session.video_buf.tile_decode_us() as f32 / 1000.0;
-                format!(
-                    "{} ({dec_ms:.2} ms)",
-                    lang.pick(
-                        "KuKu-GFX 无损图块文字锐化生效中",
-                        "KuKu-GFX lossless tile sharpening active",
-                    )
-                )
+            let quality_btn_label = if gfx_active {
+                format!("GFX {}%", session.video_buf.sharp_coverage_pct().round() as u32)
+            } else if session.data_saver {
+                lang.pick("省流", "Saver").to_owned()
             } else {
-                lang.pick(
-                    "实验性 KuKu-GFX 无损图块文字锐化（支持无硬编设备 PureTileLite）",
-                    "Experimental KuKu-GFX lossless tile text sharpening (supports PureTileLite)",
-                )
-                .to_owned()
+                lang.pick("画质", "Quality").to_owned()
             };
-            let gfx_btn = ui.button(&gfx_label).small().tooltip(&gfx_tip);
-            let gfx_resp = if gfx_active {
-                gfx_btn.primary()
+            let quality_btn_raw = ui
+                .button(&quality_btn_label)
+                .icon(IconName::Settings)
+                .small()
+                .tooltip(lang.pick(
+                    "画质预设、编码器、帧率、4:4:4、省流、KuKu-GFX 与缩放模式",
+                    "Quality preset, codec, FPS, 4:4:4, Data Saver, KuKu-GFX & scaling",
+                ));
+            let quality_btn = if gfx_active || session.data_saver {
+                quality_btn_raw.primary().response()
             } else {
-                gfx_btn.outline()
+                quality_btn_raw.outline().response()
             };
-            if gfx_resp.clicked() {
-                session.hybrid_gfx_enabled = !session.hybrid_gfx_enabled;
-                if !session.hybrid_gfx_enabled {
-                    session.live_hybrid_mode = kuku_proto::HybridGfxPipelineMode::ClassicVideo;
-                    session.video_buf.set_hybrid_active(false);
-                }
-                out.hybrid_gfx_changed = true;
-            }
-
-            if ui.select(&mut session.max_fps, &HUD_FPS_OPTIONS).changed() {
-                out.codec_or_fps_changed = true;
-            }
-
             if ui
-                .button(match session.scale_mode {
-                    ScaleMode::Fit => lang.pick("适应", "Fit"),
-                    ScaleMode::OneToOne => "1:1",
+                .popover(&quality_btn)
+                .w(300)
+                .children(|ui| {
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.text(lang.pick("画质与编码", "Quality & Codec"))
+                            .font_semibold();
+                        let active_codec = latest_frame
+                            .as_ref()
+                            .map(|f| f.codec_label)
+                            .unwrap_or("H.264 / Auto");
+                        ui.text(format!(
+                            "{} · {} · {active_codec} · {enc_label}",
+                            session.host_platform, transport_full
+                        ))
+                        .text_sm()
+                        .muted();
+
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(lang.pick("画质", "Preset")).text_sm().muted();
+                            ui.spacer();
+                            let quality_opts = [
+                                (StreamQualityPreset::Original, lang.pick("原画", "Original")),
+                                (StreamQualityPreset::Ultra, lang.pick("超清", "Ultra")),
+                                (StreamQualityPreset::Balanced, lang.pick("均衡", "Balanced")),
+                                (StreamQualityPreset::Smooth, lang.pick("流畅", "Smooth")),
+                                (StreamQualityPreset::Auto, lang.pick("自动", "Auto")),
+                            ];
+                            if ui.select(&mut session.quality_preset, &quality_opts).changed() {
+                                out.quality_changed = true;
+                            }
+                        });
+
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(lang.pick("编码", "Codec")).text_sm().muted();
+                            ui.spacer();
+                            let codec_opts = [
+                                (CodecPref::AutoH264, "H.264 / Auto"),
+                                (CodecPref::LosslessZlib, "Zlib RGBA"),
+                            ];
+                            if ui.select(&mut session.codec_pref, &codec_opts).changed() {
+                                out.codec_or_fps_changed = true;
+                            }
+                        });
+
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(lang.pick("帧率", "Max FPS")).text_sm().muted();
+                            ui.spacer();
+                            if ui.select(&mut session.max_fps, &HUD_FPS_OPTIONS).changed() {
+                                out.codec_or_fps_changed = true;
+                            }
+                        });
+
+                        ui.separator();
+                        ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                            if session.codec_pref == CodecPref::AutoH264 {
+                                let eff_yuv444 = session.yuv444_enabled && !session.data_saver;
+                                let yuv_label = if eff_yuv444 && session.live_yuv444 {
+                                    "4:4:4 ✓"
+                                } else {
+                                    "4:4:4"
+                                };
+                                let yuv_tip = if session.data_saver && session.yuv444_enabled {
+                                    lang.pick(
+                                        "省流模式下已自动暂停 4:4:4（点击退出省流并恢复 4:4:4）",
+                                        "4:4:4 paused by Data Saver (click to disable Saver & resume 4:4:4)",
+                                    )
+                                } else if eff_yuv444 {
+                                    lang.pick(
+                                        "已开启 YUV 4:4:4 无损色度（点击切回 4:2:0）",
+                                        "YUV 4:4:4 full chroma enabled (click to switch to 4:2:0)",
+                                    )
+                                } else {
+                                    lang.pick(
+                                        "开启 YUV 4:4:4 锐利文字色度（双路 H.264）",
+                                        "Enable YUV 4:4:4 crisp text chroma (dual H.264)",
+                                    )
+                                };
+                                let btn = ui.button(yuv_label).small().tooltip(yuv_tip);
+                                let resp = if eff_yuv444 {
+                                    btn.primary()
+                                } else {
+                                    btn.outline()
+                                };
+                                if resp.clicked() {
+                                    if session.data_saver {
+                                        session.data_saver = false;
+                                        session.yuv444_enabled = true;
+                                        out.data_saver_changed = true;
+                                    } else {
+                                        session.yuv444_enabled = !session.yuv444_enabled;
+                                    }
+                                    out.yuv444_changed = true;
+                                }
+                            }
+
+                            let saver_label = if session.data_saver {
+                                lang.pick("省流 ✓", "Saver ✓")
+                            } else {
+                                lang.pick("省流", "Saver")
+                            };
+                            let saver_tip = if session.data_saver {
+                                lang.pick(
+                                    "省流模式已开启：优先保清晰度、限制帧率并暂停 4:4:4（点击关闭）",
+                                    "Data Saver active: preserves text clarity while capping FPS & pausing 4:4:4 (click to disable)",
+                                )
+                            } else {
+                                lang.pick(
+                                    "开启省流模式（优先保证文字清晰度，自动收敛帧率与流量）",
+                                    "Enable Data Saver (preserves text clarity while reducing FPS & traffic)",
+                                )
+                            };
+                            let saver_btn = ui.button(saver_label).small().tooltip(saver_tip);
+                            let saver_resp = if session.data_saver {
+                                saver_btn.primary()
+                            } else {
+                                saver_btn.outline()
+                            };
+                            if saver_resp.clicked() {
+                                session.data_saver = !session.data_saver;
+                                out.data_saver_changed = true;
+                            }
+
+                            let gfx_label = match session.live_hybrid_mode {
+                                kuku_proto::HybridGfxPipelineMode::PureTileLite => {
+                                    format!("GFX Tile {}%", session.video_buf.sharp_coverage_pct().round() as u32)
+                                }
+                                kuku_proto::HybridGfxPipelineMode::HybridGfxV1 => {
+                                    format!("GFX {}%", session.video_buf.sharp_coverage_pct().round() as u32)
+                                }
+                                kuku_proto::HybridGfxPipelineMode::ClassicVideo => {
+                                    if session.hybrid_gfx_enabled {
+                                        "GFX ...".to_owned()
+                                    } else {
+                                        "GFX".to_owned()
+                                    }
+                                }
+                            };
+                            let gfx_tip = if gfx_active {
+                                let dec_ms = session.video_buf.tile_decode_us() as f32 / 1000.0;
+                                format!(
+                                    "{} ({dec_ms:.2} ms)",
+                                    lang.pick(
+                                        "KuKu-GFX 无损图块文字锐化生效中",
+                                        "KuKu-GFX lossless tile sharpening active",
+                                    )
+                                )
+                            } else {
+                                lang.pick(
+                                    "实验性 KuKu-GFX 无损图块文字锐化（支持无硬编设备 PureTileLite）",
+                                    "Experimental KuKu-GFX lossless tile text sharpening (supports PureTileLite)",
+                                )
+                                .to_owned()
+                            };
+                            let gfx_btn = ui.button(&gfx_label).small().tooltip(&gfx_tip);
+                            let gfx_resp = if gfx_active {
+                                gfx_btn.primary()
+                            } else {
+                                gfx_btn.outline()
+                            };
+                            if gfx_resp.clicked() {
+                                session.hybrid_gfx_enabled = !session.hybrid_gfx_enabled;
+                                if !session.hybrid_gfx_enabled {
+                                    session.live_hybrid_mode = kuku_proto::HybridGfxPipelineMode::ClassicVideo;
+                                    session.video_buf.set_hybrid_active(false);
+                                }
+                                out.hybrid_gfx_changed = true;
+                            }
+
+                            if ui
+                                .button(match session.scale_mode {
+                                    ScaleMode::Fit => lang.pick("适应", "Fit"),
+                                    ScaleMode::OneToOne => "1:1",
+                                })
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                session.scale_mode = match session.scale_mode {
+                                    ScaleMode::Fit => ScaleMode::OneToOne,
+                                    ScaleMode::OneToOne => ScaleMode::Fit,
+                                };
+                                out.scale_mode_changed = true;
+                            }
+
+                            let rot_deg = session.manual_rotation_deg;
+                            let rot_label = match rot_deg {
+                                90 => "90°".to_owned(),
+                                180 => "180°".to_owned(),
+                                270 => "270°".to_owned(),
+                                _ => lang.pick("旋转", "Rotate").to_owned(),
+                            };
+                            let rot_tip = lang.pick(
+                                "手动旋转远程画面 (0°/90°/180°/270°)，主机自动横竖屏切换时会自动归零",
+                                "Manually rotate remote screen (0°/90°/180°/270°); auto-resets on host orientation flip",
+                            );
+                            let rot_btn = ui.button(&rot_label).small().tooltip(rot_tip);
+                            let rot_resp = if rot_deg != 0 {
+                                rot_btn.primary()
+                            } else {
+                                rot_btn.outline()
+                            };
+                            if rot_resp.clicked() {
+                                session.cycle_manual_rotation();
+                                out.rotation_changed = true;
+                            }
+                        });
+                    });
                 })
+                .is_some()
+            {
+                out.display_popover_open = true;
+            }
+
+            let tools_btn = ui
+                .button(lang.pick("操作", "Tools"))
+                .icon(IconName::Zap)
                 .outline()
                 .small()
-                .clicked()
-            {
-                session.scale_mode = match session.scale_mode {
-                    ScaleMode::Fit => ScaleMode::OneToOne,
-                    ScaleMode::OneToOne => ScaleMode::Fit,
-                };
-            }
-
+                .tooltip(lang.pick(
+                    "剪贴板同步、快捷键、输入法模式与说明",
+                    "Clipboard sync, shortcuts, IME mode & notes",
+                ))
+                .response();
             if ui
-                .button(lang.pick("取剪贴板", "Pull Clip"))
-                .icon(IconName::Clipboard)
-                .outline()
-                .small()
-                .clicked()
-            {
-                let cli = Arc::clone(&session.client);
-                let tid = session.selected_target_id.clone();
-                state.spawn_backend(async move {
-                    LiteMsg::RemoteClipboardPulled(cli.get_clipboard(&tid).await)
-                });
-            }
+                .popover(&tools_btn)
+                .w(260)
+                .children(|ui| {
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.text(lang.pick("远程操作与工具", "Actions & Tools"))
+                            .font_semibold();
 
-            if ui
-                .button(lang.pick("推剪贴板", "Push Clip"))
-                .icon(IconName::Upload)
-                .outline()
-                .small()
-                .clicked()
-                && let Some(clip) = ui.clipboard_text()
-            {
-                let cli = Arc::clone(&session.client);
-                let tid = session.selected_target_id.clone();
-                state.rt.spawn(async move {
-                    let _ = cli.set_clipboard(&tid, &clip).await;
-                });
-                state.toast(lang.pick("已推送本机剪贴板", "Clipboard sent"), false);
-            }
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            if ui
+                                .switch(
+                                    &mut session.auto_clipboard,
+                                    lang.pick("自动同步剪贴板", "Auto Clipboard"),
+                                )
+                                .changed()
+                            {
+                                let enabled = session.auto_clipboard;
+                                session
+                                    .auto_clipboard_flag
+                                    .store(enabled, std::sync::atomic::Ordering::Release);
+                                let cli = Arc::clone(&session.client);
+                                state.rt.spawn(async move {
+                                    let _ = cli.set_auto_clipboard(enabled).await;
+                                });
+                            }
+                        });
+                        if cfg!(target_os = "windows") {
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.switch(
+                                    &mut session.capture_system_shortcuts,
+                                    lang.pick(
+                                        "拦截系统快捷键 (Alt+Tab/Win)",
+                                        "Capture System Keys (Alt+Tab/Win)",
+                                    ),
+                                );
+                            });
+                        }
 
-            if ui.button("Ctrl+Alt+Del").outline().small().clicked() {
-                let cli = Arc::clone(&session.client);
-                let tid = session.selected_target_id.clone();
-                state.rt.spawn(async move {
-                    let _ = cli.send_key_combo(&tid, "ctrl+alt+del").await;
-                });
-            }
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            if ui
+                                .button(lang.pick("取剪贴板", "Pull Clip"))
+                                .icon(IconName::Clipboard)
+                                .outline()
+                                .small()
+                                .w_fill()
+                                .clicked()
+                            {
+                                let cli = Arc::clone(&session.client);
+                                let tid = session.selected_target_id.clone();
+                                state.spawn_backend(async move {
+                                    LiteMsg::RemoteClipboardPulled(cli.get_clipboard(&tid).await)
+                                });
+                            }
+                            if ui
+                                .button(lang.pick("推剪贴板", "Push Clip"))
+                                .icon(IconName::Upload)
+                                .outline()
+                                .small()
+                                .w_fill()
+                                .clicked()
+                            {
+                                let cli = Arc::clone(&session.client);
+                                let tid = session.selected_target_id.clone();
+                                let is_desktop = remote_session::is_target_desktop_host(
+                                    &session.targets,
+                                    &session.selected_target_id,
+                                    &session.host_platform,
+                                );
+                                let ls = Arc::clone(&session.last_synced_local_clip_seq);
+                                let ls_files = Arc::clone(&session.last_synced_local_file_clip_seq);
+                                let lr = Arc::clone(&session.last_remote_written_clip_seq);
+                                let cl = Arc::clone(&session.clip_sync_lock);
+                                let fallback_clip = ui.clipboard_text();
+                                let sink = remote_session::ClipboardToastSink {
+                                    tx: state.tx.clone(),
+                                    ui_port: Arc::clone(&state.ui_port),
+                                    lang,
+                                };
+                                state.rt.spawn(async move {
+                                    let outcome = remote_session::sync_local_clipboard_with_files(
+                                        Arc::clone(&cli),
+                                        tid.clone(),
+                                        is_desktop,
+                                        ls,
+                                        ls_files,
+                                        lr,
+                                        cl,
+                                        true,
+                                        Some(sink.clone()),
+                                    )
+                                    .await;
+                                    if matches!(outcome, remote_session::LocalClipSyncOutcome::Error(ref e) if e == "read_local_clipboard_failed")
+                                        && let Some(clip) = fallback_clip
+                                        && cli.set_clipboard(&tid, &clip).await.is_ok()
+                                    {
+                                        sink.emit("已推送本机剪贴板", "Clipboard sent", false);
+                                    }
+                                });
+                            }
+                        });
 
-            if ui
-                .button(lang.pick("返回键", "Back"))
-                .outline()
-                .small()
-                .clicked()
-            {
-                let _ = session.client.send_nav_action(NavActionCode::Back);
-            }
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            if ui.button("Ctrl+Alt+Del").outline().small().w_fill().clicked() {
+                                let cli = Arc::clone(&session.client);
+                                let tid = session.selected_target_id.clone();
+                                state.rt.spawn(async move {
+                                    let _ = cli.send_key_combo(&tid, "ctrl+alt+del").await;
+                                });
+                            }
+                            if ui
+                                .button(lang.pick("返回键", "Back"))
+                                .outline()
+                                .small()
+                                .w_fill()
+                                .clicked()
+                            {
+                                let _ = session.client.send_nav_action(NavActionCode::Back);
+                            }
+                        });
 
-            if ui
-                .button(if session.use_local_ime {
-                    lang.pick("本机输入法", "Local IME")
-                } else {
-                    lang.pick("远端输入法", "Remote IME")
+                        if ui
+                            .button(if session.use_local_ime {
+                                lang.pick("输入法：本机模式", "IME: Local")
+                            } else {
+                                lang.pick("输入法：远端模式", "IME: Remote")
+                            })
+                            .outline()
+                            .small()
+                            .w_fill()
+                            .clicked()
+                        {
+                            session.use_local_ime = !session.use_local_ime;
+                            state.toast(
+                                if session.use_local_ime {
+                                    lang.pick(
+                                        "已切换为本机输入法（文本提交至远端，候选框随点击位置对齐）",
+                                        "Switched to Local IME (text commit; candidate box anchors to click)",
+                                    )
+                                } else {
+                                    lang.pick(
+                                        "已切换为远端输入法（按键直传被控端输入法，候选框随远端光标）",
+                                        "Switched to Remote IME (raw keys forwarded to remote host IME)",
+                                    )
+                                },
+                                false,
+                            );
+                        }
+
+                        let exporting_host_logs = state.is_busy("export_host_logs");
+                        let export_host_logs_label = if exporting_host_logs {
+                            lang.pick("正在导出被控端日志...", "Exporting host logs...")
+                        } else {
+                            lang.pick("导出被控端日志 (.zip)", "Export Host Logs (.zip)")
+                        };
+                        if ui
+                            .button(export_host_logs_label)
+                            .icon(IconName::Download)
+                            .outline()
+                            .small()
+                            .w_fill()
+                            .loading(exporting_host_logs)
+                            .disabled(exporting_host_logs)
+                            .tooltip(lang.pick(
+                                "导出当前已连接被控端的脱敏诊断日志 (.zip，含崩溃记录，零画面也可导出)",
+                                "Export sanitized diagnostic logs (.zip, incl. crash reports) from the connected host (works even with 0 video frames)",
+                            ))
+                            .clicked()
+                            && !exporting_host_logs
+                        {
+                            let host_id = session.host_id.clone();
+                            remote_session::spawn_export_remote_host_logs(state, host_id);
+                        }
+
+                        // Lite does not yet implement native microphone capture; document it here
+                        // instead of occupying top-bar width with a disabled button.
+                        let _mic_host_supported =
+                            crate::remote_session::session_supports_mic_uplink(session);
+                        ui.separator();
+                        ui.text(lang.pick(
+                            "麦克风上行：Lite 暂不支持，请使用完整版",
+                            "Mic uplink is not available in Lite; use the full client",
+                        ))
+                        .text_sm()
+                        .muted();
+                    });
                 })
-                .outline()
-                .small()
-                .clicked()
+                .is_some()
             {
-                session.use_local_ime = !session.use_local_ime;
-                state.toast(
-                    if session.use_local_ime {
-                        lang.pick(
-                            "已切换为本机输入法（文本提交至远端，候选框随点击位置对齐）",
-                            "Switched to Local IME (text commit; candidate box anchors to click)",
-                        )
-                    } else {
-                        lang.pick(
-                            "已切换为远端输入法（按键直传被控端输入法，候选框随远端光标）",
-                            "Switched to Remote IME (raw keys forwarded to remote host IME)",
-                        )
-                    },
-                    false,
-                );
+                out.display_popover_open = true;
             }
 
             if state.remote_hud_hidden {
                 if ui
-                    .button(lang.pick("固定顶栏", "Pin Bar"))
+                    .button(lang.pick("固定", "Pin"))
                     .icon(IconName::Pin)
                     .outline()
                     .small()
+                    .tooltip(lang.pick("固定顶部状态栏", "Pin top HUD bar"))
                     .clicked()
                 {
                     state.remote_hud_hidden = false;
@@ -2344,10 +2905,14 @@ fn render_hud_bar(
                     state.remote_hud_bottom_px = None;
                 }
             } else if ui
-                .button(lang.pick("隐藏顶栏", "Hide Bar"))
+                .button(lang.pick("隐藏", "Hide"))
                 .icon(IconName::EyeOff)
                 .outline()
                 .small()
+                .tooltip(lang.pick(
+                    "隐藏顶栏（鼠标移至顶部边缘可呼出）",
+                    "Hide top bar (move mouse to top edge to reveal)",
+                ))
                 .clicked()
             {
                 state.remote_hud_hidden = true;
@@ -2361,6 +2926,20 @@ fn render_hud_bar(
                     ),
                     false,
                 );
+            }
+
+            if ui
+                .button(lang.pick("主界面", "Hub"))
+                .icon(IconName::Server)
+                .outline()
+                .small()
+                .tooltip(lang.pick(
+                    "返回设备主界面（保持当前远控不断开）",
+                    "Back to Device Hub (keep session connected)",
+                ))
+                .clicked()
+            {
+                out.show_device_hub = true;
             }
 
             if ui
@@ -2381,20 +2960,6 @@ fn render_hud_bar(
                 out.toggle_fullscreen = true;
             }
 
-            let _mic_host_supported = crate::remote_session::session_supports_mic_uplink(session);
-            // Lite does not yet implement native microphone capture; keep toggle disabled so
-            // clicking it never activates the host virtual mic with dead air.
-            let mic_label = lang.pick("麦克风(Lite 暂不支持)", "Mic (Lite N/A)");
-            let _ = ui
-                .button(mic_label)
-                .small()
-                .disabled(true)
-                .outline()
-                .tooltip(lang.pick(
-                    "Lite 版本暂未接入本地麦克风采集，请使用完整版客户端",
-                    "Local microphone capture is not yet available in Lite; use the full client",
-                ));
-
             if ui
                 .button(lang.pick("断开", "Disconnect"))
                 .icon(IconName::Close)
@@ -2408,13 +2973,97 @@ fn render_hud_bar(
     resp.rect()
 }
 
+#[derive(Default)]
+struct SessionTabBarAction {
+    switch_to_host_id: Option<String>,
+    close_host_id: Option<String>,
+    open_hub: bool,
+}
+
+fn render_session_tab_bar(
+    tabs: &[(String, String, bool)],
+    lang: Lang,
+    ui: &mut Ui<'_>,
+    out: &mut SessionTabBarAction,
+) {
+    ui.row()
+        .w_fill()
+        .gap(6)
+        .items_center()
+        .flex_wrap()
+        .px(2)
+        .children(|ui| {
+            for (hid, hname, is_active) in tabs {
+                ui.row().gap(2).items_center().children(|ui| {
+                    let mut tab_btn = ui
+                        .button(hname)
+                        .icon(IconName::Monitor)
+                        .small();
+                    tab_btn = if *is_active {
+                        tab_btn.primary()
+                    } else {
+                        tab_btn.outline()
+                    };
+                    if tab_btn.clicked() && !*is_active {
+                        out.switch_to_host_id = Some(hid.clone());
+                    }
+                    if ui
+                        .button("×")
+                        .ghost()
+                        .small()
+                        .tooltip(lang.pick("断开此会话", "Close session"))
+                        .clicked()
+                    {
+                        out.close_host_id = Some(hid.clone());
+                    }
+                });
+            }
+            if ui
+                .button(lang.pick("添加桌面", "New Tab"))
+                .icon(IconName::Plus)
+                .outline()
+                .small()
+                .tooltip(lang.pick(
+                    "打开设备列表以连接更多桌面（后台标签自动休眠以节省 CPU）",
+                    "Open device list to connect another desktop (background tabs hibernate automatically)",
+                ))
+                .clicked()
+            {
+                out.open_hub = true;
+            }
+            if tabs.len() >= 3 {
+                ui.spacer();
+                ui.badge(lang.pick(
+                    "软解较多会话可能卡顿",
+                    "Many software-decoded tabs may lag",
+                ))
+                .warning();
+            }
+        });
+}
+
 fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
-    let Some(mut session) = state.active_remote.take() else {
+    let Some((active_idx, mut session)) = state.take_active_remote() else {
         return;
     };
+    let mut tab_items: Vec<(String, String, bool)> = state
+        .remote_sessions
+        .iter()
+        .map(|s| (s.host_id.clone(), s.host_name.clone(), false))
+        .collect();
+    let insert_at = active_idx.min(tab_items.len());
+    tab_items.insert(
+        insert_at,
+        (session.host_id.clone(), session.host_name.clone(), true),
+    );
 
     let latest_frame = session.video_buf.latest();
+    if let Some(ref f) = latest_frame
+        && session.sync_frame_orientation(f.width, f.height)
+    {
+        state.prev_mouse_norm = None;
+    }
     session.live_yuv444 = latest_frame.as_ref().is_some_and(|f| f.last_frame_yuv444);
     let video_rev = session.video_buf.revision();
     let fps_measured = session.video_buf.fps();
@@ -2427,6 +3076,8 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         quality_changed: false,
         yuv444_changed: false,
         data_saver_changed: false,
+        scale_mode_changed: false,
+        rotation_changed: false,
         hybrid_gfx_changed: false,
         refresh_display_modes: false,
         apply_display: None,
@@ -2434,10 +3085,14 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         remove_virtual_display: None,
         display_popover_open: false,
         switch_route: None,
+        show_device_hub: false,
         disconnect_now: false,
         toggle_fullscreen: false,
     };
+    let mut tab_out = SessionTabBarAction::default();
 
+    let was_popover_open = state.remote_hud_popover_open;
+    let prev_hud_hidden = state.remote_hud_hidden;
     let edge_to_edge = state.remote_fullscreen || state.remote_hud_hidden;
     ui.column()
         .w_fill()
@@ -2445,15 +3100,22 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         .gap(if edge_to_edge { 0 } else { 6 })
         .children(|ui| {
             if !state.remote_hud_hidden {
-                let _ = render_hud_bar(
-                    state,
-                    &mut session,
-                    ui,
-                    &latest_frame,
-                    fps_measured,
-                    rtt,
-                    &mut hud_out,
-                );
+                let (_, bar_resp) = ui.column().w_fill().gap(6).children_with_response(|ui| {
+                    render_session_tab_bar(&tab_items, lang, ui, &mut tab_out);
+                    let _ = render_hud_bar(
+                        state,
+                        &mut session,
+                        ui,
+                        &latest_frame,
+                        fps_measured,
+                        rtt,
+                        &mut hud_out,
+                    );
+                });
+                let bar_rect = bar_resp.rect();
+                if bar_rect.h > 0.0 {
+                    state.remote_hud_bottom_px = Some(bar_rect.bottom());
+                }
             }
 
             if let Some(ref reject_note) = session.last_input_reject_note {
@@ -2469,9 +3131,14 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             }
 
             // Interactive framebuffer custom area painted directly by App::paint()
+            let paint_rev = remote_session::video_paint_revision_for_session(
+                session.session_uid,
+                video_rev,
+                session.manual_rotation_deg,
+            );
             let mut area_builder = ui
                 .custom_area(REMOTE_SCREEN_TAG, Sizing::FILL, Sizing::FILL)
-                .revision(video_rev)
+                .revision(paint_rev)
                 .opaque()
                 .focusable();
             if session.use_local_ime {
@@ -2479,6 +3146,11 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             }
             let area = area_builder.keys(ALL_REMOTE_KEYS).response();
             let viewport = area.rect();
+            let toast_sink = Some(remote_session::ClipboardToastSink {
+                tx: state.tx.clone(),
+                ui_port: Arc::clone(&state.ui_port),
+                lang,
+            });
             remote_session::handle_remote_input(
                 &mut session,
                 &area,
@@ -2487,6 +3159,8 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 &mut state.prev_mouse_buttons,
                 &mut state.prev_mouse_norm,
                 &mut state.remote_needs_focus,
+                state.remote_hud_popover_open,
+                toast_sink,
             );
             if session.use_local_ime && area.focused() && viewport.w > 1.0 && viewport.h > 1.0 {
                 let (cx, cy) = session
@@ -2521,21 +3195,25 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     state.remote_hud_hover_revealed = false;
                 }
                 if state.remote_hud_hover_revealed {
-                    let bar_rect = ui
+                    let (_, bar_resp) = ui
                         .overlay(Place::Edge(Side::Top))
                         .w_fill()
                         .p(6)
-                        .children(|ui| {
-                            render_hud_bar(
-                                state,
-                                &mut session,
-                                ui,
-                                &latest_frame,
-                                fps_measured,
-                                rtt,
-                                &mut hud_out,
-                            )
+                        .children_with_response(|ui| {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                render_session_tab_bar(&tab_items, lang, ui, &mut tab_out);
+                                render_hud_bar(
+                                    state,
+                                    &mut session,
+                                    ui,
+                                    &latest_frame,
+                                    fps_measured,
+                                    rtt,
+                                    &mut hud_out,
+                                );
+                            });
                         });
+                    let bar_rect = bar_resp.rect();
                     if bar_rect.h > 0.0 {
                         state.remote_hud_bottom_px = Some(bar_rect.bottom());
                     }
@@ -2552,10 +3230,30 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         });
 
     state.remote_hud_popover_open = hud_out.display_popover_open;
+    if (was_popover_open && !hud_out.display_popover_open)
+        || state.remote_hud_hidden != prev_hud_hidden
+        || hud_out.toggle_fullscreen
+        || hud_out.target_changed
+        || hud_out.scale_mode_changed
+        || hud_out.rotation_changed
+        || hud_out.codec_or_fps_changed
+        || hud_out.quality_changed
+        || hud_out.yuv444_changed
+        || hud_out.data_saver_changed
+        || hud_out.hybrid_gfx_changed
+    {
+        state.remote_needs_focus = true;
+    }
+
+    if hud_out.rotation_changed {
+        state.prev_mouse_norm = None;
+        ui.request_repaint();
+    }
 
     if hud_out.toggle_fullscreen {
         state.remote_fullscreen = !state.remote_fullscreen;
         ui.set_fullscreen(state.remote_fullscreen);
+        crate::win_key_hook::request_hook_refresh();
         if state.remote_fullscreen {
             state.remote_hud_hidden = true;
             state.remote_hud_hover_revealed = false;
@@ -2603,7 +3301,35 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         let cli = Arc::clone(&session.client);
         let host_id = session.host_id.clone();
         let tid = session.selected_target_id.clone();
-        let permanent = session.display_modes_permanent;
+        let scope = session.display_resolution_scope;
+        let permanent = scope == crate::host_display_prefs::LiteDisplayScope::Permanent;
+        match scope {
+            crate::host_display_prefs::LiteDisplayScope::OnConnect => {
+                crate::host_display_prefs::update_lite_host_display_resolution(
+                    &state.backend.data_dir,
+                    &session.host_id,
+                    req.width,
+                    req.height,
+                    req.hi_dpi,
+                    req.scale_percent,
+                );
+                #[cfg(feature = "cloud")]
+                state.schedule_lite_session_prefs_cloud_push();
+            }
+            crate::host_display_prefs::LiteDisplayScope::Permanent => {
+                crate::host_display_prefs::update_lite_host_display_resolution(
+                    &state.backend.data_dir,
+                    &session.host_id,
+                    0,
+                    0,
+                    None,
+                    None,
+                );
+                #[cfg(feature = "cloud")]
+                state.schedule_lite_session_prefs_cloud_push();
+            }
+            crate::host_display_prefs::LiteDisplayScope::SessionOnly => {}
+        }
         state.spawn_backend(async move {
             let result = cli
                 .set_display_resolution_with_options(
@@ -2648,6 +3374,49 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             }
         });
     }
+    if hud_out.quality_changed
+        || hud_out.codec_or_fps_changed
+        || hud_out.yuv444_changed
+        || hud_out.data_saver_changed
+        || hud_out.scale_mode_changed
+        || hud_out.target_changed
+    {
+        let existing = crate::host_display_prefs::load_lite_host_display_prefs(
+            &state.backend.data_dir,
+            &session.host_id,
+        )
+        .unwrap_or_default();
+        crate::host_display_prefs::save_lite_host_display_prefs(
+            &state.backend.data_dir,
+            &session.host_id,
+            crate::host_display_prefs::LiteHostDisplayPrefs {
+                quality_preset: crate::host_display_prefs::quality_preset_to_key(
+                    session.quality_preset,
+                )
+                .to_owned(),
+                codec_pref: crate::host_display_prefs::codec_pref_to_key(session.codec_pref)
+                    .to_owned(),
+                max_fps: session.max_fps,
+                scale_mode: crate::host_display_prefs::scale_mode_to_key(session.scale_mode)
+                    .to_owned(),
+                yuv444_enabled: session.yuv444_enabled,
+                data_saver: session.data_saver,
+                selected_target_id: if hud_out.target_changed {
+                    Some(session.selected_target_id.clone())
+                } else {
+                    existing.selected_target_id
+                },
+                display_res_width: existing.display_res_width,
+                display_res_height: existing.display_res_height,
+                display_res_hi_dpi: existing.display_res_hi_dpi,
+                display_res_scale_percent: existing.display_res_scale_percent,
+                updated_at_ms: 0,
+            },
+        );
+        #[cfg(feature = "cloud")]
+        state.schedule_lite_session_prefs_cloud_push();
+    }
+
     if hud_out.target_changed
         || hud_out.codec_or_fps_changed
         || hud_out.quality_changed
@@ -2761,7 +3530,9 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     if let Some((next_route, next_pinned)) = hud_out.switch_route.take()
         && let Some(src_node) = session.source_node.clone()
     {
+        crate::win_key_hook::update_capture_state(false, None);
         session.shutdown();
+        state.promote_next_active_after_drop();
         state.toast(
             lang.pick("正在切换连接线路…", "Switching connection route…"),
             false,
@@ -2770,8 +3541,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         return;
     }
 
-    if hud_out.disconnect_now {
-        session.shutdown();
+    if hud_out.show_device_hub || tab_out.open_hub {
         if state.remote_fullscreen {
             state.remote_fullscreen = false;
             ui.set_fullscreen(false);
@@ -2780,12 +3550,33 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         state.remote_hud_hover_revealed = false;
         state.remote_hud_popover_open = false;
         state.remote_hud_bottom_px = None;
-        state.prev_mouse_buttons = 0;
-        state.prev_mouse_norm = None;
+        state.remote_view_show_hub = true;
         state.remote_needs_focus = false;
+    }
+
+    if hud_out.disconnect_now {
+        let host_id = session.host_id.clone();
+        state.restore_active_remote(active_idx, session);
+        state.disconnect_remote_session(&host_id);
+        if !state.has_any_remote() && state.remote_fullscreen {
+            state.remote_fullscreen = false;
+            ui.set_fullscreen(false);
+        }
         state.toast(lang.pick("已断开远程控制", "Disconnected"), false);
     } else {
-        state.active_remote = Some(session);
+        state.restore_active_remote(active_idx, session);
+        if let Some(close_id) = tab_out.close_host_id {
+            state.disconnect_remote_session(&close_id);
+            if !state.has_any_remote() && state.remote_fullscreen {
+                state.remote_fullscreen = false;
+                ui.set_fullscreen(false);
+            }
+            state.toast(lang.pick("已断开远程控制", "Disconnected"), false);
+            ui.request_repaint();
+        } else if let Some(target_id) = tab_out.switch_to_host_id {
+            state.switch_active_remote(&target_id);
+            ui.request_repaint();
+        }
     }
 }
 

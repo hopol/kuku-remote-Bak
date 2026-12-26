@@ -242,11 +242,8 @@ fn load_state_unlocked(root: &Path) -> OtaRollbackState {
     all(target_os = "android", not(feature = "role-agent"))
 )))]
 fn save_state_unlocked(root: &Path, st: &OtaRollbackState) -> Result<(), String> {
-    fs::create_dir_all(root).map_err(|e| format!("failed creating ota_rollback dir: {e}"))?;
     let json = serde_json::to_vec_pretty(st).map_err(|e| e.to_string())?;
-    let tmp = root.join("state.json.tmp");
-    fs::write(&tmp, &json).map_err(|e| format!("failed writing ota_rollback state: {e}"))?;
-    fs::rename(&tmp, root.join(STATE_FILE_NAME))
+    kuku_remote::atomic_write_bytes(&root.join(STATE_FILE_NAME), &json)
         .map_err(|e| format!("failed committing ota_rollback state: {e}"))
 }
 
@@ -276,13 +273,9 @@ fn push_suppressed_locked(st: &mut OtaRollbackState, version: &str, reason: &str
     all(target_os = "android", not(feature = "role-agent"))
 )))]
 fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed creating dir: {e}"))?;
-    }
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(val).map_err(|e| e.to_string())?;
-    fs::write(&tmp, bytes).map_err(|e| format!("failed writing tmp json: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("failed committing json: {e}"))
+    kuku_remote::atomic_write_bytes(path, &bytes)
+        .map_err(|e| format!("failed committing json: {e}"))
 }
 
 /// Captures a safe, strictly allowlisted snapshot of small non-credential UI preference JSON files.
@@ -457,6 +450,40 @@ pub fn record_ui_hot_update_tx(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_CORE_BACKUP_DIR_NAME: &str = "KuKuRemote.app-backup";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_LEGACY_CORE_BACKUP_APP_NAME: &str = "KuKu Remote.app";
+
+/// Returns the non-`.app` directory name used for archiving a macOS `.app` bundle inside
+/// `<data_dir>/ota_rollback/core/v<ver>/` so LaunchServices does not index duplicate
+/// `com.kukuvm.remote` bundles.
+#[cfg(any(target_os = "macos", test))]
+fn macos_core_backup_dir_name(_target_install_path: &Path) -> &'static str {
+    MACOS_CORE_BACKUP_DIR_NAME
+}
+
+/// Resolves a macOS core backup path with backward compatibility for both the non-`.app`
+/// `KuKuRemote.app-backup` layout and legacy `KuKu Remote.app` archives.
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_core_backup_path(root: &Path, backup_rel_path: &str) -> PathBuf {
+    let primary = root.join(backup_rel_path);
+    if primary.is_dir() {
+        return primary;
+    }
+    if let Some(parent) = primary.parent() {
+        let new_backup = parent.join(MACOS_CORE_BACKUP_DIR_NAME);
+        if new_backup.is_dir() {
+            return new_backup;
+        }
+        let legacy_app = parent.join(MACOS_LEGACY_CORE_BACKUP_APP_NAME);
+        if legacy_app.is_dir() {
+            return legacy_app;
+        }
+    }
+    primary
+}
+
 /// Archives the currently running Desktop executable (or macOS `.app` bundle via APFS CoW clone)
 /// into `<data_dir>/ota_rollback/core/v<from_version>/` before replacing it, removing any older
 /// backup slot so strictly one N-1 snapshot is kept on disk.
@@ -492,12 +519,8 @@ pub fn archive_core_backup_and_record_tx(
     let (backup_rel_path, backup_sha256, backup_exec_path) = {
         #[cfg(target_os = "macos")]
         {
-            let app_name = target_install_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| n.ends_with(".app"))
-                .unwrap_or("KuKu Remote.app");
-            let dst_app = ver_dir.join(app_name);
+            let backup_dir_name = macos_core_backup_dir_name(target_install_path);
+            let dst_app = ver_dir.join(backup_dir_name);
             let cow_ok = std::process::Command::new("/bin/cp")
                 .args(["-cR"])
                 .arg(target_install_path)
@@ -524,7 +547,11 @@ pub fn archive_core_backup_and_record_tx(
                 return Err("备份旧版 .app 缺少主可执行文件".into());
             }
             let (sha, _) = crate::ota_updater::compute_file_sha256_streaming(&exec_path)?;
-            (format!("core/v{clean_from}/{app_name}"), sha, exec_path)
+            (
+                format!("core/v{clean_from}/{backup_dir_name}"),
+                sha,
+                exec_path,
+            )
         }
         #[cfg(target_os = "windows")]
         {
@@ -759,7 +786,16 @@ pub fn get_ota_rollback_status(data_dir: &Path) -> OtaRollbackStatusView {
                         && tx
                             .backup_rel_path
                             .as_deref()
-                            .is_some_and(|rel| root.join(rel).exists())
+                            .is_some_and(|rel| {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    resolve_macos_core_backup_path(&root, rel).exists()
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    root.join(rel).exists()
+                                }
+                            })
                 }
                 _ => false,
             };
@@ -1074,6 +1110,21 @@ pub fn spawn_known_good_boot_guardian(backup_exec: &Path, child_pid: u32, data_d
     let _ = cmd.spawn();
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn select_windows_rollback_elevated_helper_exe(
+    current_exe: Option<&Path>,
+    backup_path: &Path,
+) -> PathBuf {
+    if let Some(cur) = current_exe {
+        let norm = cur.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+        let in_user_ota_dir = norm.contains("\\ota_rollback\\") || norm.contains("\\updates\\");
+        if !in_user_ota_dir && cur.is_file() {
+            return cur.to_path_buf();
+        }
+    }
+    backup_path.to_path_buf()
+}
+
 /// Verifies integrity (SHA-256 + executable header + macOS codesign) and atomically restores
 /// the archived N-1 core binary/app bundle.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1094,6 +1145,9 @@ pub fn restore_core_backup_for_tx(data_dir: &Path, tx: &OtaRollbackTx) -> Result
         .as_deref()
         .ok_or_else(|| "缺少目标安装路径".to_owned())?;
     let target_path = PathBuf::from(target_str);
+    #[cfg(target_os = "macos")]
+    let backup_path = resolve_macos_core_backup_path(&root, rel);
+    #[cfg(not(target_os = "macos"))]
     let backup_path = root.join(rel);
 
     #[cfg(target_os = "macos")]
@@ -1206,7 +1260,10 @@ pub fn restore_core_backup_for_tx(data_dir: &Path, tx: &OtaRollbackTx) -> Result
                         target_path.display(),
                         tx.from_version
                     );
-                    crate::ota_updater::run_elevated_windows_helper_and_wait(&backup_path, &params)?;
+                    let cur_exe = std::env::current_exe().ok();
+                    let helper_exe =
+                        select_windows_rollback_elevated_helper_exe(cur_exe.as_deref(), &backup_path);
+                    crate::ota_updater::run_elevated_windows_helper_and_wait(&helper_exe, &params)?;
                 }
             }
             Err(err) => return Err(format!("恢复 Windows 旧版核心失败: {err}")),
@@ -1832,6 +1889,49 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn macos_core_backup_name_avoids_app_suffix_and_resolves_legacy_fallback() {
+        let install = Path::new("/Applications/KuKu Remote.app");
+        let name = macos_core_backup_dir_name(install);
+        assert_eq!(name, "KuKuRemote.app-backup");
+        assert!(!name.ends_with(".app"));
+
+        let root = std::env::temp_dir().join(format!("kuku-rb-mac-name-{}", uuid::Uuid::new_v4()));
+        let ver_dir = root.join("core").join("v0.1.9.010");
+        fs::create_dir_all(&ver_dir).unwrap();
+
+        let new_rel = "core/v0.1.9.010/KuKuRemote.app-backup";
+        let legacy_rel = "core/v0.1.9.010/KuKu Remote.app";
+        let new_dir = ver_dir.join(MACOS_CORE_BACKUP_DIR_NAME);
+        let legacy_dir = ver_dir.join(MACOS_LEGACY_CORE_BACKUP_APP_NAME);
+
+        // Neither exists -> returns primary path verbatim
+        assert_eq!(resolve_macos_core_backup_path(&root, new_rel), new_dir);
+
+        // Only legacy `.app` exists -> new rel falls back to legacy `.app`
+        fs::create_dir_all(&legacy_dir).unwrap();
+        assert_eq!(resolve_macos_core_backup_path(&root, new_rel), legacy_dir);
+        assert_eq!(
+            resolve_macos_core_backup_path(&root, legacy_rel),
+            legacy_dir
+        );
+
+        // Both exist -> exact requested path wins
+        fs::create_dir_all(&new_dir).unwrap();
+        assert_eq!(resolve_macos_core_backup_path(&root, new_rel), new_dir);
+        assert_eq!(
+            resolve_macos_core_backup_path(&root, legacy_rel),
+            legacy_dir
+        );
+
+        // Only new non-`.app` backup exists -> legacy rel falls back to new backup
+        fs::remove_dir_all(&legacy_dir).unwrap();
+        assert_eq!(resolve_macos_core_backup_path(&root, new_rel), new_dir);
+        assert_eq!(resolve_macos_core_backup_path(&root, legacy_rel), new_dir);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn restore_core_backup_rejects_tampered_sha256() {
@@ -1866,6 +1966,14 @@ mod tests {
         .unwrap();
 
         let mut tx = read_active_core_tx(&data_dir).expect("tx must exist");
+        #[cfg(target_os = "macos")]
+        {
+            let rel = tx.backup_rel_path.as_deref().expect("backup_rel_path");
+            assert!(
+                rel.ends_with(MACOS_CORE_BACKUP_DIR_NAME) && !rel.ends_with(".app"),
+                "macOS backup must avoid .app suffix to prevent LaunchServices pollution: {rel}"
+            );
+        }
         tx.backup_sha256 = Some("0".repeat(64));
         let err = restore_core_backup_for_tx(&data_dir, &tx).unwrap_err();
         assert!(
@@ -2099,5 +2207,34 @@ mod tests {
         assert!(is_version_suppressed(&dir, &disp_ver));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_rollback_elevated_helper_prefers_installed_exe_over_appdata_backup() {
+        let base = std::env::temp_dir().join(format!("kuku-rb-helper-{}", uuid::Uuid::new_v4()));
+        let installed_dir = base.join("program_files");
+        let rb_dir = base.join("ota_rollback").join("core").join("v0.1.9.031");
+        fs::create_dir_all(&installed_dir).unwrap();
+        fs::create_dir_all(&rb_dir).unwrap();
+
+        let installed_exe = installed_dir.join("kuku-remote-app.exe");
+        let backup_exe = rb_dir.join("kuku-remote-app.exe");
+        fs::write(&installed_exe, b"MZ-installed").unwrap();
+        fs::write(&backup_exe, b"MZ-backup").unwrap();
+
+        assert_eq!(
+            select_windows_rollback_elevated_helper_exe(Some(&installed_exe), &backup_exe),
+            installed_exe
+        );
+        assert_eq!(
+            select_windows_rollback_elevated_helper_exe(Some(&backup_exe), &backup_exe),
+            backup_exe
+        );
+        assert_eq!(
+            select_windows_rollback_elevated_helper_exe(None, &backup_exe),
+            backup_exe
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

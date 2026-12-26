@@ -1,6 +1,6 @@
 /** Geometry shared by direct touch, the mobile pointer and external mice. */
 
-export type DesktopTouchMode = "trackpad" | "touch";
+export type DesktopTouchMode = "trackpad" | "touch" | "multitouch";
 
 export const DESKTOP_TOUCH_MODE_KEY = "kuku.remote.desktopTouchMode.v1";
 
@@ -34,7 +34,7 @@ export function loadDesktopTouchMode(
     const raw = storage.getItem(DESKTOP_TOUCH_MODE_KEY);
     if (raw === null) return fallback;
     const trimmed = raw.trim();
-    if (trimmed === "trackpad" || trimmed === "touch") {
+    if (trimmed === "trackpad" || trimmed === "touch" || trimmed === "multitouch") {
       return trimmed;
     }
     return fallback;
@@ -44,7 +44,7 @@ export function loadDesktopTouchMode(
 }
 
 export function saveDesktopTouchMode(mode: DesktopTouchMode): void {
-  if (mode !== "trackpad" && mode !== "touch") return;
+  if (mode !== "trackpad" && mode !== "touch" && mode !== "multitouch") return;
   try {
     const storage = getStorageSafe();
     if (!storage) return;
@@ -541,11 +541,53 @@ export function clientToRemoteNorm(
   };
 }
 
+/**
+ * Computes a smooth RDP-inspired pointer acceleration gain for mobile trackpad/mouse
+ * mode. Uses `velocityPxPerMs` directly when supplied by the gesture rolling window;
+ * otherwise clamps `dtMs` into `[6, 80]` ms (defaulting to `16` ms when omitted or invalid)
+ * so Android `getCoalescedEvents()` bursts (`dt === 0` or `< 1ms`) never spike.
+ */
+export function computePointerAccelerationGain(
+  dx: number,
+  dy: number,
+  dtMs?: number,
+  velocityPxPerMs?: number
+): number {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return 1;
+  const dist = Math.hypot(dx, dy);
+  if (dist === 0) return 1;
+  let speed: number;
+  if (velocityPxPerMs !== undefined && Number.isFinite(velocityPxPerMs) && velocityPxPerMs >= 0) {
+    speed = velocityPxPerMs;
+  } else {
+    const rawDt = dtMs !== undefined && Number.isFinite(dtMs) && dtMs > 0 ? dtMs : 16;
+    const effectiveDt = Math.min(80, Math.max(6, rawDt));
+    speed = dist / effectiveDt;
+  }
+  if (speed <= 0.12) {
+    return 0.65 + 0.35 * (speed / 0.12);
+  }
+  if (speed <= 0.35) {
+    return 1.0;
+  }
+  return Math.min(3.2, 1.0 + 1.15 * Math.pow(speed - 0.35, 0.85));
+}
+
 /** Input and the unzoomed video rectangle use the same local CSS coordinate system. */
 export function computeTrackpadDelta(
-  dx: number, dy: number, width: number, height: number, zoom: number, sensitivity = 1
+  dx: number,
+  dy: number,
+  width: number,
+  height: number,
+  zoom: number,
+  sensitivity = 1,
+  acceleration?: { enabled: boolean; dtMs?: number; velocityPxPerMs?: number }
 ): { dnx: number; dny: number } {
-  const scale = (Number.isFinite(sensitivity) ? sensitivity : 1) / Math.max(1, zoom);
+  const baseScale = (Number.isFinite(sensitivity) ? sensitivity : 1) / Math.max(1, zoom);
+  const scale = acceleration?.enabled
+    ? baseScale *
+      computePointerAccelerationGain(dx, dy, acceleration.dtMs, acceleration.velocityPxPerMs)
+    : baseScale;
   return { dnx: dx * scale / Math.max(1, width), dny: dy * scale / Math.max(1, height) };
 }
 
@@ -664,11 +706,49 @@ export function normalizeDesktopWheel(e: {
       dy: normalizeZero(-rawDy * 10),
     };
   }
-  const scale = 1.15;
+  // Scale Chromium/WebView2 standard 100px discrete physical wheel notches (`deltaMode === 0`)
+  // by 1.2x to 120 so 1 notch equals 1 exact Win32 `WHEEL_DELTA` (120) without sub-120 integer
+  // truncation in Win32 games and Android emulators.
+  const scale = 1.2;
   const roundAxis = (v: number) => normalizeZero(Math.round(Math.max(-420, Math.min(420, v)) * 1000) / 1000);
   return {
     lineUnits: false,
     dx: roundAxis(-rawDx * scale),
     dy: roundAxis(-rawDy * scale),
   };
+}
+
+/**
+ * Normalizes desktop mouse button bitmasks for platform-specific quirks.
+ * On Android TV, USB/Bluetooth mice often report right-click as `0x08` (`BUTTON_BACK`),
+ * so remap `0x08` to right-click (`0x02`) while keeping non-TV side buttons untouched.
+ */
+export function normalizeDesktopMouseButtons(
+  rawButtons: number,
+  isAndroidTv: boolean
+): number {
+  const mask = rawButtons & 0x1f;
+  if (isAndroidTv && (mask & 0x08) !== 0) {
+    return (mask & ~0x08) | 0x02;
+  }
+  return mask;
+}
+
+/**
+ * Resolves the effective desktop pointer button bitmask.
+ * Real mouse events (`pointerType === "mouse"`) ignore `externalTrackpadButtons` so stale
+ * async native bridge masks never pollute mouse clicks or hover.
+ * Non-mouse events (e.g. `"touch"` / `"pen"`) merge `eventButtons | externalTrackpadButtons`.
+ */
+export function resolveDesktopMouseButtonMask(
+  pointerType: string,
+  eventButtons: number,
+  externalTrackpadButtons: number,
+  isAndroidTv: boolean
+): number {
+  const merged =
+    pointerType === "mouse"
+      ? eventButtons & 0x1f
+      : (eventButtons | externalTrackpadButtons) & 0x1f;
+  return normalizeDesktopMouseButtons(merged, isAndroidTv);
 }

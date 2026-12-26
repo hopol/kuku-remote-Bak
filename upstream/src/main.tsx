@@ -6,13 +6,14 @@ import {
   reportHotUiBootFailure,
 } from "./api/remote";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { I18nProvider, useI18n } from "./i18n";
+import { I18nProvider, preloadInitialLocale, useI18n } from "./i18n";
 import { initThemeOnBoot } from "./theme/themeEngine";
 import { installGlobalFrontendDiagHooks } from "./utils/diagLogger";
 import { scheduleHotUiHealthConfirmation } from "./utils/hotUiWatchdog";
 import "./ui.css";
 import "./styles.css";
 import "./workspace.css";
+import "./styles/touchKeymap.css";
 import { TooltipProvider } from "./components/ui/tooltip";
 
 function GuardViewRoot({
@@ -42,6 +43,14 @@ async function mountApp() {
 
   installGlobalFrontendDiagHooks();
   initThemeOnBoot();
+  try {
+    await Promise.race([
+      preloadInitialLocale(),
+      new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+    ]);
+  } catch {
+    // Fallback `"en"` catalog is statically bundled, so startup continues safely.
+  }
 
   const rootEl = document.getElementById("root") as HTMLElement;
   if (isHostGuardView) {

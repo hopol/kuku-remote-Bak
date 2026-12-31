@@ -11,6 +11,8 @@ use kuku_proto::{
     RemoteFileEntry, RemoteNodeKind, RemoteSystemTelemetry, RemoteTargetSummary,
     TargetCapabilities, TerminalTargetCapabilities, VideoFrameCodec, account_hint_for_user,
 };
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+use kuku_remote::server::DesktopUnlockStatus;
 use kuku_remote::{
     HostIdentityKeypair, PtySessionManager, RemoteHostBackend, collect_host_system_telemetry,
     detect_local_lan_ips, now_epoch_ms, spawn_krp_host_server, spawn_lan_discovery_responder,
@@ -669,6 +671,7 @@ pub struct LocalAgentHostBackend {
     #[cfg(test)]
     test_disconnect_lock_count: AtomicU64,
     controller_connect_gen: AtomicU64,
+    safety_notice_session_max_rank: AtomicU8,
     last_guard_push_ms: AtomicU64,
     blackout_enabled: AtomicBool,
     shield_paused: AtomicBool,
@@ -1134,6 +1137,7 @@ impl LocalAgentHostBackend {
             #[cfg(test)]
             test_disconnect_lock_count: AtomicU64::new(0),
             controller_connect_gen: AtomicU64::new(0),
+            safety_notice_session_max_rank: AtomicU8::new(0),
             last_guard_push_ms: AtomicU64::new(0),
             blackout_enabled: AtomicBool::new(false),
             // Local host mode is OFF by default until the user completes required OS permissions
@@ -2624,6 +2628,8 @@ impl LocalAgentHostBackend {
             }
         }
         if became_empty {
+            self.safety_notice_session_max_rank
+                .store(0, Ordering::Release);
             kuku_remote::rotate_host_reconnect_secret_epoch();
         }
         let now_ms = now_epoch_ms();
@@ -2790,6 +2796,31 @@ impl LocalAgentHostBackend {
             .read()
             .map(|g| g.len())
             .unwrap_or(0)
+    }
+
+    fn check_and_record_session_safety_notice(
+        &self,
+        notice: &kuku_remote::server::SessionSafetyNotice,
+    ) -> bool {
+        let active_count = self.active_controller_count();
+        let incoming_rank = safety_notice_severity_rank(&notice.level);
+        let prev_rank = self.safety_notice_session_max_rank.load(Ordering::Acquire);
+        if !should_dispatch_session_safety_notice(
+            active_count,
+            prev_rank,
+            incoming_rank,
+            notice.require_ack,
+        ) {
+            return false;
+        }
+        if active_count == 0 {
+            self.safety_notice_session_max_rank
+                .store(incoming_rank, Ordering::Release);
+        } else {
+            self.safety_notice_session_max_rank
+                .fetch_max(incoming_rank, Ordering::AcqRel);
+        }
+        true
     }
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -3749,6 +3780,8 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        self.safety_notice_session_max_rank
+            .store(0, Ordering::Release);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
             meta.clear();
         }
@@ -3815,6 +3848,8 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        self.safety_notice_session_max_rank
+            .store(0, Ordering::Release);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
             meta.clear();
         }
@@ -3878,6 +3913,8 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        self.safety_notice_session_max_rank
+            .store(0, Ordering::Release);
         if let Ok(mut pending) = self.pending_approvals.lock() {
             pending.clear();
         }
@@ -5003,6 +5040,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn on_session_safety_notice(&self, notice: kuku_remote::server::SessionSafetyNotice) {
+        if !self.check_and_record_session_safety_notice(&notice) {
+            tracing::debug!(
+                code = %notice.code,
+                level = %notice.level,
+                require_ack = notice.require_ack,
+                "suppressing duplicate in-session safety notice"
+            );
+            return;
+        }
         tracing::warn!(
             code = %notice.code,
             level = %notice.level,
@@ -5017,6 +5063,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 &notice.title,
                 &notice.body,
                 notice.require_ack,
+                notice.allow_dont_remind,
+                &notice.peer_key,
             );
         }
     }
@@ -5035,17 +5083,22 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn desktop_unlock(&self, password: Option<&str>) -> bool {
+        self.desktop_unlock_status(password) == DesktopUnlockStatus::Complete
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn desktop_unlock_status(&self, password: Option<&str>) -> DesktopUnlockStatus {
         if self.is_shield_paused() || !self.is_desktop_host() || self.active_controller_count() != 1
         {
-            return false;
+            return DesktopUnlockStatus::Rejected;
         }
         #[cfg(target_os = "windows")]
         {
-            crate::win_service::try_desktop_unlock(password).unwrap_or(false)
+            crate::win_service::try_desktop_unlock(password).unwrap_or(DesktopUnlockStatus::Rejected)
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            desktop_host::desktop_unlock_password_field(password)
+            desktop_host::desktop_unlock_password_field(password).into()
         }
     }
 
@@ -6253,6 +6306,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     peer_desc,
                     allow_overlay,
                 ));
+        let initial_activity_kind = {
+            let screen_capture_granted = if self.is_desktop_host() {
+                desktop_host::permission_status().screen_capture_granted
+            } else {
+                true
+            };
+            initial_controller_activity_kind(self.is_desktop_host(), screen_capture_granted)
+        };
         let entry = ActiveControllerSessionView {
             session_id: session_id.to_owned(),
             client_device_id: None,
@@ -6266,7 +6327,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             is_relay,
             is_lan,
             connected_at_ms: now,
-            last_activity_kind: "stream_view".into(),
+            last_activity_kind: initial_activity_kind.into(),
             last_activity_detail: None,
             last_activity_at_ms: now,
         };
@@ -6385,6 +6446,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             pend.remove(session_id);
         }
         if became_empty && self.is_still_empty_for_gen(gen_snapshot) {
+            self.safety_notice_session_max_rank
+                .store(0, Ordering::Release);
             self.blackout_enabled.store(false, Ordering::SeqCst);
             self.mic_uplink.host_mute(Some("all_controllers_disconnected"));
             self.clear_queued_audio();
@@ -8274,9 +8337,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn request_h264_keyframe(&self, _target_id: &str) {
         self.h264_keyframe_requests.fetch_add(1, Ordering::Relaxed);
-        if self.android_screen_off.load(Ordering::Relaxed) {
-            self.maybe_auto_wake_android_screen();
-        }
+        // Never auto-wake a sleeping Android screen on passive IDR/PLI/static-screen keyframe
+        // requests (fb_6b524e2c); screen wakeup is reserved for explicit user input or WakeScreen.
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if self.is_desktop_host() {
             desktop_host::request_h264_keyframe();
@@ -9418,11 +9480,32 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        self.safety_notice_session_max_rank
+            .store(0, Ordering::Release);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
             meta.clear();
         }
         had_active
     }
+}
+
+pub(crate) fn safety_notice_severity_rank(level: &str) -> u8 {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "critical" | "high" | "block" => 2,
+        _ => 1,
+    }
+}
+
+fn should_dispatch_session_safety_notice(
+    active_session_count: usize,
+    prev_rank: u8,
+    incoming_rank: u8,
+    require_ack: bool,
+) -> bool {
+    if active_session_count == 0 {
+        return true;
+    }
+    !(incoming_rank <= prev_rank && (!require_ack || prev_rank >= 2))
 }
 
 pub fn register_desktop_host_backend(backend: &Arc<LocalAgentHostBackend>) {
@@ -9625,20 +9708,25 @@ mod android_jni_bridge {
         title: &str,
         body: &str,
         require_ack: bool,
+        allow_dont_remind: bool,
+        peer_key: &str,
     ) -> bool {
         with_bridge_env(|env, cls| {
             let j_level = env.new_string(level)?;
             let j_title = env.new_string(title)?;
             let j_body = env.new_string(body)?;
+            let j_peer_key = env.new_string(peer_key)?;
             env.call_static_method(
                 cls,
                 "showSessionSafetyNoticeFromNative",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZLjava/lang/String;)V",
                 &[
                     JValue::Object(&j_level),
                     JValue::Object(&j_title),
                     JValue::Object(&j_body),
                     JValue::Bool(if require_ack { 1 } else { 0 }),
+                    JValue::Bool(if allow_dont_remind { 1 } else { 0 }),
+                    JValue::Object(&j_peer_key),
                 ],
             )?;
             Ok(())
@@ -11746,6 +11834,17 @@ fn resolve_host_file_path_with_env(
     }
     let (display, parent) = posix_display_and_parent(&parts);
     Ok((fs_path, display, parent))
+}
+
+fn initial_controller_activity_kind(
+    is_desktop_host: bool,
+    screen_capture_granted: bool,
+) -> &'static str {
+    if is_desktop_host && !screen_capture_granted {
+        "terminal_only"
+    } else {
+        "stream_view"
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -14675,9 +14774,13 @@ mod tests {
         assert!(!backend.maybe_auto_wake_android_screen());
         assert_eq!(backend.last_auto_wake_ms.load(Ordering::Relaxed), 0);
 
-        // Screen OFF -> request_h264_keyframe triggers auto-wake once, then throttles for 2,500ms
+        // Screen OFF -> passive request_h264_keyframe MUST NOT auto-wake a sleeping phone (fb_6b524e2c)
         backend.android_screen_off.store(true, Ordering::Relaxed);
         backend.request_h264_keyframe("display-0");
+        assert_eq!(backend.last_auto_wake_ms.load(Ordering::Relaxed), 0);
+
+        // Initial session video frame (after_seq == 0) triggers auto-wake once, then throttles 2,500ms
+        let _ = backend.latest_video_frame("display-0", 0);
         let first_wake_ms = backend.last_auto_wake_ms.load(Ordering::Relaxed);
         assert!(first_wake_ms > 0);
         assert!(!backend.maybe_auto_wake_android_screen());
@@ -14686,7 +14789,7 @@ mod tests {
             first_wake_ms
         );
 
-        // Rewinding last_auto_wake_ms by >= 2,500ms allows latest_video_frame(after_seq == 0) to wake again
+        // Rewinding last_auto_wake_ms by >= 2,500ms allows explicit wake again
         backend
             .last_auto_wake_ms
             .store(first_wake_ms.saturating_sub(2_600), Ordering::Relaxed);
@@ -15237,5 +15340,253 @@ mod tests {
             "stable-device-id",
         ));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_controller_activity_kind_uses_terminal_only_when_desktop_screen_capture_ungranted() {
+        assert_eq!(initial_controller_activity_kind(true, false), "terminal_only");
+        assert_eq!(initial_controller_activity_kind(true, true), "stream_view");
+        assert_eq!(initial_controller_activity_kind(false, false), "stream_view");
+        assert_eq!(initial_controller_activity_kind(false, true), "stream_view");
+    }
+
+    #[test]
+    fn safety_notice_severity_rank_and_dispatch_decision_matrix() {
+        assert_eq!(safety_notice_severity_rank("critical"), 2);
+        assert_eq!(safety_notice_severity_rank("HIGH"), 2);
+        assert_eq!(safety_notice_severity_rank(" block "), 2);
+        assert_eq!(safety_notice_severity_rank("warning"), 1);
+        assert_eq!(safety_notice_severity_rank("info"), 1);
+        assert_eq!(safety_notice_severity_rank(""), 1);
+
+        // Pre-connect (active_session_count == 0) always dispatches.
+        assert!(should_dispatch_session_safety_notice(0, 0, 1, false));
+        assert!(should_dispatch_session_safety_notice(0, 2, 1, false));
+
+        // Active session: same/lower rank suppressed unless non-critical escalates to require_ack.
+        assert!(should_dispatch_session_safety_notice(1, 0, 1, false));
+        assert!(!should_dispatch_session_safety_notice(1, 1, 1, false));
+        assert!(should_dispatch_session_safety_notice(1, 1, 1, true));
+        assert!(should_dispatch_session_safety_notice(1, 1, 2, true));
+        assert!(!should_dispatch_session_safety_notice(1, 2, 2, true));
+        assert!(!should_dispatch_session_safety_notice(1, 2, 1, false));
+        assert!(!should_dispatch_session_safety_notice(1, 2, 1, true));
+    }
+
+    #[test]
+    fn session_safety_notice_dedup_lifecycle_across_connect_escalation_and_disconnect() {
+        use kuku_remote::server::{RemoteHostBackend, SessionSafetyNotice};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-safety-notice-dedup-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let backend = LocalAgentHostBackend::new(
+            "host-safety-test".into(),
+            "Safety Host".into(),
+            "android".into(),
+            dir.join("staging"),
+            None,
+        );
+
+        let warn_notice = SessionSafetyNotice {
+            level: "warning".into(),
+            code: "risk_warn".into(),
+            title: "安全提醒".into(),
+            body: "请确认对方身份".into(),
+            require_ack: false,
+            allow_dont_remind: false,
+            peer_key: String::new(),
+        };
+        let high_notice = SessionSafetyNotice {
+            level: "high".into(),
+            code: "cross_border_mobile_control".into(),
+            title: "高风险远控提醒".into(),
+            body: "检测到高风险跨区控制".into(),
+            require_ack: true,
+            allow_dont_remind: true,
+            peer_key: "u1:ctrl-1".into(),
+        };
+
+        // 1. Pre-connect RelayOpen delivers warning while active_controllers == 0:
+        //    dispatched and records rank = 1.
+        assert!(backend.check_and_record_session_safety_notice(&warn_notice));
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            1
+        );
+
+        // 2. 100ms later, KRP Hello completes -> on_controller_connected does NOT reset rank.
+        backend.on_controller_connected("sess-1", "Controller A", "windows", "1.2.3.4:443", true);
+        assert_eq!(backend.active_controller_count(), 1);
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            1
+        );
+
+        // 3. Background PunchHoleOffer repeats warning 30s / 5m later -> suppressed!
+        assert!(!backend.check_and_record_session_safety_notice(&warn_notice));
+
+        // 4. Severity escalates warning (1) -> high (2) -> dispatched and latches rank = 2.
+        assert!(backend.check_and_record_session_safety_notice(&high_notice));
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            2
+        );
+
+        // 5. Subsequent high (2, require_ack=true) or warning (1) repeats in same session -> suppressed!
+        assert!(!backend.check_and_record_session_safety_notice(&high_notice));
+        assert!(!backend.check_and_record_session_safety_notice(&warn_notice));
+
+        // 6. Second concurrent controller connects; first disconnects -> still 1 active, rank stays 2.
+        backend.on_controller_connected("sess-2", "Controller B", "macos", "1.2.3.5:443", true);
+        backend.on_controller_disconnected("sess-1");
+        assert_eq!(backend.active_controller_count(), 1);
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            2
+        );
+        assert!(!backend.check_and_record_session_safety_notice(&high_notice));
+
+        // 7. Last controller disconnects -> resets rank to 0 so the next separate session reminds again.
+        backend.on_controller_disconnected("sess-2");
+        assert_eq!(backend.active_controller_count(), 0);
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            0
+        );
+        assert!(backend.check_and_record_session_safety_notice(&high_notice));
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            2
+        );
+
+        // 8. Emergency disconnect also resets rank to 0.
+        backend.on_controller_connected("sess-3", "Controller C", "android", "1.2.3.6:443", true);
+        assert!(!backend.check_and_record_session_safety_notice(&high_notice));
+        backend.disconnect_active_controllers("user_disconnect");
+        assert_eq!(
+            backend.safety_notice_session_max_rank.load(Ordering::Acquire),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_security_json_backward_compat_defaults_and_wol_readiness_gates() {
+        let minimal: PersistedHostSecuritySettings = serde_json::from_str("{}").unwrap();
+        assert!(minimal.dynamic_token_enabled);
+        assert!(minimal.manual_approval_enabled);
+        assert!(!minimal.require_verify_for_same_account);
+        assert!(!minimal.allow_guest_power_control);
+        assert!(!minimal.mcp_allowed);
+        assert!(!minimal.allow_mic_uplink);
+        assert_eq!(minimal.host_totp_mode, kuku_proto::HostTotpMode::Off);
+        assert!(!minimal.require_totp_for_trusted);
+        assert!(!minimal.require_totp_even_with_piv);
+        assert!(!minimal.require_totp_for_same_account);
+        assert!(minimal.allow_host_hybrid_gfx);
+        assert!(minimal.sensitive_app_privacy_shield);
+        assert_eq!(
+            minimal.video_encoder_preference,
+            kuku_remote::win_enc::HostVideoEncoderPreference::default()
+        );
+
+        assert_eq!(
+            normalize_host_filesystem_scope("user_home", "windows"),
+            "user_home"
+        );
+        assert_eq!(
+            normalize_host_filesystem_scope("sandbox_shared", "macos"),
+            "sandbox_shared"
+        );
+        assert_eq!(
+            normalize_host_filesystem_scope("unknown_value", "android"),
+            "sandbox_shared"
+        );
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        assert_eq!(
+            normalize_host_filesystem_scope("", "linux"),
+            "full_filesystem"
+        );
+
+        let mut custom = PersistedHostSecuritySettings {
+            filesystem_scope: "user_home".to_owned(),
+            filesystem_scope_explicit: true,
+            allow_mic_uplink: true,
+            host_totp_mode: kuku_proto::HostTotpMode::PasswordAndTotp,
+            require_totp_for_trusted: true,
+            allow_host_hybrid_gfx: false,
+            video_encoder_preference: kuku_remote::win_enc::HostVideoEncoderPreference {
+                backend: kuku_remote::win_enc::HostVideoEncoderBackendPref::Nvenc,
+                adapter_key: Some("10de:2684:00000000#0".to_owned()),
+                fallback_on_failure: true,
+            },
+            wol_enabled: true,
+            wol_selected_macs: vec!["aa-bb-cc-dd-ee-01".to_owned()],
+            wol_broadcast_addrs: vec!["192.168.1.255".to_owned()],
+            wol_bios_confirmed: true,
+            wol_verified_at_ms: 1_700_000_000_000,
+            wol_verified_macs: vec!["AA:BB:CC:DD:EE:01".to_owned()],
+            wol_verified_os_ready: true,
+            ..PersistedHostSecuritySettings::default()
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: PersistedHostSecuritySettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.filesystem_scope, "user_home");
+        assert!(decoded.filesystem_scope_explicit);
+        assert!(decoded.allow_mic_uplink);
+        assert_eq!(decoded.host_totp_mode, kuku_proto::HostTotpMode::PasswordAndTotp);
+        assert!(decoded.require_totp_for_trusted);
+        assert!(!decoded.allow_host_hybrid_gfx);
+        assert_eq!(
+            decoded.video_encoder_preference.adapter_key.as_deref(),
+            Some("10de:2684:00000000#0")
+        );
+
+        let wol_ready = HostWolConfigState::from_persisted(&decoded);
+        assert_eq!(
+            wol_ready.registration_tuple(),
+            (
+                true,
+                vec!["AA:BB:CC:DD:EE:01".to_owned()],
+                vec!["192.168.1.255".to_owned()],
+            )
+        );
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            assert!(
+                wol_ready
+                    .is_ready_to_enable(&[], true)
+                    .unwrap_err()
+                    .contains("wol_macs_required")
+            );
+            assert!(
+                wol_ready
+                    .is_ready_to_enable(&["AA:BB:CC:DD:EE:99".to_owned()], true)
+                    .unwrap_err()
+                    .contains("wol_verification_required")
+            );
+            assert!(
+                wol_ready
+                    .is_ready_to_enable(&["AA:BB:CC:DD:EE:01".to_owned()], false)
+                    .unwrap_err()
+                    .contains("wol_bios_confirm_required")
+            );
+            assert!(
+                wol_ready
+                    .is_ready_to_enable(&["AA:BB:CC:DD:EE:01".to_owned()], true)
+                    .is_ok()
+            );
+        }
+
+        // Changing selected MACs without re-verifying must disarm WoL registration.
+        custom.wol_selected_macs = vec!["AA:BB:CC:DD:EE:02".to_owned()];
+        let wol_mismatch = HostWolConfigState::from_persisted(&custom);
+        assert!(!wol_mismatch.enabled);
+        assert_eq!(wol_mismatch.registration_tuple(), (false, Vec::new(), Vec::new()));
     }
 }

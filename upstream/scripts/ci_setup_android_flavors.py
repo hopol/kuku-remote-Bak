@@ -409,6 +409,7 @@ import android.content.res.Configuration
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.webkit.CookieManager
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -421,10 +422,17 @@ class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     appWebView = webView
+    runCatching {
+      CookieManager.getInstance().setAcceptCookie(true)
+      CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+    }
     KukuHardwareInputBridge.attachWebView(webView)
   }
 
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    if (KukuHardwareInputBridge.observeKeyEvent(event)) {
+      return true
+    }
     if (KukuHardwareInputBridge.onActivityKeyEvent(event)) {
       return true
     }
@@ -432,12 +440,16 @@ class MainActivity : TauriActivity() {
   }
 
   override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-    KukuHardwareInputBridge.observePointerMotion(ev)
+    if (KukuHardwareInputBridge.observePointerMotion(ev)) {
+      return true
+    }
     return super.dispatchTouchEvent(ev)
   }
 
   override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-    KukuHardwareInputBridge.observePointerMotion(ev)
+    if (KukuHardwareInputBridge.observePointerMotion(ev)) {
+      return true
+    }
     return super.dispatchGenericMotionEvent(ev)
   }
 
@@ -449,7 +461,7 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     KukuHardwareInputBridge.setActivityFocused(hasWindowFocus())
-    KukuWindowInsetsBridge.reapplyImmersiveIfNeeded(this)
+    KukuWindowInsetsBridge.onActivityResume(this)
   }
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -470,6 +482,9 @@ class MainActivity : TauriActivity() {
 
   override fun onPause() {
     KukuHardwareInputBridge.setActivityFocused(false)
+    if (!isInPictureInPictureMode) {
+      KukuWindowInsetsBridge.onActivityPause(this)
+    }
     super.onPause()
     if (isInPictureInPictureMode) {
       runCatching {

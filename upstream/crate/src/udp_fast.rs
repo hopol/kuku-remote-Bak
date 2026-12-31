@@ -931,13 +931,14 @@ impl PartialUdpFrame {
 
     fn collect_tail_or_retry_nacks(&mut self, retry_delay: Duration, now: Instant) -> Vec<u16> {
         let mut out = Vec::new();
+        let max_attempts = if self.chunks.len() >= 48 { 3u8 } else { 2u8 };
         for idx in 0..self.chunks.len() {
             if self.chunks[idx].is_some() {
                 continue;
             }
             let due = match self.nack_count[idx] {
                 0 => true,
-                1 => self.last_nack_at[idx]
+                n if n < max_attempts => self.last_nack_at[idx]
                     .is_some_and(|prev| now.saturating_duration_since(prev) >= retry_delay),
                 _ => false,
             };
@@ -1019,6 +1020,22 @@ fn ooo_recovery_grace_ms(eff_rtt_ms: u32) -> u64 {
     u64::from(eff_rtt_ms.saturating_mul(2).saturating_add(60)).clamp(220, 420)
 }
 
+/// Frame-size-aware OOO survival grace (`fb_94ee07d0`): a smoothly paced 2K/4K HEVC IDR
+/// (`48..=250+` fragments) over WAN/5G takes 150–300ms just to transmit plus 1–2 RTTs for
+/// selective NACK/RTX; tiny 1-fragment trailing P-frames must NEVER evict an in-flight large
+/// IDR at `220ms` before its tail retransmissions arrive!
+#[inline]
+pub fn ooo_recovery_grace_for_frame_ms(eff_rtt_ms: u32, frag_total: u16) -> u64 {
+    let base = ooo_recovery_grace_ms(eff_rtt_ms);
+    if frag_total >= 128 {
+        base.max(u64::from(eff_rtt_ms.saturating_mul(5).saturating_add(550)).clamp(750, 1_200))
+    } else if frag_total >= 48 {
+        base.max(u64::from(eff_rtt_ms.saturating_mul(4).saturating_add(380)).clamp(520, 900))
+    } else {
+        base
+    }
+}
+
 #[inline]
 fn tlp_retry_delay_ms(eff_rtt_ms: u32) -> u64 {
     u64::from(eff_rtt_ms.saturating_add(eff_rtt_ms / 4).saturating_add(12)).clamp(35, 180)
@@ -1027,6 +1044,20 @@ fn tlp_retry_delay_ms(eff_rtt_ms: u32) -> u64 {
 #[inline]
 fn tlp_max_age_ms(eff_rtt_ms: u32) -> u64 {
     u64::from(eff_rtt_ms.saturating_mul(4).saturating_add(80)).clamp(360, 600)
+}
+
+#[inline]
+pub fn tlp_max_age_for_frame_ms(eff_rtt_ms: u32, frag_total: u16) -> u64 {
+    tlp_max_age_ms(eff_rtt_ms).max(ooo_recovery_grace_for_frame_ms(eff_rtt_ms, frag_total))
+}
+
+#[inline]
+fn tlp_max_missing_for_frame(frag_total: u16) -> u16 {
+    if frag_total >= 128 {
+        (frag_total / 2).clamp(64, 160)
+    } else {
+        64
+    }
 }
 
 /// Client-side zero-HOL-blocking UDP video frame reassembler with 0ms block XOR parity recovery
@@ -1167,7 +1198,6 @@ impl UdpVideoReassembler {
         let eff_rtt = if rtt_ms == 0 { 28 } else { rtt_ms };
         let tlp_silence = Duration::from_millis(u64::from((eff_rtt / 2).clamp(10, 24)));
         let retry_delay = Duration::from_millis(tlp_retry_delay_ms(eff_rtt));
-        let max_age = Duration::from_millis(tlp_max_age_ms(eff_rtt));
         let mut out = Vec::new();
         let mut seqs: Vec<u32> = self.in_flight.keys().copied().collect();
         seqs.sort_unstable();
@@ -1175,8 +1205,10 @@ impl UdpVideoReassembler {
             let Some(entry) = self.in_flight.get_mut(&seq) else {
                 continue;
             };
+            let max_age = Duration::from_millis(tlp_max_age_for_frame_ms(eff_rtt, entry.frag_total));
+            let max_missing = tlp_max_missing_for_frame(entry.frag_total);
             if now.saturating_duration_since(entry.started_at) >= max_age
-                || entry.frag_total.saturating_sub(entry.received_count) > 64
+                || entry.frag_total.saturating_sub(entry.received_count) > max_missing
                 || now.saturating_duration_since(entry.last_pkt_at) < tlp_silence
             {
                 continue;
@@ -1212,7 +1244,18 @@ impl UdpVideoReassembler {
         let mut loss_detected = false;
         self.in_flight.retain(|&s, f| {
             let max_seq_gap = if f.frag_total >= 16 { 48 } else { 32 };
-            let expired = now.saturating_duration_since(f.started_at) >= Duration::from_millis(650)
+            // S20: Large 4K IDR frames (>= 64 fragments) take longer to retransmit & reassemble
+            // over SD-WAN/Wi-Fi than small P-frames; scale expiry dynamically up to 1400ms
+            // instead of hard-dropping at 650ms and triggering a 2.5s orphan-P-frame drought!
+            let max_age_ms: u64 = if f.frag_total >= 128 {
+                1_400
+            } else if f.frag_total >= 48 {
+                950
+            } else {
+                650
+            };
+            let expired = now.saturating_duration_since(f.started_at)
+                >= Duration::from_millis(max_age_ms)
                 || frame_seq.saturating_sub(s) >= max_seq_gap;
             if expired {
                 loss_detected = true;
@@ -1261,13 +1304,24 @@ impl UdpVideoReassembler {
         for part in finished.chunks.into_iter().flatten() {
             full.extend_from_slice(&part);
         }
-        let ooo_grace = Duration::from_millis(ooo_recovery_grace_ms(self.last_rtt_ms));
+        let rtt_for_grace = self.last_rtt_ms;
         self.in_flight.retain(|&s, f| {
             if s >= frame_seq {
-                now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
+                let max_age_ms = if f.frag_total >= 128 {
+                    1_400
+                } else if f.frag_total >= 48 {
+                    950
+                } else {
+                    650
+                };
+                now.saturating_duration_since(f.started_at) < Duration::from_millis(max_age_ms)
             } else {
-                // Keep young (RTT-scaled 220..=420ms) incomplete older frames alive so 1-RTT
-                // NACK/RTX + Parity FEC finish recovering out-of-order packets instead of PLI storms.
+                // Keep young incomplete older frames alive (scaled up for large 2K/4K IDRs) so
+                // 1-RTT NACK/RTX + Parity FEC finish recovering instead of triggering PLI storms.
+                let ooo_grace = Duration::from_millis(ooo_recovery_grace_for_frame_ms(
+                    rtt_for_grace,
+                    f.frag_total,
+                ));
                 let keep = now.saturating_duration_since(f.started_at) < ooo_grace;
                 if !keep {
                     loss_detected = true;
@@ -1326,11 +1380,22 @@ impl UdpVideoReassembler {
                 self.collect_older_frame_nacks(frame_seq, now, &mut nack_requests);
             }
             let mut expired_older_loss = false;
-            let ooo_grace = Duration::from_millis(ooo_recovery_grace_ms(self.last_rtt_ms));
+            let rtt_for_grace = self.last_rtt_ms;
             self.in_flight.retain(|&s, f| {
                 if s >= frame_seq {
-                    now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
+                    let max_age_ms = if f.frag_total >= 128 {
+                        1_400
+                    } else if f.frag_total >= 48 {
+                        950
+                    } else {
+                        650
+                    };
+                    now.saturating_duration_since(f.started_at) < Duration::from_millis(max_age_ms)
                 } else {
+                    let ooo_grace = Duration::from_millis(ooo_recovery_grace_for_frame_ms(
+                        rtt_for_grace,
+                        f.frag_total,
+                    ));
                     let keep = now.saturating_duration_since(f.started_at) < ooo_grace;
                     if !keep {
                         expired_older_loss = true;
@@ -1492,9 +1557,11 @@ impl UdpVideoReassembler {
     }
 }
 
-const RTX_FRAME_RING_CAP: usize = 32;
-const RTX_MAX_AGE: Duration = Duration::from_millis(650);
+const RTX_FRAME_RING_CAP: usize = 64;
+const RTX_MAX_AGE: Duration = Duration::from_millis(1_200);
+const RTX_PINNED_LARGE_FRAME_MIN_CHUNKS: u16 = 48;
 
+#[derive(Clone)]
 struct CachedSentVideoFrame {
     frame_seq: u32,
     frag_total: u16,
@@ -1502,11 +1569,13 @@ struct CachedSentVideoFrame {
     payload: Arc<[u8]>,
 }
 
-/// Zero-fragment-clone 32-frame sent ring + token-bucket RTX bandwidth cap (`rtx_cap_bps`) and
-/// 650ms late-packet rejection guard. Stores 1 `Arc<[u8]>` per frame instead of 80+ fragment `Vec`s,
-/// slicing out individual 1180-byte chunks lazily only when a NACK actually arrives!
+/// Zero-fragment-clone 64-frame sent ring + dedicated pinned large-IDR slot + token-bucket RTX
+/// bandwidth cap (`rtx_cap_bps`) and 1200ms late-packet rejection guard (`fb_94ee07d0`). Stores
+/// 1 `Arc<[u8]>` per frame instead of 80+ fragment `Vec`s, slicing out individual chunks lazily
+/// only when a NACK actually arrives!
 struct UdpRtxSentCache {
     ring: std::collections::VecDeque<CachedSentVideoFrame>,
+    last_large_frame: Option<CachedSentVideoFrame>,
     cap_bytes_per_sec: f64,
     tokens_bytes: f64,
     last_refill: Instant,
@@ -1518,6 +1587,7 @@ impl UdpRtxSentCache {
     fn new(now: Instant) -> Self {
         Self {
             ring: std::collections::VecDeque::with_capacity(RTX_FRAME_RING_CAP),
+            last_large_frame: None,
             cap_bytes_per_sec: 512.0 * 1024.0,
             tokens_bytes: 256.0 * 1024.0,
             last_refill: now,
@@ -1551,15 +1621,19 @@ impl UdpRtxSentCache {
         if total_chunks == 0 || total_chunks > effective_cap {
             return;
         }
-        if self.ring.len() >= RTX_FRAME_RING_CAP {
-            self.ring.pop_front();
-        }
-        self.ring.push_back(CachedSentVideoFrame {
+        let entry = CachedSentVideoFrame {
             frame_seq,
             frag_total: total_chunks as u16,
             sent_at: now,
             payload: encoded_frame,
-        });
+        };
+        if entry.frag_total >= RTX_PINNED_LARGE_FRAME_MIN_CHUNKS {
+            self.last_large_frame = Some(entry.clone());
+        }
+        if self.ring.len() >= RTX_FRAME_RING_CAP {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(entry);
     }
 
     fn fetch_for_rtx(&mut self, frame_seq: u32, frag_idx: u16, now: Instant) -> Option<Vec<u8>> {
@@ -1568,7 +1642,16 @@ impl UdpRtxSentCache {
         let max_burst = (self.cap_bytes_per_sec * 0.75).max(128.0 * 1024.0);
         self.tokens_bytes = (self.tokens_bytes + elapsed * self.cap_bytes_per_sec).min(max_burst);
 
-        let found = self.ring.iter().rev().find(|c| c.frame_seq == frame_seq)?;
+        let found = self
+            .ring
+            .iter()
+            .rev()
+            .find(|c| c.frame_seq == frame_seq)
+            .or_else(|| {
+                self.last_large_frame
+                    .as_ref()
+                    .filter(|c| c.frame_seq == frame_seq)
+            })?;
         if frag_idx >= found.frag_total {
             return None;
         }
@@ -1807,6 +1890,9 @@ impl HostUdpSessionSlot {
 
 static ACTIVE_HOST_UDP_MUX: std::sync::OnceLock<std::sync::RwLock<Option<Weak<HostUdpMux>>>> =
     std::sync::OnceLock::new();
+static ACTIVE_LOOPBACK_HOST_UDP_MUXES: std::sync::OnceLock<
+    std::sync::Mutex<Vec<Weak<HostUdpMux>>>,
+> = std::sync::OnceLock::new();
 
 /// Returns a strong handle to the currently active `HostUdpMux`, if bound.
 pub fn active_host_udp_mux() -> Option<Arc<HostUdpMux>> {
@@ -1955,6 +2041,88 @@ pub fn cached_host_wan_ipv4() -> Option<std::net::Ipv4Addr> {
             _ => None,
         }
     })
+}
+
+/// Non-blocking 0ms snapshot of the active `HostUdpMux`'s warm STUN WAN `udp://` endpoints
+/// when valid for the current local NIC fingerprint (`TTL < 45s`).
+pub fn active_host_cached_wan_udp_addrs_nonblocking() -> Vec<String> {
+    let Some(mux) = ACTIVE_HOST_UDP_MUX
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .and_then(|g| g.as_ref().and_then(Weak::upgrade))
+    else {
+        return Vec::new();
+    };
+    let Ok(guard) = mux.cached_wan_udp.lock() else {
+        return Vec::new();
+    };
+    let Some((list, ts, cached_nic_hash)) = guard.as_ref() else {
+        return Vec::new();
+    };
+    if list.is_empty()
+        || ts.elapsed() >= Duration::from_secs(45)
+        || *cached_nic_hash != crate::discovery::cached_or_compute_local_nic_hash()
+    {
+        return Vec::new();
+    }
+    list.clone()
+}
+
+/// Returns the local listening UDP port of the active `HostUdpMux` (or `0` when inactive).
+pub fn active_host_local_udp_port() -> u16 {
+    ACTIVE_HOST_UDP_MUX
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .and_then(|g| g.as_ref().and_then(Weak::upgrade))
+        .map_or(0, |m| m.local_port)
+}
+
+type HostUdpMuxByIdMap = std::sync::RwLock<HashMap<String, Weak<HostUdpMux>>>;
+static ACTIVE_HOST_UDP_MUX_BY_ID: std::sync::OnceLock<HostUdpMuxByIdMap> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn register_host_direct_udp_mux_for_host_id(
+    host_id: &str,
+    mux: &Arc<HostUdpMux>,
+) {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let lock = ACTIVE_HOST_UDP_MUX_BY_ID
+        .get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+    if let Ok(mut guard) = lock.write() {
+        guard.retain(|_, w| w.strong_count() > 0);
+        guard.insert(clean.to_owned(), Arc::downgrade(mux));
+    }
+}
+
+pub(crate) fn active_host_direct_udp_mux_for_host(host_id: &str) -> Option<Arc<HostUdpMux>> {
+    let clean = host_id.trim();
+    if !clean.is_empty()
+        && let Some(mux) = ACTIVE_HOST_UDP_MUX_BY_ID
+            .get()
+            .and_then(|lk| lk.read().ok())
+            .and_then(|g| g.get(clean).and_then(Weak::upgrade))
+    {
+        return Some(mux);
+    }
+    active_host_direct_udp_mux()
+}
+
+/// Returns the active direct `HostUdpMux` handle when a local KRP host server is running.
+pub(crate) fn active_host_direct_udp_mux() -> Option<Arc<HostUdpMux>> {
+    if let Some(mux) = ACTIVE_HOST_UDP_MUX
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .and_then(|g| g.as_ref().and_then(Weak::upgrade))
+    {
+        return Some(mux);
+    }
+    let lock = ACTIVE_LOOPBACK_HOST_UDP_MUXES.get()?;
+    let mut guard = lock.lock().ok()?;
+    guard.retain(|w| w.strong_count() > 0);
+    guard.iter().rev().find_map(Weak::upgrade)
 }
 
 /// Queries the Host's REAL listening `HostUdpMux` socket via multi-server RFC 5389 STUN,
@@ -2136,10 +2304,11 @@ static NEXT_CLIENT_STREAM_REG_ID: AtomicU64 = AtomicU64::new(1);
 pub struct HostUdpMux {
     socket: Arc<UdpSocket>,
     socket_v6: Option<Arc<UdpSocket>>,
+    relay_socket_override: std::sync::RwLock<Option<Arc<UdpSocket>>>,
+    relay_bind_ack_seen: std::sync::atomic::AtomicBool,
     actual_udp_sndbuf: usize,
     is_wildcard_listener: bool,
-    pinned_v4_if: Arc<Mutex<u32>>,
-    pinned_v6_if: Arc<Mutex<Option<u32>>>,
+    socket_mux: std::sync::OnceLock<Arc<crate::p2p::socket_mux::SocketMux>>,
     pub local_port: u16,
     pub relay_info: Option<(String, u16)>,
     relay_bind_target: Option<(SocketAddr, [u8; 16])>,
@@ -2183,6 +2352,13 @@ impl HostUdpSessionHandle {
         self.slot.mark_confirmed_rx();
     }
 
+    pub fn force_full_encryption_mode(&self) {
+        let _ = self
+            .slot
+            .cipher
+            .set_direct_cipher_mode(kuku_proto::DirectCipherMode::Full);
+    }
+
     /// Returns the currently authenticated peer `SocketAddr` if the session is active.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.slot.active_peer_addr()
@@ -2193,6 +2369,13 @@ impl HostUdpSessionHandle {
             return false;
         }
         self.slot.active_peer_addr().is_some()
+    }
+
+    /// S20: Clears `rx_confirmed` when the host demotes UDP video to TCP so the host NEVER
+    /// blindly resumes blasting UDP frames before the controller finishes its cooldown and
+    /// re-confirms readiness via `MtuBurstProbe`.
+    pub fn reset_rx_confirmed_on_demote(&self) {
+        self.slot.rx_confirmed.store(false, Ordering::Relaxed);
     }
 
     pub fn update_rtx_bitrate_bps(&self, target_bps: u32) {
@@ -2363,10 +2546,10 @@ impl HostUdpSessionHandle {
         let cur_bps_for_burst = self.slot.target_bps.load(Ordering::Relaxed);
         let fast_burst_cap = if lan_loss_active {
             8
-        } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 6 && !exceeds_sndbuf_half {
-            32
         } else if low_rtt_lan {
-            16
+            // Cap unpaced LAN micro-bursts to 12 datagrams (`~13 KiB`) so 90-shard 4K Frame-0 IDRs
+            // enter smooth micro-pacing instead of overflowing 32–64 packet campus switch buffers (`C3.3`).
+            crate::p2p::subtransport::LAN_MICROBURST_MAX_SHARDS
         } else if is_lan_peer && srtt_ms >= 25 {
             8
         } else if cur_bps_for_burst > 0 && cur_bps_for_burst <= 10_000_000 {
@@ -2672,7 +2855,7 @@ pub(crate) fn tune_udp_socket_buffers(sock: &std::net::UdpSocket) {
     let _ = tune_udp_socket_buffers_with_sndbuf(sock);
 }
 
-fn tune_udp_socket_buffers_with_sndbuf(sock: &std::net::UdpSocket) -> usize {
+pub(crate) fn tune_udp_socket_buffers_with_sndbuf(sock: &std::net::UdpSocket) -> usize {
     const DEFAULT_LINUX_UDP_SNDBUF_FLOOR: usize = 212_992;
     let sock_ref = socket2::SockRef::from(sock);
     crate::discovery::disable_windows_udp_connreset_raw(&sock_ref);
@@ -2698,6 +2881,10 @@ fn bind_companion_ipv6_udp_socket(local_port: u16) -> Option<Arc<UdpSocket>> {
     .ok()?;
     let _ = s6.set_only_v6(true);
     let _ = s6.set_reuse_address(true);
+    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+    {
+        let _ = s6.set_reuse_port(true);
+    }
     let v6_addr = SocketAddr::from(([0u16; 8], local_port));
     s6.bind(&v6_addr.into()).ok()?;
     let std_v6: std::net::UdpSocket = s6.into();
@@ -2707,6 +2894,7 @@ fn bind_companion_ipv6_udp_socket(local_port: u16) -> Option<Arc<UdpSocket>> {
     Some(Arc::new(tok_v6))
 }
 
+#[cfg(test)]
 fn select_wildcard_v4_bind_ifindex_with<FPub, FLan>(
     tun_active: bool,
     is_public: bool,
@@ -2727,6 +2915,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn select_wildcard_v4_bind_ifindex_for_session_with<FPub, FLan>(
     tun_active: bool,
     is_public: bool,
@@ -2744,6 +2933,7 @@ where
     select_wildcard_v4_bind_ifindex_with(tun_active, is_public, phys_egress_if, phys_lan_if)
 }
 
+#[cfg(test)]
 fn compute_desired_wildcard_v4_ifindex(
     dst_v4: std::net::Ipv4Addr,
     preferred_ifindex: Option<u32>,
@@ -2769,95 +2959,28 @@ fn compute_desired_wildcard_v4_ifindex(
     .unwrap_or(0)
 }
 
-fn route_wildcard_v4_socket_for_dest(
-    sock: &UdpSocket,
-    pinned_v4_if: &Mutex<u32>,
-    dst_v4: std::net::Ipv4Addr,
-    preferred_ifindex: Option<u32>,
-) {
-    let desired = compute_desired_wildcard_v4_ifindex(dst_v4, preferred_ifindex);
-    let mut g = pinned_v4_if
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if *g != desired {
-        let sref = socket2::SockRef::from(sock);
-        crate::discovery::bind_ipv4_socket_to_interface(&sref, (desired > 0).then_some(desired));
-        *g = desired;
-    }
-}
-
-/// Synchronously holds `pinned_v4_if` (`std::sync::Mutex<u32>`) across BOTH `setsockopt(IP_BOUND_IF)`
-/// and the non-blocking `sock.try_send_to(dgram, dst)` call (releasing the lock before any `.await`
-/// fallback on `WouldBlock`) so concurrent 18s STUN keepalives or hole-punch waves cannot flip
-/// `IP_BOUND_IF` between `setsockopt` and `try_send_to`.
-fn try_send_wildcard_v4_datagram(
-    sock: &UdpSocket,
-    is_wildcard_listener: bool,
-    pinned_v4_if: &Mutex<u32>,
-    dst: SocketAddr,
-    dgram: &[u8],
-    preferred_ifindex: Option<u32>,
-) -> std::io::Result<usize> {
-    if !is_wildcard_listener {
-        return sock.try_send_to(dgram, dst);
-    }
-    let std::net::IpAddr::V4(v4) = dst.ip() else {
-        return sock.try_send_to(dgram, dst);
+fn bind_reusable_host_udp_socket(
+    bind_ip: std::net::IpAddr,
+    preferred_port: u16,
+) -> Option<std::net::UdpSocket> {
+    let try_port = |port: u16| -> Option<std::net::UdpSocket> {
+        let domain = if bind_ip.is_ipv4() {
+            socket2::Domain::IPV4
+        } else {
+            socket2::Domain::IPV6
+        };
+        let s2 = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+            .ok()?;
+        let _ = s2.set_reuse_address(true);
+        #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+        if !bind_ip.is_loopback() {
+            let _ = s2.set_reuse_port(true);
+        }
+        let sa = SocketAddr::new(bind_ip, port);
+        s2.bind(&sa.into()).ok()?;
+        Some(s2.into())
     };
-    let desired = compute_desired_wildcard_v4_ifindex(v4, preferred_ifindex);
-    let mut g = pinned_v4_if
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if *g != desired {
-        let sref = socket2::SockRef::from(sock);
-        crate::discovery::bind_ipv4_socket_to_interface(&sref, (desired > 0).then_some(desired));
-        *g = desired;
-    }
-    sock.try_send_to(dgram, dst)
-}
-
-async fn send_wildcard_v4_datagram(
-    sock: &UdpSocket,
-    is_wildcard_listener: bool,
-    pinned_v4_if: &Mutex<u32>,
-    dst: SocketAddr,
-    dgram: &[u8],
-    preferred_ifindex: Option<u32>,
-) -> std::io::Result<usize> {
-    match try_send_wildcard_v4_datagram(
-        sock,
-        is_wildcard_listener,
-        pinned_v4_if,
-        dst,
-        dgram,
-        preferred_ifindex,
-    ) {
-        Ok(n) => Ok(n),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => sock.send_to(dgram, dst).await,
-        Err(e) => Err(e),
-    }
-}
-
-fn route_wildcard_v6_socket_for_dest(
-    sock: &UdpSocket,
-    pinned_v6_if: &Mutex<Option<u32>>,
-    dst_v6: std::net::Ipv6Addr,
-) {
-    let tun_active = crate::discovery::is_any_tun_adapter_active();
-    let allow_if_pin = !cfg!(target_os = "android") || !tun_active;
-    let desired = if allow_if_pin && crate::discovery::is_global_unicast_ipv6(dst_v6) {
-        crate::discovery::find_primary_physical_egress_v6_if_tun_active()
-            .and_then(|(_, idx)| idx)
-    } else {
-        None
-    };
-    if let Ok(mut g) = pinned_v6_if.lock()
-        && *g != desired
-    {
-        let sref = socket2::SockRef::from(sock);
-        crate::discovery::bind_ipv6_socket_to_interface(&sref, desired);
-        *g = desired;
-    }
+    try_port(preferred_port).or_else(|| (preferred_port != 0).then(|| try_port(0)).flatten())
 }
 
 fn is_valid_pinhole_burst_target(target: SocketAddr) -> bool {
@@ -2875,37 +2998,63 @@ fn is_valid_pinhole_burst_target(target: SocketAddr) -> bool {
 }
 
 impl HostUdpMux {
+    #[inline]
+    fn active_socket(&self) -> Arc<UdpSocket> {
+        if self.relay_bind_target.is_some()
+            && let Ok(g) = self.relay_socket_override.read()
+            && let Some(ref fb) = *g
+        {
+            return Arc::clone(fb);
+        }
+        Arc::clone(&self.socket)
+    }
+
     /// Returns `true` when this mux can send and receive IPv6 UDP datagrams.
     pub fn has_ipv6_socket(&self) -> bool {
         self.socket_v6.is_some() || self.socket.local_addr().is_ok_and(|a| a.is_ipv6())
     }
 
-    fn prepare_outbound_route(&self, dst: SocketAddr) {
-        self.prepare_outbound_route_with_pref(dst, None);
+    /// Returns the attached multi-NIC [`crate::p2p::socket_mux::SocketMux`], if active.
+    pub fn socket_mux(&self) -> Option<&Arc<crate::p2p::socket_mux::SocketMux>> {
+        self.socket_mux.get()
     }
 
-    fn prepare_outbound_route_with_pref(
+    /// Selects the per-NIC / permanent-IPv6 / unpinned-wildcard transmit socket for `dst` without
+    /// mutating `IP_BOUND_IF` or `IPV6_BOUND_IF` on shared listeners.
+    pub(crate) fn select_tx_socket_with_meta(
         &self,
         dst: SocketAddr,
         preferred_v4_ifindex: Option<u32>,
-    ) {
-        if !self.is_wildcard_listener {
-            return;
+    ) -> (u64, u32, Arc<UdpSocket>) {
+        if self.is_wildcard_listener
+            && let Some(smux) = self.socket_mux.get()
+        {
+            return smux.select_outbound_socket(dst, preferred_v4_ifindex);
         }
-        match dst.ip() {
-            std::net::IpAddr::V4(v4) => {
-                route_wildcard_v4_socket_for_dest(
-                    &self.socket,
-                    &self.pinned_v4_if,
-                    v4,
-                    preferred_v4_ifindex,
-                );
-            }
-            std::net::IpAddr::V6(v6) => {
-                if let Some(ref s6) = self.socket_v6 {
-                    route_wildcard_v6_socket_for_dest(s6, &self.pinned_v6_if, v6);
-                }
-            }
+        (0, 0, self.socket_for_peer(dst))
+    }
+
+    /// Selects the exact reply socket for `UDP_PKT_PROBE_ACK` and `UDP_PKT_VIDEO_RTX`, honoring
+    /// `birthday_peer_sockets` first so symmetric/5G NAT birthday-punched sessions reply from the
+    /// exact punched pinhole port instead of the main `17582` listener (`fb_94ee07d0`).
+    fn select_reply_socket(
+        &self,
+        peer: SocketAddr,
+        preferred_v4_ifindex: Option<u32>,
+        rx_sock: &Arc<UdpSocket>,
+    ) -> Arc<UdpSocket> {
+        if let Some(birthday_sock) = self
+            .birthday_peer_sockets
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&peer).cloned())
+        {
+            return birthday_sock;
+        }
+        if self.is_wildcard_listener {
+            self.select_tx_socket_with_meta(peer, preferred_v4_ifindex).2
+        } else {
+            Arc::clone(rx_sock)
         }
     }
 
@@ -2920,34 +3069,14 @@ impl HostUdpMux {
             .lock()
             .ok()
             .and_then(|g| g.get(&addr).cloned());
-        let res = if let Some(bs) = birthday_sock {
-            match bs.try_send_to(dgram, addr) {
-                Ok(n) => Ok(n),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    bs.send_to(dgram, addr).await
-                }
-                Err(e) => Err(e),
+        let sock = birthday_sock
+            .unwrap_or_else(|| self.select_tx_socket_with_meta(addr, preferred_v4_ifindex).2);
+        let res = match sock.try_send_to(dgram, addr) {
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                sock.send_to(dgram, addr).await
             }
-        } else if addr.is_ipv6() {
-            self.prepare_outbound_route_with_pref(addr, None);
-            let sock = self.socket_v6.as_ref().unwrap_or(&self.socket);
-            match sock.try_send_to(dgram, addr) {
-                Ok(n) => Ok(n),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    sock.send_to(dgram, addr).await
-                }
-                Err(e) => Err(e),
-            }
-        } else {
-            send_wildcard_v4_datagram(
-                &self.socket,
-                self.is_wildcard_listener,
-                &self.pinned_v4_if,
-                addr,
-                dgram,
-                preferred_v4_ifindex,
-            )
-            .await
+            Err(e) => Err(e),
         };
         if let Ok(n) = res
             && n > 0
@@ -2970,9 +3099,7 @@ impl HostUdpMux {
         Arc<Self>,
         tokio::sync::mpsc::Receiver<(crate::udp_stream::UdpReliableStream, SocketAddr)>,
     )> {
-        let std_sock = std::net::UdpSocket::bind((tcp_bind_ip, preferred_port))
-            .or_else(|_| std::net::UdpSocket::bind((tcp_bind_ip, 0)))
-            .ok()?;
+        let std_sock = bind_reusable_host_udp_socket(tcp_bind_ip, preferred_port)?;
         let actual_udp_sndbuf = tune_udp_socket_buffers_with_sndbuf(&std_sock);
         let local_port = std_sock.local_addr().ok()?.port();
         std_sock.set_nonblocking(true).ok()?;
@@ -2983,35 +3110,16 @@ impl HostUdpMux {
             None
         };
         let is_wildcard_listener = tcp_bind_ip.is_unspecified();
-        let pinned_v4_if = Arc::new(Mutex::new(0));
-        let pinned_v6_if = Arc::new(Mutex::new(None));
-        let route_hook: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>> = if is_wildcard_listener {
-            let s4_hook = Arc::clone(&sock);
-            let s6_hook = socket_v6.clone();
-            let p4_hook = Arc::clone(&pinned_v4_if);
-            let p6_hook = Arc::clone(&pinned_v6_if);
-            Some(Arc::new(move |dst: SocketAddr| match dst.ip() {
-                std::net::IpAddr::V4(v4) => {
-                    route_wildcard_v4_socket_for_dest(&s4_hook, &p4_hook, v4, None);
-                }
-                std::net::IpAddr::V6(v6) => {
-                    if let Some(ref s6) = s6_hook {
-                        route_wildcard_v6_socket_for_dest(s6, &p6_hook, v6);
-                    }
-                }
-            }))
-        } else {
-            None
-        };
         let (acceptor, accept_rx) =
-            crate::udp_stream::HostUdpStreamAcceptor::new_with_route_hook(route_hook);
+            crate::udp_stream::HostUdpStreamAcceptor::new_with_route_hook(None);
         let mux = Arc::new(Self {
             socket: sock,
             socket_v6,
+            relay_socket_override: std::sync::RwLock::new(None),
+            relay_bind_ack_seen: std::sync::atomic::AtomicBool::new(false),
             actual_udp_sndbuf,
             is_wildcard_listener,
-            pinned_v4_if,
-            pinned_v6_if,
+            socket_mux: std::sync::OnceLock::new(),
             local_port,
             relay_info: None,
             relay_bind_target: None,
@@ -3033,6 +3141,22 @@ impl HostUdpMux {
         if let Some(ref v6) = mux.socket_v6 {
             Self::spawn_rx_loop_on_socket(&mux, Arc::clone(v6));
         }
+        if is_wildcard_listener {
+            let weak_for_nic = Arc::downgrade(&mux);
+            let on_new_nic_sock: crate::p2p::socket_mux::OnNewMuxSocketFn =
+                Arc::new(move |nic_sock, stop_rx| {
+                    if let Some(live) = weak_for_nic.upgrade() {
+                        Self::spawn_rx_loop_on_socket_inner(&live, nic_sock, Some(stop_rx));
+                    }
+                });
+            let smux = crate::p2p::socket_mux::SocketMux::new_wildcard(
+                Arc::clone(&mux.socket),
+                mux.socket_v6.clone(),
+                local_port,
+                on_new_nic_sock,
+            );
+            let _ = mux.socket_mux.set(smux);
+        }
         if !tcp_bind_ip.is_loopback() {
             let lock = ACTIVE_HOST_UDP_MUX.get_or_init(|| std::sync::RwLock::new(None));
             if let Ok(mut g) = lock.write() {
@@ -3053,6 +3177,13 @@ impl HostUdpMux {
                         .await;
                 }
             });
+        } else {
+            let lock =
+                ACTIVE_LOOPBACK_HOST_UDP_MUXES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+            if let Ok(mut g) = lock.lock() {
+                g.retain(|w| w.strong_count() > 0);
+                g.push(Arc::downgrade(&mux));
+            }
         }
         Some((mux, accept_rx))
     }
@@ -3080,12 +3211,14 @@ impl HostUdpMux {
             return Vec::new();
         }
 
-        let mut extra_resolved: Option<SocketAddr> = None;
+        let mut extra_resolved: Option<(SocketAddr, crate::p2p::stun_nat::StunServerGroup)> = None;
         if let Some(ext) = extra_stun_server.map(str::trim).filter(|s| !s.is_empty()) {
-            extra_resolved = crate::preflight::resolve_extra_stun_server_addr(ext).await;
+            extra_resolved = crate::preflight::resolve_extra_stun_server_addr(ext)
+                .await
+                .map(|sa| (sa, crate::p2p::stun_nat::StunServerGroup::from_host_hint(ext)));
         }
-        let allow_loopback = extra_resolved.is_some_and(|sa| sa.ip().is_loopback());
-        let allow_private_intranet = extra_resolved.is_some_and(|sa| match sa.ip() {
+        let allow_loopback = extra_resolved.is_some_and(|(sa, _)| sa.ip().is_loopback());
+        let allow_private_intranet = extra_resolved.is_some_and(|(sa, _)| match sa.ip() {
             std::net::IpAddr::V4(v4) => !crate::portmap::is_routable_wan_ipv4(v4),
             std::net::IpAddr::V6(_) => false,
         });
@@ -3123,14 +3256,14 @@ impl HostUdpMux {
             return cached;
         }
 
-        let mut stun_targets: Vec<SocketAddr> = Vec::new();
+        let mut stun_targets: Vec<(SocketAddr, crate::p2p::stun_nat::StunServerGroup)> = Vec::new();
         if allow_loopback {
-            if let Some(ext_sa) = extra_resolved {
-                stun_targets.push(ext_sa);
+            if let Some(ext_pair) = extra_resolved {
+                stun_targets.push(ext_pair);
             }
         } else {
-            if let Some(ext_sa) = extra_resolved {
-                stun_targets.push(ext_sa);
+            if let Some(ext_pair) = extra_resolved {
+                stun_targets.push(ext_pair);
             }
             let mut candidate_hosts: Vec<String> = crate::preflight::registered_self_hosted_stun_servers();
             if prof.enable_stun_discovery {
@@ -3145,13 +3278,13 @@ impl HostUdpMux {
                     }
                 }
             }
-            for addr in crate::preflight::resolve_stun_server_addrs(&candidate_hosts)
+            for (addr, group) in crate::preflight::resolve_stun_server_targets_grouped(&candidate_hosts)
                 .await
                 .into_iter()
                 .take(6)
             {
-                if !stun_targets.iter().any(|a| a.ip() == addr.ip()) {
-                    stun_targets.push(addr);
+                if !stun_targets.iter().any(|(a, _)| a.ip() == addr.ip()) {
+                    stun_targets.push((addr, group));
                 }
             }
         }
@@ -3164,9 +3297,11 @@ impl HostUdpMux {
             return Vec::new();
         }
 
-        let mut sent_reqs: Vec<(usize, SocketAddr, [u8; 20])> = Vec::with_capacity(stun_targets.len());
+        let mut sent_reqs: Vec<(usize, SocketAddr, [u8; 20], crate::p2p::stun_nat::StunServerGroup)> =
+            Vec::with_capacity(stun_targets.len());
         let mut waiter_set = tokio::task::JoinSet::new();
-        for target in &stun_targets {
+        let mut primary_stun_sock_meta: Option<(u64, u32)> = None;
+        for (target, group) in &stun_targets {
             let txid: [u8; 12] = rand::random();
             let req = crate::preflight::build_stun_binding_request(&txid);
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -3176,24 +3311,14 @@ impl HostUdpMux {
                 }
                 w.push((txid, tx));
             }
-            let sent_ok = if target.is_ipv4() {
-                send_wildcard_v4_datagram(
-                    &self.socket,
-                    self.is_wildcard_listener,
-                    &self.pinned_v4_if,
-                    *target,
-                    &req,
-                    None,
-                )
-                .await
-                .is_ok()
-            } else {
-                self.prepare_outbound_route(*target);
-                self.socket.send_to(&req, *target).await.is_ok()
-            };
+            let (sock_id, nic_id, tx_sock) = self.select_tx_socket_with_meta(*target, None);
+            if primary_stun_sock_meta.is_none() {
+                primary_stun_sock_meta = Some((sock_id, nic_id));
+            }
+            let sent_ok = tx_sock.send_to(&req, *target).await.is_ok();
             if sent_ok {
                 let idx = sent_reqs.len();
-                sent_reqs.push((idx, *target, req));
+                sent_reqs.push((idx, *target, req, *group));
                 waiter_set.spawn(async move {
                     let mapped = rx.await.ok()?;
                     Some((idx, mapped))
@@ -3223,22 +3348,10 @@ impl HostUdpMux {
                 StunWaitStep::Timeout => break,
                 StunWaitStep::Retransmit => {
                     retransmitted = true;
-                    for (idx, addr, req) in &sent_reqs {
+                    for (idx, addr, req, _) in &sent_reqs {
                         if !observed.iter().any(|(i, _)| i == idx) {
-                            if addr.is_ipv4() {
-                                let _ = send_wildcard_v4_datagram(
-                                    &self.socket,
-                                    self.is_wildcard_listener,
-                                    &self.pinned_v4_if,
-                                    *addr,
-                                    req,
-                                    None,
-                                )
-                                .await;
-                            } else {
-                                self.prepare_outbound_route(*addr);
-                                let _ = self.socket.send_to(req, *addr).await;
-                            }
+                            let (_, _, tx_sock) = self.select_tx_socket_with_meta(*addr, None);
+                            let _ = tx_sock.send_to(req, *addr).await;
                         }
                     }
                 }
@@ -3287,18 +3400,48 @@ impl HostUdpMux {
             return Vec::new();
         }
         observed.sort_by_key(|(idx, _)| *idx);
-        let ordered: Vec<SocketAddr> = observed.iter().map(|(_, sa)| *sa).collect();
-
-        let local_ips: Vec<std::net::IpAddr> = crate::discovery::detect_local_lan_ips(0)
-            .into_iter()
-            .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+        let env_snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+        let local_ips = crate::p2p::stun_nat::collect_all_local_interface_ips();
+        let stun_samples: Vec<crate::p2p::stun_nat::StunSample> = observed
+            .iter()
+            .map(|&(idx, sa)| {
+                let group = sent_reqs
+                    .get(idx)
+                    .map(|r| r.3)
+                    .unwrap_or(crate::p2p::stun_nat::StunServerGroup::DomesticDirect);
+                crate::p2p::stun_nat::StunSample {
+                    send_idx: idx,
+                    group,
+                    mapped_addr: sa,
+                    via_tun_socket: false,
+                }
+            })
             .collect();
-        let (nat_behavior, stride) = crate::preflight::classify_nat_behavior_indexed(
-            &observed,
+        let keyed_rep = crate::p2p::stun_nat::classify_stun_observations_majority(
+            &stun_samples,
             self.local_port,
             &local_ips,
+            None,
+            env_snap.has_forward_proxy_tun,
         );
+        let ordered = if keyed_rep.verified_mapped_addrs.is_empty() {
+            observed.iter().map(|(_, sa)| *sa).collect::<Vec<_>>()
+        } else {
+            keyed_rep.verified_mapped_addrs.clone()
+        };
+        let (nat_behavior, stride) = (keyed_rep.behavior, keyed_rep.stride);
         if !bypass_public_cache {
+            if let Some((sock_id, nic_id)) = primary_stun_sock_meta {
+                crate::p2p::stun_nat::put_cached_keyed_nat_report(
+                    crate::p2p::stun_nat::StunSocketCacheKey {
+                        socket_id: sock_id,
+                        nic_id,
+                        is_ipv6: false,
+                        epoch: env_snap.epoch,
+                    },
+                    keyed_rep,
+                );
+            }
             if let Ok(mut g) = self.cached_nat_behavior.lock() {
                 *g = Some((nat_behavior, stride, Instant::now()));
             }
@@ -3426,22 +3569,7 @@ impl HostUdpMux {
         if !is_valid_pinhole_burst_target(target) {
             return;
         }
-        let sock = match target.ip() {
-            std::net::IpAddr::V6(_) => match self.socket_v6.as_ref() {
-                Some(s6) => Arc::clone(s6),
-                None if self.socket.local_addr().is_ok_and(|a| a.is_ipv6()) => {
-                    Arc::clone(&self.socket)
-                }
-                None => return,
-            },
-            std::net::IpAddr::V4(_) => {
-                if self.socket.local_addr().is_ok_and(|a| a.is_ipv4()) {
-                    Arc::clone(&self.socket)
-                } else {
-                    return;
-                }
-            }
-        };
+        let (_, _, sock) = self.select_tx_socket_with_meta(target, preferred_v4_ifindex);
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -3456,9 +3584,6 @@ impl HostUdpMux {
         } else {
             return;
         }
-        let is_wildcard = self.is_wildcard_listener;
-        let pinned_v4 = Arc::clone(&self.pinned_v4_if);
-        let pinned_v6 = Arc::clone(&self.pinned_v6_if);
         handle.spawn(async move {
             let base_nonce = rand::random::<u64>();
             let mut prev_ms = 0u64;
@@ -3473,25 +3598,7 @@ impl HostUdpMux {
                     0,
                 );
                 pkt[3] = 1;
-                match target.ip() {
-                    std::net::IpAddr::V6(v6) => {
-                        if is_wildcard {
-                            route_wildcard_v6_socket_for_dest(&sock, &pinned_v6, v6);
-                        }
-                        let _ = sock.send_to(&pkt, target).await;
-                    }
-                    std::net::IpAddr::V4(_) => {
-                        let _ = send_wildcard_v4_datagram(
-                            &sock,
-                            is_wildcard,
-                            &pinned_v4,
-                            target,
-                            &pkt,
-                            preferred_v4_ifindex,
-                        )
-                        .await;
-                    }
-                }
+                let _ = sock.send_to(&pkt, target).await;
             }
         });
     }
@@ -3518,6 +3625,17 @@ impl HostUdpMux {
         );
     }
 
+    /// Authorizes `punch_token` in this mux's `UDP_PKT_HOLE_PUNCH` echo registry even when the
+    /// controller has not yet discovered a public WAN address of its own.
+    pub fn authorize_punch_token(&self, punch_token: u64) {
+        if punch_token == 0 {
+            return;
+        }
+        if let Ok(mut reg) = self.punch_echo_registry.lock() {
+            reg.register_punch(punch_token, std::iter::empty(), Instant::now());
+        }
+    }
+
     pub fn punch_towards_peer_addrs_with_nat_hint(
         &self,
         peer_addrs: &[String],
@@ -3527,18 +3645,24 @@ impl HostUdpMux {
     ) {
         let targets =
             collect_host_udp_punch_targets_with_hint(peer_addrs, allow_loopback, Some(peer_hint));
+        if punch_token != 0
+            && let Ok(mut reg) = self.punch_echo_registry.lock()
+        {
+            reg.register_punch(punch_token, targets.iter().map(|sa| sa.ip()), Instant::now());
+        }
         if targets.is_empty() {
             return;
         }
-        if let Ok(mut reg) = self.punch_echo_registry.lock() {
-            reg.register_punch(punch_token, targets.iter().map(|sa| sa.ip()), Instant::now());
+        if punch_token == 0
+            && let Ok(mut reg) = self.punch_echo_registry.lock()
+        {
+            reg.register_punch(0, targets.iter().map(|sa| sa.ip()), Instant::now());
         }
-        let sock4 = Arc::clone(&self.socket);
-        let sock6 = self.socket_v6.clone();
-        let is_wildcard = self.is_wildcard_listener;
-        let pinned_v4 = Arc::clone(&self.pinned_v4_if);
-        let pinned_v6 = Arc::clone(&self.pinned_v6_if);
-        let targets_for_waves = targets.clone();
+        let targets_with_socks: Vec<(SocketAddr, Arc<UdpSocket>)> = targets
+            .iter()
+            .copied()
+            .map(|dst| (dst, self.select_tx_socket_with_meta(dst, None).2))
+            .collect();
         tokio::spawn(async move {
             const PUNCH_SCHEDULE_MS: [u64; 10] = [0, 30, 80, 160, 300, 500, 800, 1200, 1700, 2200];
             let base_nonce = rand::random::<u64>();
@@ -3553,28 +3677,8 @@ impl HostUdpMux {
                     base_nonce.wrapping_add(wave as u64),
                     punch_token,
                 );
-                for &dst in &targets_for_waves {
-                    match dst.ip() {
-                        std::net::IpAddr::V6(v6) => {
-                            if let Some(ref s6) = sock6 {
-                                if is_wildcard {
-                                    route_wildcard_v6_socket_for_dest(s6, &pinned_v6, v6);
-                                }
-                                let _ = s6.send_to(&pkt, dst).await;
-                            }
-                        }
-                        std::net::IpAddr::V4(_) => {
-                            let _ = send_wildcard_v4_datagram(
-                                &sock4,
-                                is_wildcard,
-                                &pinned_v4,
-                                dst,
-                                &pkt,
-                                None,
-                            )
-                            .await;
-                        }
-                    }
+                for (dst, tx_sock) in &targets_with_socks {
+                    let _ = tx_sock.send_to(&pkt, *dst).await;
                 }
             }
         });
@@ -3614,9 +3718,7 @@ impl HostUdpMux {
             let hint_sa = wan_v4_targets[0];
             let spray_ports =
                 crate::preflight::generate_birthday_probe_ports(Some(hint_sa.port()), BDAY_SPRAY_PORTS);
-            let spray_sock = Arc::clone(&self.socket);
-            let pinned_spray = Arc::clone(&self.pinned_v4_if);
-            let is_wc = self.is_wildcard_listener;
+            let (_, _, spray_sock) = self.select_tx_socket_with_meta(hint_sa, None);
             tokio::spawn(async move {
                 let _guard = flight_guard;
                 let std::net::IpAddr::V4(v4) = hint_sa.ip() else {
@@ -3641,15 +3743,7 @@ impl HostUdpMux {
                     );
                     for &p in &spray_ports[start..end] {
                         let dst = SocketAddr::new(std::net::IpAddr::V4(v4), p);
-                        let _ = send_wildcard_v4_datagram(
-                            &spray_sock,
-                            is_wc,
-                            &pinned_spray,
-                            dst,
-                            &pkt,
-                            None,
-                        )
-                        .await;
+                        let _ = spray_sock.send_to(&pkt, dst).await;
                     }
                 }
             });
@@ -3887,42 +3981,89 @@ impl HostUdpMux {
             }
         };
         let relay_addr = resolve_udp_endpoint_addr(relay_ws_url, relay_port)?;
-        let allow_if_pin =
-            !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
+        let tun_active = crate::discovery::is_any_tun_adapter_active();
+        let has_android_net = !crate::p2p::android_net::current_android_networks().is_empty();
+        let allow_phys_pin = !cfg!(target_os = "android") || has_android_net || !tun_active;
+        let allow_os_if_pin = !cfg!(target_os = "android") || !tun_active;
+        let mut used_physical_pin = false;
         let std_sock = if let std::net::IpAddr::V4(v4) = relay_addr.ip() {
-            let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
-                if allow_if_pin && crate::discovery::should_bypass_tun_for_v4(v4) {
-                    crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(v4)
-                } else {
-                    None
-                }
-            });
-            let built_phys = phys_cand.and_then(|(local_v4, if_idx)| {
-                let s2 = socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::DGRAM,
-                    Some(socket2::Protocol::UDP),
-                )
-                .ok()?;
-                let sref = socket2::SockRef::from(&s2);
-                if allow_if_pin {
-                    crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
-                }
-                let bind_sa = SocketAddr::from((local_v4, 0));
-                s2.bind(&bind_sa.into()).ok()?;
-                Some(std::net::UdpSocket::from(s2))
-            });
+            let prefer_wan_bypass = crate::discovery::should_bypass_tun_for_v4(v4);
+            let phys_cand = if allow_phys_pin {
+                crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
+                    if prefer_wan_bypass {
+                        crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(
+                            v4,
+                        )
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let built_phys = phys_cand
+                .and_then(|(local_v4, if_idx)| {
+                    let s2 = socket2::Socket::new(
+                        socket2::Domain::IPV4,
+                        socket2::Type::DGRAM,
+                        Some(socket2::Protocol::UDP),
+                    )
+                    .ok()?;
+                    let sref = socket2::SockRef::from(&s2);
+                    let android_net_bound =
+                        crate::p2p::android_net::bind_sockref_to_android_network(
+                            &sref,
+                            Some(std::net::IpAddr::V4(local_v4)),
+                            Some(relay_addr.ip()),
+                            prefer_wan_bypass,
+                        );
+                    if cfg!(target_os = "android") && tun_active && !android_net_bound {
+                        return None;
+                    }
+                    if allow_os_if_pin && !android_net_bound {
+                        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                    }
+                    let bind_sa = SocketAddr::from((local_v4, 0));
+                    s2.bind(&bind_sa.into()).ok()?;
+                    Some(std::net::UdpSocket::from(s2))
+                })
+                .or_else(|| {
+                    if !(cfg!(target_os = "android") && has_android_net) {
+                        return None;
+                    }
+                    let s2 = socket2::Socket::new(
+                        socket2::Domain::IPV4,
+                        socket2::Type::DGRAM,
+                        Some(socket2::Protocol::UDP),
+                    )
+                    .ok()?;
+                    let sref = socket2::SockRef::from(&s2);
+                    if !crate::p2p::android_net::bind_sockref_to_android_network(
+                        &sref,
+                        None,
+                        Some(relay_addr.ip()),
+                        prefer_wan_bypass,
+                    ) {
+                        return None;
+                    }
+                    let bind_any = SocketAddr::from(([0, 0, 0, 0], 0));
+                    s2.bind(&bind_any.into()).ok()?;
+                    Some(std::net::UdpSocket::from(s2))
+                });
             match built_phys {
-                Some(s) => s,
+                Some(s) => {
+                    used_physical_pin = true;
+                    s
+                }
                 None => std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).ok()?,
             }
         } else {
             let built_phys_v6 = match relay_addr.ip() {
                 std::net::IpAddr::V6(v6)
-                    if allow_if_pin && crate::discovery::is_global_unicast_ipv6(v6) =>
+                    if allow_phys_pin && crate::discovery::is_global_unicast_ipv6(v6) =>
                 {
-                    crate::discovery::find_primary_physical_egress_v6_if_tun_active().and_then(
-                        |(local_v6, if_idx)| {
+                    crate::discovery::find_primary_physical_egress_v6_if_tun_active()
+                        .and_then(|(local_v6, if_idx)| {
                             let s6 = socket2::Socket::new(
                                 socket2::Domain::IPV6,
                                 socket2::Type::DGRAM,
@@ -3930,17 +4071,54 @@ impl HostUdpMux {
                             )
                             .ok()?;
                             let sref = socket2::SockRef::from(&s6);
-                            crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+                            let android_net_bound =
+                                crate::p2p::android_net::bind_sockref_to_android_network(
+                                    &sref,
+                                    Some(std::net::IpAddr::V6(local_v6)),
+                                    Some(relay_addr.ip()),
+                                    true,
+                                );
+                            if cfg!(target_os = "android") && tun_active && !android_net_bound {
+                                return None;
+                            }
+                            if allow_os_if_pin && !android_net_bound {
+                                crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+                            }
                             let bind_sa = SocketAddr::from((local_v6, 0));
                             s6.bind(&bind_sa.into()).ok()?;
                             Some(std::net::UdpSocket::from(s6))
-                        },
-                    )
+                        })
+                        .or_else(|| {
+                            if !(cfg!(target_os = "android") && has_android_net) {
+                                return None;
+                            }
+                            let s6 = socket2::Socket::new(
+                                socket2::Domain::IPV6,
+                                socket2::Type::DGRAM,
+                                Some(socket2::Protocol::UDP),
+                            )
+                            .ok()?;
+                            let sref = socket2::SockRef::from(&s6);
+                            if !crate::p2p::android_net::bind_sockref_to_android_network(
+                                &sref,
+                                None,
+                                Some(relay_addr.ip()),
+                                true,
+                            ) {
+                                return None;
+                            }
+                            let bind_v6: SocketAddr = ([0u16; 8], 0).into();
+                            s6.bind(&bind_v6.into()).ok()?;
+                            Some(std::net::UdpSocket::from(s6))
+                        })
                 }
                 _ => None,
             };
             match built_phys_v6 {
-                Some(s) => s,
+                Some(s) => {
+                    used_physical_pin = true;
+                    s
+                }
                 None => {
                     let bind_v6: SocketAddr = ([0u16; 8], 0).into();
                     std::net::UdpSocket::bind(bind_v6).ok()?
@@ -3958,10 +4136,11 @@ impl HostUdpMux {
         let mux = Arc::new(Self {
             socket: Arc::new(sock),
             socket_v6: None,
+            relay_socket_override: std::sync::RwLock::new(None),
+            relay_bind_ack_seen: std::sync::atomic::AtomicBool::new(false),
             actual_udp_sndbuf,
             is_wildcard_listener: false,
-            pinned_v4_if: Arc::new(Mutex::new(0)),
-            pinned_v6_if: Arc::new(Mutex::new(None)),
+            socket_mux: std::sync::OnceLock::new(),
             local_port,
             relay_info: Some((relay_sid, relay_port)),
             relay_bind_target: Some((relay_addr, host_mac)),
@@ -3979,8 +4158,16 @@ impl HostUdpMux {
             cached_nat_behavior: Mutex::new(None),
             wan_probe_singleflight: tokio::sync::Mutex::new(()),
         });
+        let (pin_rx_stop_tx, pin_rx_stop_rx) = if used_physical_pin && tun_active {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         // Pre-bind `host_addr` on `kuku-relay` immediately (before `Hello` even arrives!) so the
         // controller's very first t=0ms `UDP_PKT_PROBE` is routed with zero race drop!
+        // When physical egress pinning under an active TUN fails to receive `UDP_PKT_RELAY_BIND_ACK`
+        // within 450ms, cleanly fall back to an unpinned OS/TUN default-route UDP socket.
         let prebind_sock = Arc::clone(&mux.socket);
         let weak_mux = Arc::downgrade(&mux);
         tokio::spawn(async move {
@@ -3989,7 +4176,53 @@ impl HostUdpMux {
                 if delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
-                if weak_mux.upgrade().is_none() {
+                let Some(live_mux) = weak_mux.upgrade() else {
+                    return;
+                };
+                if delay_ms >= 450
+                    && should_fallback_host_relay_udp_to_os_route(
+                        used_physical_pin,
+                        tun_active,
+                        live_mux.relay_bind_ack_seen.load(Ordering::Acquire),
+                    )
+                    && let Some(fb_sock) = bind_unpinned_relay_udp_socket(relay_addr)
+                {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "net.udp",
+                        &format!(
+                            "host relay UDP physical-pinned bind received no BIND_ACK after 450ms for {relay_addr} (tun={tun_active}); falling back to unpinned OS/TUN route"
+                        ),
+                    );
+                    live_mux.activate_relay_os_fallback_socket(
+                        Arc::clone(&fb_sock),
+                        pin_rx_stop_tx.as_ref(),
+                    );
+                    for fb_delay_ms in [0u64, 75, 200] {
+                        if fb_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(fb_delay_ms)).await;
+                        }
+                        let Some(cur_mux) = weak_mux.upgrade() else {
+                            return;
+                        };
+                        let pkt = build_relay_bind_datagram(true, prebind_sid, seq, &host_mac);
+                        seq = seq.wrapping_add(1);
+                        let _ = fb_sock.send_to(&pkt, relay_addr).await;
+                        let session_sids: Vec<u64> = cur_mux
+                            .sessions
+                            .lock()
+                            .ok()
+                            .map(|m| m.keys().copied().collect())
+                            .unwrap_or_default();
+                        for sess_sid in session_sids {
+                            let spkt = build_relay_bind_datagram(true, sess_sid, seq, &host_mac);
+                            seq = seq.wrapping_add(1);
+                            let _ = fb_sock.send_to(&spkt, relay_addr).await;
+                        }
+                        if cur_mux.relay_bind_ack_seen.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
                     return;
                 }
                 let pkt = build_relay_bind_datagram(true, prebind_sid, seq, &host_mac);
@@ -3997,17 +4230,36 @@ impl HostUdpMux {
                 let _ = prebind_sock.send_to(&pkt, relay_addr).await;
             }
         });
-        Self::spawn_rx_loop_on_socket(&mux, Arc::clone(&mux.socket));
+        Self::spawn_rx_loop_on_socket_inner(&mux, Arc::clone(&mux.socket), pin_rx_stop_rx);
         Some(mux)
     }
 
+    fn activate_relay_os_fallback_socket(
+        self: &Arc<Self>,
+        fb_sock: Arc<UdpSocket>,
+        pin_rx_stop_tx: Option<&tokio::sync::watch::Sender<bool>>,
+    ) {
+        if let Ok(mut g) = self.relay_socket_override.write() {
+            *g = Some(Arc::clone(&fb_sock));
+        }
+        if let Some(tx) = pin_rx_stop_tx {
+            let _ = tx.send(true);
+        }
+        Self::spawn_rx_loop_on_socket(self, fb_sock);
+    }
+
     pub fn socket_for_peer(&self, peer: SocketAddr) -> Arc<UdpSocket> {
+        if self.is_wildcard_listener
+            && let Some(smux) = self.socket_mux.get()
+        {
+            return smux.select_outbound_socket(peer, None).2;
+        }
         if peer.is_ipv6()
             && let Some(ref v6) = self.socket_v6
         {
             return Arc::clone(v6);
         }
-        Arc::clone(&self.socket)
+        self.active_socket()
     }
 
     pub fn register_outbound_punch_waiter(
@@ -4094,29 +4346,40 @@ impl HostUdpMux {
     }
 
     pub async fn send_raw_to(&self, dst: SocketAddr, pkt: &[u8]) -> std::io::Result<usize> {
-        if dst.is_ipv4() {
-            send_wildcard_v4_datagram(
-                &self.socket,
-                self.is_wildcard_listener,
-                &self.pinned_v4_if,
-                dst,
-                pkt,
-                None,
-            )
-            .await
-        } else {
-            let sock = self.socket_for_peer(dst);
-            self.prepare_outbound_route(dst);
-            sock.send_to(pkt, dst).await
-        }
+        let (_, _, sock) = self.select_tx_socket_with_meta(dst, None);
+        sock.send_to(pkt, dst).await
     }
 
     fn spawn_rx_loop_on_socket(mux: &Arc<Self>, rx_sock: Arc<UdpSocket>) {
+        Self::spawn_rx_loop_on_socket_inner(mux, rx_sock, None);
+    }
+
+    fn spawn_rx_loop_on_socket_inner(
+        mux: &Arc<Self>,
+        rx_sock: Arc<UdpSocket>,
+        mut stop_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) {
         let mux_rx = Arc::clone(mux);
-        tokio::spawn(async move {
+        crate::p2p::socket_mux::spawn_on_udp_mux_runtime(async move {
             let mut buf = vec![0u8; 2048];
             loop {
-                let (mut n, mut peer) = match rx_sock.recv_from(&mut buf).await {
+                let recv_res = if let Some(ref mut rx) = stop_rx {
+                    tokio::select! {
+                        changed = rx.changed() => {
+                            if *rx.borrow_and_update() {
+                                return;
+                            }
+                            if changed.is_err() {
+                                stop_rx = None;
+                            }
+                            continue;
+                        }
+                        r = rx_sock.recv_from(&mut buf) => r,
+                    }
+                } else {
+                    rx_sock.recv_from(&mut buf).await
+                };
+                let (mut n, mut peer) = match recv_res {
                     Ok(pair) => pair,
                     Err(e)
                         if e.kind() == std::io::ErrorKind::ConnectionReset
@@ -4190,19 +4453,7 @@ impl HostUdpMux {
                                         );
                                     // Mark echoed probe as H2C so two hosts never echo-ping-pong.
                                     echo[3] = 1;
-                                    if peer.is_ipv4() {
-                                        let _ = try_send_wildcard_v4_datagram(
-                                            &rx_sock,
-                                            mux_rx.is_wildcard_listener,
-                                            &mux_rx.pinned_v4_if,
-                                            peer,
-                                            &echo,
-                                            None,
-                                        );
-                                    } else {
-                                        mux_rx.prepare_outbound_route(peer);
-                                        let _ = rx_sock.try_send_to(&echo, peer);
-                                    }
+                                    let _ = rx_sock.try_send_to(&echo, peer);
                                 }
                             }
                         }
@@ -4235,7 +4486,6 @@ impl HostUdpMux {
                         if pkt[3] != 1
                             && let Some(ref acc) = mux_rx.stream_acceptor
                         {
-                            mux_rx.prepare_outbound_route(peer);
                             acc.handle_datagram(pkt, peer, &rx_sock);
                         }
                         continue;
@@ -4253,6 +4503,7 @@ impl HostUdpMux {
                         && pkt[0..2] == KRP_UDP_MAGIC
                         && pkt[2] == UDP_PKT_RELAY_BIND_ACK
                     {
+                        mux_rx.relay_bind_ack_seen.store(true, Ordering::Release);
                         continue;
                     }
                     mux_rx
@@ -4269,7 +4520,7 @@ impl HostUdpMux {
         n: usize,
         peer: SocketAddr,
         rx_sock: &Arc<UdpSocket>,
-        use_route_hook: bool,
+        _use_route_hook: bool,
     ) {
         let Some(sid) = peek_datagram_session_id(pkt) else {
             return;
@@ -4289,6 +4540,9 @@ impl HostUdpMux {
         };
         if let Some(ref m) = self.relay_meter {
             m.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        if self.relay_bind_target.is_some() {
+            self.relay_bind_ack_seen.store(true, Ordering::Release);
         }
         let had_recent_confirmed_flow = slot.has_recent_confirmed_rx(Duration::from_millis(5000));
         let had_recent_video_tx = slot.has_recent_video_tx(Duration::from_millis(5000));
@@ -4324,23 +4578,10 @@ impl HostUdpMux {
                     .cipher
                     .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, ack_plain)
                 {
-                    if use_route_hook && peer.is_ipv4() {
-                        let _ = send_wildcard_v4_datagram(
-                            rx_sock,
-                            self.is_wildcard_listener,
-                            &self.pinned_v4_if,
-                            peer,
-                            &ack,
-                            slot.preferred_v4_ifindex(),
-                        )
-                        .await;
-                    } else {
-                        if use_route_hook {
-                            self.prepare_outbound_route(peer);
-                        }
-                        if rx_sock.try_send_to(&ack, peer).is_err() {
-                            let _ = rx_sock.send_to(&ack, peer).await;
-                        }
+                    let reply_sock =
+                        self.select_reply_socket(peer, slot.preferred_v4_ifindex(), rx_sock);
+                    if reply_sock.try_send_to(&ack, peer).is_err() {
+                        let _ = reply_sock.send_to(&ack, peer).await;
                     }
                 }
             }
@@ -4370,27 +4611,11 @@ impl HostUdpMux {
                                 }
                         }
                     }
-                    let pref_v4_if = slot.preferred_v4_ifindex();
-                    if use_route_hook && peer.is_ipv4() {
-                        for dgram in rtx_pkts {
-                            let _ = send_wildcard_v4_datagram(
-                                rx_sock,
-                                self.is_wildcard_listener,
-                                &self.pinned_v4_if,
-                                peer,
-                                &dgram,
-                                pref_v4_if,
-                            )
-                            .await;
-                        }
-                    } else {
-                        if use_route_hook && !rtx_pkts.is_empty() {
-                            self.prepare_outbound_route(peer);
-                        }
-                        for dgram in rtx_pkts {
-                            if rx_sock.try_send_to(&dgram, peer).is_err() {
-                                let _ = rx_sock.send_to(&dgram, peer).await;
-                            }
+                    let reply_sock =
+                        self.select_reply_socket(peer, slot.preferred_v4_ifindex(), rx_sock);
+                    for dgram in rtx_pkts {
+                        if reply_sock.try_send_to(&dgram, peer).is_err() {
+                            let _ = reply_sock.send_to(&dgram, peer).await;
                         }
                     }
                 }
@@ -4442,7 +4667,7 @@ impl HostUdpMux {
             map.insert(sid, Arc::clone(&slot));
         }
         if let Some((relay_addr, host_mac)) = self.relay_bind_target {
-            let sock = Arc::clone(&self.socket);
+            let weak_mux: Weak<HostUdpMux> = Arc::downgrade(self);
             let weak_slot: Weak<HostUdpSessionSlot> = Arc::downgrade(&slot);
             tokio::spawn(async move {
                 let mut seq = 1u64;
@@ -4450,9 +4675,12 @@ impl HostUdpMux {
                     if fast_delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(fast_delay_ms)).await;
                     }
-                    if weak_slot.upgrade().is_none() {
+                    let (Some(_live_slot), Some(live_mux)) =
+                        (weak_slot.upgrade(), weak_mux.upgrade())
+                    else {
                         return;
-                    }
+                    };
+                    let sock = live_mux.active_socket();
                     let pkt = build_relay_bind_datagram(true, sid, seq, &host_mac);
                     seq = seq.wrapping_add(1);
                     let _ = sock.send_to(&pkt, relay_addr).await;
@@ -4469,9 +4697,12 @@ impl HostUdpMux {
                         Duration::from_millis(650)
                     })
                     .await;
-                    if weak_slot.upgrade().is_none() {
+                    let (Some(_live_slot), Some(live_mux)) =
+                        (weak_slot.upgrade(), weak_mux.upgrade())
+                    else {
                         break;
-                    }
+                    };
+                    let sock = live_mux.active_socket();
                     let pkt = build_relay_bind_datagram(true, sid, seq, &host_mac);
                     seq = seq.wrapping_add(1);
                     let _ = sock.send_to(&pkt, relay_addr).await;
@@ -4486,6 +4717,27 @@ impl HostUdpMux {
             rx,
         ))
     }
+}
+
+#[inline]
+fn should_fallback_host_relay_udp_to_os_route(
+    used_physical_pin: bool,
+    tun_active: bool,
+    bind_ack_seen: bool,
+) -> bool {
+    used_physical_pin && tun_active && !bind_ack_seen
+}
+
+fn bind_unpinned_relay_udp_socket(relay_addr: SocketAddr) -> Option<Arc<UdpSocket>> {
+    let bind_sa: SocketAddr = if relay_addr.is_ipv4() {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        ([0u16; 8], 0).into()
+    };
+    let std_sock = std::net::UdpSocket::bind(bind_sa).ok()?;
+    tune_udp_socket_buffers(&std_sock);
+    std_sock.set_nonblocking(true).ok()?;
+    UdpSocket::from_std(std_sock).ok().map(Arc::new)
 }
 
 #[cfg(test)]
@@ -4856,7 +5108,7 @@ mod tests {
         assert!(final_out.rtx_recovered);
         assert_eq!(final_out.completed_frame.unwrap(), orig_frame);
 
-        // WAN RTT NACK (150ms <= 650ms) succeeds, whereas stale NACK (> 650ms) is rejected!
+        // WAN RTT NACK (150ms <= 1200ms) succeeds, whereas stale NACK (> 1200ms) is rejected!
         assert!(
             rtx_cache
                 .fetch_for_rtx(12, 0, now + Duration::from_millis(150))
@@ -4864,7 +5116,7 @@ mod tests {
         );
         assert!(
             rtx_cache
-                .fetch_for_rtx(12, 2, now + Duration::from_millis(700))
+                .fetch_for_rtx(12, 2, now + Duration::from_millis(1_250))
                 .is_none()
         );
         assert_eq!(rtx_cache.late_rejected_count, 1);
@@ -6345,5 +6597,265 @@ mod tests {
             .expect("decrypt audio datagram");
         assert_eq!(kind, UDP_PKT_AUDIO_FRAME);
         assert_eq!(plain, b"opus-test-frame");
+    }
+
+    #[tokio::test]
+    async fn host_relay_udp_os_fallback_predicate_and_socket_swap_receives_bind_ack() {
+        assert!(should_fallback_host_relay_udp_to_os_route(true, true, false));
+        assert!(!should_fallback_host_relay_udp_to_os_route(true, true, true));
+        assert!(!should_fallback_host_relay_udp_to_os_route(false, true, false));
+        assert!(!should_fallback_host_relay_udp_to_os_route(true, false, false));
+
+        // Spin up a local loopback mock relay UDP endpoint.
+        let mock_relay = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock relay udp");
+        let relay_addr = mock_relay.local_addr().unwrap();
+        let ws_url = format!("ws://{relay_addr}/v1/relay/test-sid?token=secret-tok");
+        let mux = HostUdpMux::connect_relay_outbound_with_caps(&ws_url, None)
+            .expect("connect_relay_outbound_with_caps");
+
+        let orig_port = mux.active_socket().local_addr().unwrap().port();
+        let fb_sock =
+            bind_unpinned_relay_udp_socket(relay_addr).expect("bind unpinned fallback socket");
+        let fb_port = fb_sock.local_addr().unwrap().port();
+        assert_ne!(orig_port, fb_port);
+
+        let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
+        mux.activate_relay_os_fallback_socket(Arc::clone(&fb_sock), Some(&stop_tx));
+        assert_eq!(mux.active_socket().local_addr().unwrap().port(), fb_port);
+        assert!(*stop_tx.borrow(), "fallback must signal old pinned rx loop to stop");
+
+        // Send a BIND_ACK from the mock relay to the fallback socket and verify mux records it.
+        mux.relay_bind_ack_seen.store(false, Ordering::Release);
+        let mut ack = [0u8; 20];
+        ack[0..2].copy_from_slice(&KRP_UDP_MAGIC);
+        ack[2] = UDP_PKT_RELAY_BIND_ACK;
+        mock_relay
+            .send_to(&ack, SocketAddr::from(([127, 0, 0, 1], fb_port)))
+            .await
+            .expect("send mock BIND_ACK");
+        tokio::time::timeout(Duration::from_millis(400), async {
+            while !mux.relay_bind_ack_seen.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mux must observe UDP_PKT_RELAY_BIND_ACK on fallback OS/TUN socket");
+    }
+
+    #[test]
+    fn tc_045_oversized_4k_idr_exceeding_max_frags_falls_back_single_frame_without_tripping_udp_session() {
+        // S20 / fb_5fba357f & fb_22ceb923: Verify oversized 3.3 MiB / 3461-frag 4K IDR exceeds
+        // both legacy (1200) and modern (2800) frag caps (signaling single-frame TCP fallback),
+        // while a large 160-frag IDR gets the extended 1400ms reassembly eviction window (not 650ms).
+        let oversized_bytes = 3_321_972usize;
+        let frags_at_960 = oversized_bytes.div_ceil(960);
+        assert!(frags_at_960 > 2800, "3.3 MiB IDR exceeds 2800 frag cap ({frags_at_960})");
+
+        let mut reasm = UdpVideoReassembler::default();
+        let t0 = Instant::now();
+        // Build a synthetic 160-fragment IDR (`frag_idx = 0`, `frag_total = 160`, `frame_seq = 10`).
+        let mut pkt = vec![0u8; 8 + 64];
+        pkt[0..4].copy_from_slice(&10u32.to_le_bytes());
+        pkt[4..6].copy_from_slice(&0u16.to_le_bytes());
+        pkt[6..8].copy_from_slice(&160u16.to_le_bytes());
+        let _ = reasm.push_fragment(&pkt, t0);
+        // At t + 900ms (past the old 650ms hard cutoff), a 160-frag IDR must STILL be retained!
+        let loss_at_900 = reasm.evict_stale(11, t0 + Duration::from_millis(900));
+        assert!(
+            !loss_at_900,
+            "large 160-frag 4K IDR must NOT be evicted at 900ms (extended 1400ms window)"
+        );
+        // At t + 1450ms, stale IDR is cleanly evicted.
+        let loss_at_1450 = reasm.evict_stale(11, t0 + Duration::from_millis(1450));
+        assert!(loss_at_1450);
+    }
+
+    #[test]
+    fn fb_94ee07d0_large_idr_survives_trailing_pframes_past_220ms_and_completes_via_rtx() {
+        // Reproduces fb_94ee07d0 (0.1.9.052 public WAN 5G P2P, RTT=30ms, 2560x1440 HEVC):
+        // Previously, a tiny 1-fragment trailing P-frame arriving at t+240ms evicted the in-flight
+        // 160-fragment IDR because `ooo_recovery_grace_ms(30)` was hardcoded to 220ms regardless
+        // of frame size, causing `no_prog=87`, `orphan=2657`, and `acked_seq=0` for 22 seconds!
+        assert_eq!(ooo_recovery_grace_for_frame_ms(30, 4), 220);
+        assert!(ooo_recovery_grace_for_frame_ms(30, 64) >= 520);
+        assert!(ooo_recovery_grace_for_frame_ms(30, 160) >= 750);
+        assert!(tlp_max_age_for_frame_ms(30, 160) >= 750);
+
+        let mut reasm = UdpVideoReassembler::default();
+        let t0 = Instant::now();
+        let _ = reasm.poll_tail_loss_nacks(t0, 30);
+
+        // Feed 158 of 160 fragments of IDR `seq = 100` (fragments 40 & 159 dropped in transit).
+        let frag_total = 160u16;
+        for idx in 0..frag_total {
+            if idx == 40 || idx == 159 {
+                continue;
+            }
+            let mut pkt = vec![0u8; 8 + 16];
+            pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
+            pkt[4..6].copy_from_slice(&idx.to_le_bytes());
+            pkt[6..8].copy_from_slice(&frag_total.to_le_bytes());
+            pkt[8] = (idx & 0xFF) as u8;
+            let arrival = t0 + Duration::from_millis(u64::from(idx));
+            let out = reasm.push_datagram(UDP_PKT_VIDEO_FRAG, &pkt, arrival);
+            assert!(out.completed_frame.is_none());
+        }
+
+        // At t+240ms, t+270ms, t+300ms (all > old 220ms OOO grace!), 3 single-fragment P-frames
+        // arrive and complete. The large 160-fragment IDR MUST survive untouched!
+        for (i, pseq) in [101u32, 102, 103].into_iter().enumerate() {
+            let mut p = vec![0u8; 8 + 20];
+            p[0..4].copy_from_slice(&pseq.to_le_bytes());
+            p[4..6].copy_from_slice(&0u16.to_le_bytes());
+            p[6..8].copy_from_slice(&1u16.to_le_bytes());
+            let out = reasm.push_datagram(
+                UDP_PKT_VIDEO_FRAG,
+                &p,
+                t0 + Duration::from_millis(240 + (i as u64) * 30),
+            );
+            assert!(out.completed_frame.is_some());
+            assert!(
+                !out.loss_detected,
+                "trailing 1-frag P-frame #{pseq} must NOT evict in-flight 160-frag IDR at {}ms",
+                240 + i * 30
+            );
+        }
+
+        // At t+380ms, TLP scanner must still emit NACKs for the missing IDR fragments (not expired at 360ms).
+        let tlp = reasm.poll_tail_loss_nacks(t0 + Duration::from_millis(380), 30);
+        assert!(
+            tlp.iter().any(|(seq, miss)| *seq == 100 && miss.contains(&159)),
+            "TLP must keep recovering large 160-frag IDR past 360ms: {tlp:?}"
+        );
+
+        // At t+410ms, the two RTX fragments arrive and the full IDR completes cleanly!
+        for (idx, expect_done) in [(40u16, false), (159u16, true)] {
+            let mut rtx = vec![0u8; 8 + 16];
+            rtx[0..4].copy_from_slice(&100u32.to_le_bytes());
+            rtx[4..6].copy_from_slice(&idx.to_le_bytes());
+            rtx[6..8].copy_from_slice(&frag_total.to_le_bytes());
+            rtx[8] = (idx & 0xFF) as u8;
+            let out = reasm.push_datagram(
+                UDP_PKT_VIDEO_RTX,
+                &rtx,
+                t0 + Duration::from_millis(410),
+            );
+            assert_eq!(out.completed_frame.is_some(), expect_done);
+            if expect_done {
+                assert!(out.rtx_recovered);
+                assert_eq!(out.completed_frame.unwrap().len(), 160 * 16);
+            }
+        }
+    }
+
+    #[test]
+    fn rtx_cache_pins_large_idr_across_64_p_frames_up_to_1200ms() {
+        // Regression for fb_94ee07d0: at 60fps on WAN/5G, 64+ small trailing P-frames arrive
+        // within ~1s while the client is still NACK-recovering a 160-frag 2K IDR; the host
+        // RTX cache must keep the large IDR pinned up to RTX_MAX_AGE (1200ms) and reject past it.
+        let t0 = Instant::now();
+        let mut cache = UdpRtxSentCache::new(t0);
+        let idr = vec![0x5Au8; 160 * MAX_UDP_VIDEO_CHUNK];
+        cache.record_sent_frame(100, Arc::from(idr.as_slice()), t0);
+
+        for seq in 101..=180u32 {
+            let p_frame = vec![0x11u8; MAX_UDP_VIDEO_CHUNK];
+            let ts = t0 + Duration::from_millis(u64::from(seq - 100) * 12);
+            cache.record_sent_frame(seq, Arc::from(p_frame.as_slice()), ts);
+        }
+
+        // At t+1050ms after 80 small P-frames (exceeding ring cap 64), the pinned IDR still serves RTX!
+        let rtx_ok = cache.fetch_for_rtx(100, 159, t0 + Duration::from_millis(1_050));
+        assert!(
+            rtx_ok.is_some(),
+            "pinned large IDR must still answer NACKs after 80 small P-frames within 1200ms"
+        );
+        // Past 1200ms (`RTX_MAX_AGE`), late NACKs are cleanly rejected.
+        let rtx_late = cache.fetch_for_rtx(100, 159, t0 + Duration::from_millis(1_250));
+        assert!(rtx_late.is_none());
+        assert_eq!(cache.late_rejected_count, 1);
+    }
+
+    #[tokio::test]
+    async fn birthday_peer_socket_receives_probe_ack_and_video_rtx_on_same_nat_pinhole_port() {
+        // Regression for fb_94ee07d0 live 5G test: on wildcard HostUdpMux with birthday-punched
+        // symmetric NAT (`punch_ready=12 prflx=true`), both `UDP_PKT_PROBE_ACK` and
+        // `UDP_PKT_VIDEO_RTX` MUST transmit from the registered `birthday_peer_sockets` socket
+        // (same source port as `UDP_PKT_VIDEO_FRAG`), never from the main listener port!
+        let mux = HostUdpMux::bind_matching(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+            .expect("bind wildcard HostUdpMux");
+        let main_port = mux.local_port;
+        let birthday_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let birthday_addr = birthday_sock.local_addr().unwrap();
+        assert_ne!(birthday_addr.port(), main_port);
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+
+        mux.register_birthday_peer_socket(client_addr, Arc::clone(&birthday_sock));
+
+        let key = [0x42u8; 32];
+        let (handle, _inbound_rx) = mux.register_session(&key).unwrap();
+        let client_cipher = KrpUdpCipher::new(&key).unwrap();
+
+        // 1) Send a probe via dispatch_authenticated_krp_udp -> PROBE_ACK must come from birthday_addr!
+        let mut probe_pkt = seal_client_probe(&client_cipher, 123_456).unwrap();
+        let probe_len = probe_pkt.len();
+        mux.dispatch_authenticated_krp_udp(
+            &mut probe_pkt,
+            probe_len,
+            client_addr,
+            &birthday_sock,
+            false,
+        )
+        .await;
+        let mut rx_buf = [0u8; 2048];
+        let (n1, from1) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut rx_buf))
+            .await
+            .expect("PROBE_ACK timeout")
+            .unwrap();
+        assert_eq!(
+            from1.port(),
+            birthday_addr.port(),
+            "PROBE_ACK must come from birthday NAT pinhole socket, not main listener port"
+        );
+        let (k1, _) = open_host_datagram(&client_cipher, &rx_buf[..n1]).unwrap();
+        assert_eq!(k1, UDP_PKT_PROBE_ACK);
+
+        // 2) Record a 2-fragment video frame and send a NACK -> VIDEO_RTX must come from birthday_addr!
+        let frame_bytes = vec![0x99u8; MAX_UDP_VIDEO_CHUNK + 128];
+        assert!(handle.try_send_video_frame(77, &frame_bytes).await);
+        // Drain the 2 initial video fragments sent via send_session_datagram
+        for _ in 0..2 {
+            let (_n, from_v) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut rx_buf))
+                .await
+                .expect("initial frag timeout")
+                .unwrap();
+            assert_eq!(from_v.port(), birthday_addr.port());
+        }
+
+        let mut nack_pkt = seal_client_video_nack(&client_cipher, 77, &[1]).unwrap();
+        let nack_len = nack_pkt.len();
+        mux.dispatch_authenticated_krp_udp(
+            &mut nack_pkt,
+            nack_len,
+            client_addr,
+            &birthday_sock,
+            false,
+        )
+        .await;
+        let (n2, from2) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut rx_buf))
+            .await
+            .expect("VIDEO_RTX timeout")
+            .unwrap();
+        assert_eq!(
+            from2.port(),
+            birthday_addr.port(),
+            "VIDEO_RTX must come from birthday NAT pinhole socket, not main listener port"
+        );
+        let (k2, _) = open_host_datagram(&client_cipher, &rx_buf[..n2]).unwrap();
+        assert_eq!(k2, UDP_PKT_VIDEO_RTX);
     }
 }

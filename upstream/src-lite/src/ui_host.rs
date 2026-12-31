@@ -207,10 +207,15 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 {
                                     let b = Arc::clone(&backend);
                                     state.spawn_backend(async move {
-                                        LiteMsg::DesktopPermissions(
-                                            ops::request_desktop_permission("all".to_owned(), &b)
-                                                .await,
+                                        let res = ops::request_desktop_permission(
+                                            "all".to_owned(),
+                                            &b,
                                         )
+                                        .await;
+                                        crate::ui_service::mark_pending_perm_feedback(
+                                            crate::ui_service::PermRequestKind::All,
+                                        );
+                                        LiteMsg::DesktopPermissions(res)
                                     });
                                 }
                             } else {
@@ -335,10 +340,15 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 {
                                     let b = Arc::clone(&backend);
                                     state.spawn_backend(async move {
-                                        LiteMsg::DesktopPermissions(
-                                            ops::request_desktop_permission("all".to_owned(), &b)
-                                                .await,
+                                        let res = ops::request_desktop_permission(
+                                            "all".to_owned(),
+                                            &b,
                                         )
+                                        .await;
+                                        crate::ui_service::mark_pending_perm_feedback(
+                                            crate::ui_service::PermRequestKind::All,
+                                        );
+                                        LiteMsg::DesktopPermissions(res)
                                     });
                                 }
                             }
@@ -1003,12 +1013,42 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     };
                     ui.text(totp_status_label).text_sm().muted();
                     if !state.host_totp_last_recovery_codes.is_empty() {
-                        ui.text(format!(
-                            "{}: {}",
-                            lang.pick("应急恢复码（仅展示一次，请保存）", "Recovery codes (save now)"),
-                            state.host_totp_last_recovery_codes.join("  ")
-                        ))
-                        .text_sm();
+                        let recovery_joined = state.host_totp_last_recovery_codes.join("  ");
+                        let recovery_copy_text = state.host_totp_last_recovery_codes.join("\n");
+                        let mut copied_recovery = false;
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .gap(6)
+                            .flex_wrap()
+                            .children(|ui| {
+                                ui.text(format!(
+                                    "{}: {}",
+                                    lang.pick(
+                                        "应急恢复码（仅展示一次，请保存）",
+                                        "Recovery codes (save now)",
+                                    ),
+                                    recovery_joined
+                                ))
+                                .text_sm()
+                                .mono();
+                                if ui
+                                    .button(lang.pick("复制恢复码", "Copy recovery codes"))
+                                    .icon(IconName::Copy)
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    ui.copy_text(&recovery_copy_text);
+                                    copied_recovery = true;
+                                }
+                            });
+                        if copied_recovery {
+                            state.toast(
+                                lang.pick("已复制应急恢复码", "Recovery codes copied"),
+                                false,
+                            );
+                        }
                     }
                     if !totp_enabled {
                         if state.host_status.has_static_pin && state.host_totp_setup.is_none() {
@@ -1017,8 +1057,38 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 .revealable()
                                 .placeholder(lang.pick("当前静态连接密码", "Current static password"));
                         }
-                        if let Some(ref setup) = state.host_totp_setup {
-                            ui.text(format!("Base32: {}", setup.secret_base32)).text_sm();
+                        if let Some(secret_base32) = state
+                            .host_totp_setup
+                            .as_ref()
+                            .map(|setup| setup.secret_base32.clone())
+                        {
+                            let mut copied_secret = false;
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .gap(6)
+                                .flex_wrap()
+                                .children(|ui| {
+                                    ui.text(format!("Base32: {secret_base32}"))
+                                        .text_sm()
+                                        .mono();
+                                    if ui
+                                        .button(lang.pick("复制密钥", "Copy key"))
+                                        .icon(IconName::Copy)
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        ui.copy_text(&secret_base32);
+                                        copied_secret = true;
+                                    }
+                                });
+                            if copied_secret {
+                                state.toast(
+                                    lang.pick("已复制 Base32 密钥", "Base32 key copied"),
+                                    false,
+                                );
+                            }
                             ui.text_input(&mut state.host_totp_code_input)
                                 .placeholder(lang.pick("输入 6 位验证码", "6-digit TOTP code"));
                             if ui

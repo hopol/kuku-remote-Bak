@@ -1968,8 +1968,8 @@ fn render_hud_bar(
         .items_center()
         .flex_wrap()
         .children_with_response(|ui| {
-            let (transport_short, transport_full) = match session.transport_kind {
-                TransportPathKind::DirectP2p => match session.client.direct_network() {
+            let (transport_short, transport_full) = match session.client.active_transport_kind() {
+                TransportPathKind::DirectP2p => match session.client.active_direct_network() {
                     Some(DirectNetwork::Lan) => (
                         lang.pick("局域网 P2P", "LAN P2P"),
                         lang.pick("局域网 P2P · 同子网", "LAN P2P · Same subnet"),
@@ -2000,13 +2000,15 @@ fn render_hud_bar(
                     (lbl, lbl)
                 }
             };
-            let enc_label = match session.client.effective_encryption_mode {
+            let enc_label = match session.client.active_effective_encryption_mode() {
                 kuku_proto::DirectCipherMode::Full => lang.pick("完全加密", "Full E2EE"),
                 kuku_proto::DirectCipherMode::Weak => lang.pick("弱加密", "Light Enc"),
                 kuku_proto::DirectCipherMode::None => lang.pick("不加密", "Unencrypted"),
             };
             if let Some(src_node) = session.source_node.clone() {
-                let candidates = state.collect_device_endpoints(&src_node, Some(&session.addr));
+                let active_session_addr = session.client.active_addr();
+                let candidates =
+                    state.collect_device_endpoints(&src_node, Some(&active_session_addr));
                 let default_port = if src_node.krp_port > 0 {
                     src_node.krp_port
                 } else {
@@ -2064,7 +2066,9 @@ fn render_hud_bar(
             } else {
                 ui.badge(transport_short).success();
             }
-            if session.client.effective_encryption_mode == kuku_proto::DirectCipherMode::None {
+            if session.client.active_effective_encryption_mode()
+                == kuku_proto::DirectCipherMode::None
+            {
                 ui.badge(lang.pick("不加密", "Unencrypted")).warning();
             }
             ui.text(format!("{} · {} ms", session.host_name, rtt))

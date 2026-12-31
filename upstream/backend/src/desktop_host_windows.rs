@@ -1614,33 +1614,11 @@ unsafe fn read_d3d11_mapped_to_rgba(
 }
 
 fn is_competing_remote_app_vdd_string(ad_name: &str) -> bool {
-    let low = ad_name.to_ascii_lowercase();
-    low.contains("uu remote")
-        || low.contains("uuremote")
-        || low.contains("uu_vdd")
-        || low.contains("uuvdd")
-        || low.contains("uu display")
-        || low.contains("netease")
-        || low.contains("gameviewer")
-        || low.contains("todesk")
-        || low.contains("sunlogin")
-        || low.contains("oray")
-        || low.contains("anydesk")
-        || low.contains("rustdesk")
+    crate::win_vdd::is_competing_remote_app_vdd_name(ad_name)
 }
 
 fn is_generic_non_mtt_idd_string(ad_name: &str) -> bool {
-    let low = ad_name.to_ascii_lowercase();
-    low.contains("parsec")
-        || low.contains("sudovda")
-        || low.contains("usb mobile")
-        || low.contains("usb display")
-        || low.contains("usbmmidd")
-        || low.contains("iddsampledriver")
-}
-
-fn is_third_party_remote_vdd_string(ad_name: &str) -> bool {
-    is_competing_remote_app_vdd_string(ad_name) || is_generic_non_mtt_idd_string(ad_name)
+    crate::win_vdd::is_generic_non_mtt_idd_name(ad_name)
 }
 
 fn is_competing_remote_app_vdd_adapter(dev_str: &str, dev_id: &str) -> bool {
@@ -1657,11 +1635,7 @@ fn is_third_party_remote_vdd_adapter(dev_str: &str, dev_id: &str) -> bool {
 }
 
 fn is_mtt_vdd_adapter_string(ad_name: &str) -> bool {
-    let low = ad_name.to_ascii_lowercase();
-    if is_third_party_remote_vdd_string(&low) {
-        return false;
-    }
-    low.contains("mttvdd") || low.contains("virtual display driver")
+    crate::win_vdd::is_mtt_vdd_adapter_name(ad_name, "")
 }
 
 pub(crate) fn is_win_rdp_display_adapter_name(desc_lower: &str) -> bool {
@@ -1672,25 +1646,7 @@ pub(crate) fn is_win_rdp_display_adapter_name(desc_lower: &str) -> bool {
 }
 
 fn is_indirect_or_virtual_adapter_name(ad_name: &str) -> bool {
-    const SUBSTRINGS: &[&str] = &[
-        "virtual",
-        "indirect",
-        "usb mobile",
-        "usb display",
-        "iddcx",
-        "idd",
-        "mttvdd",
-        "parsec",
-        "sudovda",
-        "kuku",
-        "headless",
-        "dummy",
-        "mirror",
-        "hyper-v",
-        "remote display",
-        "basic display",
-    ];
-    SUBSTRINGS.iter().any(|pat| ad_name.contains(pat))
+    crate::win_vdd::is_indirect_or_virtual_adapter_name_str(ad_name)
 }
 
 /// Returns `true` when `ad_desc` is a pure CPU software rasterizer (`DXGI_ADAPTER_FLAG_SOFTWARE (2)`
@@ -2123,6 +2079,7 @@ struct WinDxgiDuplicator {
     rotation: i32,
     output_rotation: i32,
     adapter_name: String,
+    is_warp_adapter: bool,
     // Declare dependent child COM objects BEFORE `device`/`output`/`factory` so Rust's
     // top-to-bottom field drop order never releases a parent COM device/output ahead of children.
     staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
@@ -2132,6 +2089,7 @@ struct WinDxgiDuplicator {
     output: windows::Win32::Graphics::Dxgi::IDXGIOutput,
     factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1,
     uses_shared_device: bool,
+    shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
     staging_w: u32,
     staging_h: u32,
     staging_fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
@@ -2388,6 +2346,10 @@ impl Drop for WinDxgiDuplicator {
     fn drop(&mut self) {
         self.staging = None;
         self.staging_mirror_rgba.clear();
+        let _d3d_guard = self
+            .shared_device_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         unsafe {
             if !self.uses_shared_device {
                 self.context.ClearState();
@@ -2419,6 +2381,7 @@ impl WinDxgiDuplicator {
         use windows::Win32::Foundation::HMODULE;
         use windows::Win32::Graphics::Direct3D::{
             D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
+            D3D_DRIVER_TYPE_WARP,
         };
         use windows::Win32::Graphics::Direct3D11::{
             D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
@@ -2523,12 +2486,21 @@ impl WinDxgiDuplicator {
                 .map(|d| d.ColorSpace.0)
                 .unwrap_or(-1);
 
+            type SharedD3d11OpLock = std::sync::Arc<std::sync::Mutex<()>>;
+            type DupInitResult = (
+                ID3D11Device,
+                ID3D11DeviceContext,
+                IDXGIOutputDuplication,
+                bool,
+                Option<SharedD3d11OpLock>,
+            );
             let try_dup_with = |opt_adapter: Option<&IDXGIAdapter>,
                                 driver_type: D3D_DRIVER_TYPE|
-             -> Option<(ID3D11Device, ID3D11DeviceContext, IDXGIOutputDuplication, bool)> {
+             -> Option<DupInitResult> {
                 let mut device_opt: Option<ID3D11Device> = None;
                 let mut context_opt: Option<ID3D11DeviceContext> = None;
                 let mut uses_shared_device = false;
+                let mut shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = None;
                 if driver_type == D3D_DRIVER_TYPE_UNKNOWN
                     && dxgi_can_handoff_texture(hdr_params.is_hdr, output_rotation)
                     && let Some(ad) = opt_adapter
@@ -2536,16 +2508,18 @@ impl WinDxgiDuplicator {
                 {
                     let luid = ((ad_desc.AdapterLuid.HighPart as u32 as u64) << 32)
                         | u64::from(ad_desc.AdapterLuid.LowPart);
-                    if let Ok((sdev, sctx)) =
-                        kuku_remote::win_enc::acquire_shared_d3d11_device_for_luid(luid)
+                    if let Ok((sdev, sctx, slock)) =
+                        kuku_remote::win_enc::acquire_shared_d3d11_device_with_lock_for_luid(luid)
                     {
                         device_opt = Some(sdev);
                         context_opt = Some(sctx);
                         uses_shared_device = true;
+                        shared_device_lock = Some(slock);
                     }
                 }
                 if device_opt.is_none() || context_opt.is_none() {
                     uses_shared_device = false;
+                    shared_device_lock = None;
                     D3D11CreateDevice(
                         opt_adapter,
                         driver_type,
@@ -2581,7 +2555,13 @@ impl WinDxgiDuplicator {
                     .ok()
                     .and_then(|out5| out5.DuplicateOutput1(&device, 0, &dup_formats).ok())
                     .or_else(|| output1.DuplicateOutput(&device).ok())?;
-                Some((device, context, duplication, uses_shared_device))
+                Some((
+                    device,
+                    context,
+                    duplication,
+                    uses_shared_device,
+                    shared_device_lock,
+                ))
             };
 
             let mut active_adapter_name = ad_desc_opt
@@ -2597,6 +2577,7 @@ impl WinDxgiDuplicator {
                 .unwrap_or_else(|| "Unknown GPU".into());
             let skip_self_virtual =
                 !allow_software_warp && allow_cross_adapter_idd && is_virtual_adapter;
+            let mut used_warp_fallback = is_warp_adapter;
             let mut dup_triple = if skip_self_virtual {
                 None
             } else {
@@ -2639,10 +2620,19 @@ impl WinDxgiDuplicator {
                             if !cand_name.is_empty() {
                                 active_adapter_name = cand_name;
                             }
+                            used_warp_fallback = false;
                             dup_triple = Some(triple);
                             break;
                         }
                     }
+                }
+                if dup_triple.is_none()
+                    && allow_software_warp
+                    && let Some(triple) = try_dup_with(None, D3D_DRIVER_TYPE_WARP)
+                {
+                    active_adapter_name = "Microsoft Basic Render Driver (WARP)".into();
+                    used_warp_fallback = true;
+                    dup_triple = Some(triple);
                 }
                 // On GPU-less Windows Servers / VMs running `MttVDD` (0 physical PCI GPUs), allow
                 // a final attempt directly against the virtual adapter itself before falling back.
@@ -2650,7 +2640,8 @@ impl WinDxgiDuplicator {
                     dup_triple = try_dup_with(Some(&adapter_base), D3D_DRIVER_TYPE_UNKNOWN);
                 }
             }
-            let (device, context, duplication, uses_shared_device) = dup_triple?;
+            let (device, context, duplication, uses_shared_device, shared_device_lock) =
+                dup_triple?;
             let dupl_desc = duplication.GetDesc();
             let rotation = if dupl_desc.Rotation.0 != 0 {
                 dupl_desc.Rotation.0
@@ -2669,8 +2660,10 @@ impl WinDxgiDuplicator {
                 rotation,
                 output_rotation,
                 adapter_name: active_adapter_name,
+                is_warp_adapter: used_warp_fallback,
                 factory,
                 uses_shared_device,
+                shared_device_lock,
                 output,
                 device,
                 context,
@@ -3103,8 +3096,14 @@ impl WinDxgiDuplicator {
                         None
                     };
                     self.last_gpu_move_delta = gpu_move_delta;
-                    self.context.CopyResource(shared_tex.texture(), &src_tex);
-                    self.context.Flush();
+                    {
+                        let _d3d_guard = self
+                            .shared_device_lock
+                            .as_ref()
+                            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                        self.context.CopyResource(shared_tex.texture(), &src_tex);
+                        self.context.Flush();
+                    }
                     self.staging_w = desc.Width;
                     self.staging_h = desc.Height;
                     self.last_fmt_raw = desc.Format.0;
@@ -3112,11 +3111,17 @@ impl WinDxgiDuplicator {
                     drop(src_tex);
                     drop(res_opt);
                     drop(release_frame_guard);
+                    let tier_label = win_dxgi_capture_tier_label(self.is_warp_adapter, true);
+                    let prelogin_suffix = if IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+                        " prelogin=true"
+                    } else {
+                        ""
+                    };
                     log_win_capture_tier_once(
                         last_logged_tier,
                         1,
                         &format!(
-                            "windows vblank capture active tier=DXGI-GPU-ZeroCopy monitor={} adapter=\"{}\" src={}x{} fmt={}",
+                            "windows vblank capture active tier={tier_label} monitor={} adapter=\"{}\" src={}x{} fmt={}{prelogin_suffix}",
                             monitor.id, self.adapter_name, desc.Width, desc.Height, desc.Format.0
                         ),
                     );
@@ -3197,20 +3202,26 @@ impl WinDxgiDuplicator {
                     (None, None)
                 };
                 self.last_gpu_move_delta = gpu_move_delta;
-                if let Some(dbox) = partial_box {
-                    self.context.CopySubresourceRegion(
-                        staging,
-                        0,
-                        dbox.left,
-                        dbox.top,
-                        0,
-                        &src_tex,
-                        0,
-                        Some(&dbox as *const _),
-                    );
-                } else {
-                    self.context.CopyResource(staging, &src_tex);
-                    self.staging_seeded = true;
+                {
+                    let _d3d_guard = self
+                        .shared_device_lock
+                        .as_ref()
+                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                    if let Some(dbox) = partial_box {
+                        self.context.CopySubresourceRegion(
+                            staging,
+                            0,
+                            dbox.left,
+                            dbox.top,
+                            0,
+                            &src_tex,
+                            0,
+                            Some(&dbox as *const _),
+                        );
+                    } else {
+                        self.context.CopyResource(staging, &src_tex);
+                        self.staging_seeded = true;
+                    }
                 }
                 drop(src_tex);
                 Some((w, h, desc.Format, partial_box))
@@ -3227,6 +3238,10 @@ impl WinDxgiDuplicator {
                     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                 };
                 let staging = self.staging.as_ref()?;
+                let _d3d_guard = self
+                    .shared_device_lock
+                    .as_ref()
+                    .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
                     .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -3310,11 +3325,17 @@ impl WinDxgiDuplicator {
                         draw_cursor_onto_rgba(monitor, out_w, out_h, &mut rgba);
                     }
                     self.emitted_initial = true;
+                    let tier_label = win_dxgi_capture_tier_label(self.is_warp_adapter, false);
+                    let prelogin_suffix = if IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+                        " prelogin=true"
+                    } else {
+                        ""
+                    };
                     log_win_capture_tier_once(
                         last_logged_tier,
                         1,
                         &format!(
-                            "windows vblank capture active tier=DXGI monitor={} adapter=\"{}\" src={}x{} out={out_w}x{out_h} rot={} pitch={row_pitch} fmt={fmt_raw} hdr={} white={} max_nits={} sw_cursor={cursor_baked_in_tex}",
+                            "windows vblank capture active tier={tier_label} monitor={} adapter=\"{}\" src={}x{} out={out_w}x{out_h} rot={} pitch={row_pitch} fmt={fmt_raw} hdr={} white={} max_nits={} sw_cursor={cursor_baked_in_tex}{prelogin_suffix}",
                             monitor.id,
                             self.adapter_name,
                             self.staging_w,
@@ -3391,6 +3412,7 @@ struct WinWgcCapturer {
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     uses_shared_device: bool,
+    shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
     frame_arrived_token: i64,
     pool_w: i32,
     pool_h: i32,
@@ -3423,6 +3445,10 @@ impl Drop for WinWgcCapturer {
         let _ = self.frame_pool.Close();
         let _ = self.d3d_winrt_dev.Close();
         self.staging = None;
+        let _d3d_guard = self
+            .shared_device_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         unsafe {
             if !self.uses_shared_device {
                 self.context.ClearState();
@@ -3465,16 +3491,19 @@ impl WinWgcCapturer {
             let mut device_opt: Option<ID3D11Device> = None;
             let mut context_opt: Option<ID3D11DeviceContext> = None;
             let mut uses_shared_device = false;
+            let mut shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = None;
             if let Some(nv_luid) = kuku_remote::win_enc::preferred_nvenc_adapter_luid()
-                && let Ok((sdev, sctx)) =
-                    kuku_remote::win_enc::acquire_shared_d3d11_device_for_luid(nv_luid)
+                && let Ok((sdev, sctx, slock)) =
+                    kuku_remote::win_enc::acquire_shared_d3d11_device_with_lock_for_luid(nv_luid)
             {
                 device_opt = Some(sdev);
                 context_opt = Some(sctx);
                 uses_shared_device = true;
+                shared_device_lock = Some(slock);
             }
             if device_opt.is_none() || context_opt.is_none() {
                 uses_shared_device = false;
+                shared_device_lock = None;
                 D3D11CreateDevice(
                     None,
                     D3D_DRIVER_TYPE_HARDWARE,
@@ -3577,6 +3606,7 @@ impl WinWgcCapturer {
                 device,
                 context,
                 uses_shared_device,
+                shared_device_lock,
                 d3d_winrt_dev,
                 frame_pool,
                 session,
@@ -3823,8 +3853,14 @@ impl WinWgcCapturer {
                                 desc.Height,
                             )
                             .ok()?;
-                        self.context.CopyResource(shared_tex.texture(), &src_tex);
-                        self.context.Flush();
+                        {
+                            let _d3d_guard = self
+                                .shared_device_lock
+                                .as_ref()
+                                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                            self.context.CopyResource(shared_tex.texture(), &src_tex);
+                            self.context.Flush();
+                        }
                         Some((desc.Width, desc.Height, shared_tex))
                     })();
                     let _ = surface.Close();
@@ -3895,6 +3931,10 @@ impl WinWgcCapturer {
                         self.staging_fmt = desc.Format;
                     }
                     let staging = self.staging.as_ref()?;
+                    let _d3d_guard = self
+                        .shared_device_lock
+                        .as_ref()
+                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                     self.context.CopyResource(staging, &src_tex);
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     self.context
@@ -5679,10 +5719,11 @@ fn dump_win_display_adapters_for_diag(reason: &str) {
         })
         .collect();
     let joined = format_win_display_adapters_diag_summary(&entries);
+    let vdd_env = crate::win_vdd::format_vdd_env_telemetry_fields();
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Warn,
         "win.vdd",
-        &format!("VIRTUAL_DISPLAY_IDD_MISSING ({reason}) adapters=[{joined}]"),
+        &format!("VIRTUAL_DISPLAY_IDD_MISSING ({reason}) {vdd_env} adapters=[{joined}]"),
     );
 }
 
@@ -6182,52 +6223,33 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
     let probe = crate::win_vdd::probe_windows_vdd_environment();
     let mons = enumerate_sorted_monitors_win32();
     let (real_phys_cnt, virt_cnt, basic_only) = count_windows_display_kinds(&mons);
+    let mtt_adapter_count = crate::win_vdd::count_mtt_display_adapters();
+    let usable_mtt_adapters = crate::win_vdd::count_usable_mtt_display_adapters();
     let any_driver = probe.wudf_registered || has_windows_virtual_display_driver();
-    let driver_active = probe.pipe_reachable || virt_cnt > 0;
+    let driver_active = crate::win_vdd::is_windows_vdd_driver_active(virt_cnt, usable_mtt_adapters);
     let can_silent_install =
         is_process_elevated_win32() || crate::win_service::is_uac_bridge_available_fast();
     let driver_name = if probe.wudf_registered || probe.pipe_reachable {
-        format!("MttVDD {}", crate::win_vdd::VDD_RELEASE_VERSION)
+        format!("MttVDD {}", probe.driver_variant.release_version())
     } else if any_driver {
         "Indirect Display Driver (IDD)".to_owned()
     } else {
         String::new()
     };
 
-    let (status_code, detail) = if !probe.os_compatible {
-        (
-            "os_too_old".to_owned(),
-            format!(
-                "Windows build {} / IddCx.dll={} does not meet IddCx0102 minimum (Win10 1809+ build 17763)",
-                probe.os_build, probe.iddcx_present
-            ),
-        )
-    } else if driver_active {
-        (
-            "ready".to_owned(),
-            format!(
-                "D3D11 SwapChain · GPU: {} · {} physical / {} virtual",
-                probe.preferred_gpu, real_phys_cnt, virt_cnt
-            ),
-        )
-    } else if any_driver {
-        (
-            "driver_disabled".to_owned(),
-            format!(
-                "Driver registered ({}) but inactive; will wake automatically when needed",
-                driver_name
-            ),
-        )
-    } else {
-        (
-            "driver_missing".to_owned(),
-            format!(
-                "Offline-bundled MttVDD {} ready to install (GPU: {})",
-                crate::win_vdd::VDD_RELEASE_VERSION,
-                probe.preferred_gpu
-            ),
-        )
-    };
+    let (status_code, detail) = crate::win_vdd::classify_windows_vdd_host_status(
+        probe.os_compatible,
+        probe.os_build,
+        probe.iddcx_present,
+        probe.pipe_reachable,
+        any_driver,
+        &driver_name,
+        &probe.preferred_gpu,
+        real_phys_cnt,
+        virt_cnt,
+        mtt_adapter_count,
+        usable_mtt_adapters,
+    );
 
     super::VirtualDisplayHostStatus {
         supported: true,
@@ -6678,6 +6700,9 @@ fn create_virtual_display_internal(
 
     let started_at = std::time::Instant::now();
     let deadline = started_at + std::time::Duration::from_secs(32);
+    let target_driver_variant = crate::win_vdd::probe_windows_vdd_environment()
+        .driver_variant
+        .slug();
     let mut provisioned_mtt = false;
     let mut attempted_provision_mtt = false;
     if !has_windows_virtual_display_driver() {
@@ -6743,11 +6768,12 @@ fn create_virtual_display_internal(
         kuku_proto::DiagLevel::Info,
         "win.vdd",
         &format!(
-            "create_virtual_display phase=provision elapsed_ms={} provisioned_mtt={provisioned_mtt} attempted_provision_mtt={attempted_provision_mtt} target={target_w}x{target_h}@{target_hz}",
+            "create_virtual_display phase=provision driver_variant={target_driver_variant} elapsed_ms={} provisioned_mtt={provisioned_mtt} attempted_provision_mtt={attempted_provision_mtt} target={target_w}x{target_h}@{target_hz}",
             started_at.elapsed().as_millis(),
         ),
     );
 
+    let mut attempted_zero_output_recovery = false;
     for pass in 0..2u8 {
         if std::time::Instant::now() >= deadline {
             kuku_proto::record_diag(
@@ -6765,28 +6791,66 @@ fn create_virtual_display_internal(
             ));
         }
         if pass == 1 {
-            if !allow_auto_install || provisioned_mtt || attempted_provision_mtt {
-                break;
+            let mtt_adapter_count = crate::win_vdd::count_mtt_display_adapters();
+            let usable_mtt_adapters = crate::win_vdd::count_usable_mtt_display_adapters();
+            match crate::win_vdd::decide_vdd_create_pass1_action(
+                allow_auto_install,
+                provisioned_mtt,
+                attempted_provision_mtt,
+                mtt_adapter_count,
+                usable_mtt_adapters,
+                attempted_zero_output_recovery,
+            ) {
+                crate::win_vdd::VddCreatePass1Action::Abort => break,
+                crate::win_vdd::VddCreatePass1Action::RecoverZeroOutput => {
+                    attempted_zero_output_recovery = true;
+                    let pass1_rec_start = std::time::Instant::now();
+                    let recovered_count = match crate::win_vdd::recover_windows_vdd_zero_output(
+                        target_w,
+                        target_h,
+                        target_hz,
+                        desired_mtt_count,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            invalidate_windows_vdd_cache();
+                            dump_win_display_adapters_for_diag("pass1_zero_output_recovery_failed");
+                            return Err(e);
+                        }
+                    };
+                    invalidate_windows_vdd_cache();
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "win.vdd",
+                        &format!(
+                            "create_virtual_display phase=pass1_zero_output_recovery driver_variant={target_driver_variant} elapsed_ms={} total_elapsed_ms={} mtt_adapter_count={mtt_adapter_count} usable_mtt_adapters={usable_mtt_adapters} recovered_usable_mtt_adapters={recovered_count}",
+                            pass1_rec_start.elapsed().as_millis(),
+                            started_at.elapsed().as_millis(),
+                        ),
+                    );
+                }
+                crate::win_vdd::VddCreatePass1Action::ProvisionMtt => {
+                    // Stale third-party registry remnants produced 0 virtual outputs; auto-provision MttVDD!
+                    attempted_provision_mtt = true;
+                    let pass1_prov_start = std::time::Instant::now();
+                    crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
+                        target_w,
+                        target_h,
+                        target_hz,
+                        desired_mtt_count,
+                    )?;
+                    invalidate_windows_vdd_cache();
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "win.vdd",
+                        &format!(
+                            "create_virtual_display phase=pass1_provision driver_variant={target_driver_variant} elapsed_ms={} total_elapsed_ms={}",
+                            pass1_prov_start.elapsed().as_millis(),
+                            started_at.elapsed().as_millis(),
+                        ),
+                    );
+                }
             }
-            // Stale third-party registry remnants produced 0 virtual outputs; auto-provision MttVDD!
-            attempted_provision_mtt = true;
-            let pass1_prov_start = std::time::Instant::now();
-            crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
-                target_w,
-                target_h,
-                target_hz,
-                desired_mtt_count,
-            )?;
-            invalidate_windows_vdd_cache();
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Info,
-                "win.vdd",
-                &format!(
-                    "create_virtual_display phase=pass1_provision elapsed_ms={} total_elapsed_ms={}",
-                    pass1_prov_start.elapsed().as_millis(),
-                    started_at.elapsed().as_millis(),
-                ),
-            );
         }
 
         let pass_started = std::time::Instant::now();
@@ -6930,7 +6994,7 @@ fn create_virtual_display_internal(
                     kuku_proto::DiagLevel::Info,
                     "win.vdd",
                     &format!(
-                        "create_virtual_display phase=acquired elapsed_ms={} pass_elapsed_ms={} pass={pass} attempt={attempt} dev={dev_name} mode={applied_w}x{applied_h} extend_used={}",
+                        "create_virtual_display phase=acquired driver_variant={target_driver_variant} elapsed_ms={} pass_elapsed_ms={} pass={pass} attempt={attempt} dev={dev_name} mode={applied_w}x{applied_h} extend_used={}",
                         started_at.elapsed().as_millis(),
                         pass_started.elapsed().as_millis(),
                         2u8.saturating_sub(extend_budget),
@@ -6955,11 +7019,24 @@ fn create_virtual_display_internal(
         kuku_proto::DiagLevel::Warn,
         "win.vdd",
         &format!(
-            "create_virtual_display phase=no_idle_output total_elapsed_ms={}",
+            "create_virtual_display phase=no_idle_output driver_variant={target_driver_variant} total_elapsed_ms={}",
             started_at.elapsed().as_millis(),
         ),
     );
     dump_win_display_adapters_for_diag("no_idle_output_after_init");
+    let probe = crate::win_vdd::probe_windows_vdd_environment();
+    let mtt_count = crate::win_vdd::count_mtt_display_adapters();
+    let usable_mtt_count = crate::win_vdd::count_usable_mtt_display_adapters();
+    if usable_mtt_count == 0 && crate::win_vdd::is_windows_10_build(probe.os_build) {
+        return Err(format!(
+            "VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED: no usable Windows virtual display output found after driver initialization (Windows 10 build {}, driver_variant={}, iddcx_present={}, pipe_reachable={}, mtt_adapter_count={mtt_count}, usable_mtt_adapters={usable_mtt_count}, MttVDD {} adapter init rejected)",
+            probe.os_build,
+            probe.driver_variant.slug(),
+            probe.iddcx_present,
+            probe.pipe_reachable,
+            probe.driver_variant.release_version(),
+        ));
+    }
     Err("VIRTUAL_DISPLAY_IDD_MISSING: no idle Windows virtual display output found after driver initialization".into())
 }
 
@@ -7185,12 +7262,40 @@ pub fn query_session_lock_state() -> (bool, bool) {
     (true, false)
 }
 
+fn is_excluded_password_change_label(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower == "new"
+        || lower.starts_with("new ")
+        || lower.ends_with(" new")
+        || lower.starts_with("neu ")
+        || lower.starts_with("neue ")
+        || lower.starts_with("neues ")
+        || lower.contains("newpassword")
+        || lower.contains("new_password")
+        || lower.contains("confirm")
+        || lower.contains("新密码")
+        || lower.contains("新密碼")
+        || lower.contains("确认")
+        || lower.contains("確認")
+        || lower.contains("新しい")
+        || lower.contains("bestätig")
+        || lower.contains("nouveau")
+        || lower.contains("confirmer")
+        || lower.contains("nueva")
+        || lower.contains("confirmar")
+}
+
 // Only the authenticated desktop worker calls this module. The existing desktop probe
 // cannot distinguish UAC from a locked Windows session.
 mod desktop_unlock {
+    use kuku_remote::server::DesktopUnlockStatus;
     use super::{
         GetForegroundWindow, GetWindowThreadProcessId, bind_fresh_thread_to_active_input_desktop,
-        query_active_input_desktop_name, send_vk_tap,
+        is_excluded_password_change_label, make_unicode_input, query_active_input_desktop_name,
+        send_inputs, send_vk_chord, send_vk_tap, send_vk_tap_with_hold,
     };
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Com::{
@@ -7210,7 +7315,24 @@ mod desktop_unlock {
     };
     use windows::core::{BSTR, PWSTR};
 
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Session {
+        Locked,
+        Prelogin,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum ExternalCurtainDecision {
+        Reject,
+        WaitOnly,
+        TapAndWait,
+    }
+
     fn locked_or_prelogin() -> bool {
+        locked_session().is_some()
+    }
+
+    fn locked_session() -> Option<Session> {
         let mut buffer = PWSTR::null();
         let mut bytes = 0;
         // SAFETY: WTS owns the returned buffer until WTSFreeMemory. Check its size
@@ -7219,11 +7341,15 @@ mod desktop_unlock {
             if WTSQuerySessionInformationW(
                 None, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut buffer, &mut bytes,
             ).is_err() || buffer.is_null() {
-                return false;
+                return None;
             }
-            let ok = bytes as usize >= std::mem::size_of::<WTSINFOEXW>() && {
+            let session = if (bytes as usize) < std::mem::size_of::<WTSINFOEXW>() {
+                None
+            } else {
                 let info = &*buffer.0.cast::<WTSINFOEXW>();
-                info.Level == 1 && {
+                if info.Level != 1 {
+                    None
+                } else {
                     let state = info.Data.WTSInfoExLevel1;
                     let is_locked_user = state.SessionState == WTSActive
                         && state.UserName[0] != 0
@@ -7233,139 +7359,414 @@ mod desktop_unlock {
                     let is_prelogin = (state.SessionState == WTSActive
                         || state.SessionState == WTSConnected)
                         && state.UserName[0] == 0;
-                    is_locked_user || is_prelogin
+                    if is_locked_user {
+                        Some(Session::Locked)
+                    } else if is_prelogin {
+                        Some(Session::Prelogin)
+                    } else {
+                        None
+                    }
                 }
             };
             WTSFreeMemory(buffer.0.cast());
-            ok
+            session
         }
     }
 
-    fn logon_foreground(pid: u32) -> bool {
-        let mut foreground_pid = 0;
+    enum LoginSurface {
+        Curtain,
+        Logon(u32),
+    }
+
+    fn login_surface() -> Option<LoginSurface> {
+        let mut pid = 0;
         let mut image = [0u16; 1024];
         let mut system = [0u16; 512];
         let mut len = image.len() as u32;
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut foreground_pid);
-            if pid == 0 || pid != foreground_pid {
-                return false;
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+            if pid == 0 {
+                return None;
             }
-            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                return false;
-            };
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
             let query = QueryFullProcessImageNameW(
                 process, PROCESS_NAME_WIN32, PWSTR(image.as_mut_ptr()), &mut len,
             );
             let _ = CloseHandle(process);
+            query.ok()?;
             let n = GetSystemDirectoryW(Some(&mut system)) as usize;
-            query.is_ok() && n > 0 && n < system.len()
-                && String::from_utf16_lossy(&image[..len as usize]).eq_ignore_ascii_case(
-                    &format!("{}\\LogonUI.exe", String::from_utf16_lossy(&system[..n])),
-                )
+            if n == 0 || n >= system.len() {
+                return None;
+            }
+            let image = String::from_utf16(&image[..len as usize]).ok()?;
+            let system = String::from_utf16(&system[..n]).ok()?;
+            if image.eq_ignore_ascii_case(&format!(r"{system}\LogonUI.exe")) {
+                return Some(LoginSurface::Logon(pid));
+            }
+            // LockApp can only signal a pending probe, never a valid credential target.
+            let (windows, _) = system.rsplit_once('\\')?;
+            image
+                .eq_ignore_ascii_case(&format!(
+                    r"{windows}\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe"
+                ))
+                .then_some(LoginSurface::Curtain)
         }
     }
 
-    fn password_box(ui: &IUIAutomation) -> Option<IUIAutomationElement> {
+    enum LoginField {
+        Curtain,
+        Waiting,
+        Ready(IUIAutomationElement),
+    }
+
+    // None is terminal: the desktop, foreground or credential type could not be verified.
+    fn login_field(ui: &IUIAutomation) -> Option<LoginField> {
         if !locked_or_prelogin()
             || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon")
         {
             return None;
         }
+        let pid = match login_surface()? {
+            LoginSurface::Curtain => return Some(LoginField::Curtain),
+            LoginSurface::Logon(pid) => pid,
+        };
         unsafe {
             let field = ui.GetFocusedElement().ok()?;
-            if !logon_foreground(field.CurrentProcessId().ok()? as u32)
-                || field.CurrentControlType().ok()? != UIA_EditControlTypeId
-                || !field.CurrentIsPassword().ok()?.as_bool()
-                || !field.CurrentHasKeyboardFocus().ok()?.as_bool()
+            if field.CurrentProcessId().ok()? as u32 != pid {
+                return None;
+            }
+            if field.CurrentControlType().ok()? != UIA_EditControlTypeId {
+                return Some(LoginField::Waiting);
+            }
+            if !field.CurrentIsPassword().ok()?.as_bool()
+                || is_excluded_password_change_label(&field.CurrentName().ok()?.to_string())
+            {
+                return None;
+            }
+            if !field.CurrentHasKeyboardFocus().ok()?.as_bool()
                 || !field.CurrentIsEnabled().ok()?.as_bool()
                 || field.CurrentIsOffscreen().ok()?.as_bool()
             {
-                return None;
+                return Some(LoginField::Waiting);
             }
-            // PIN and password controls can both be masked. Unknown labels fail closed.
-            let name = field.CurrentName().ok()?.to_string();
-            matches!(
-                name.trim(),
-                "Password"
-                    | "密码"
-                    | "密碼"
-                    | "パスワード"
-                    | "암호"
-                    | "Kennwort"
-                    | "Mot de passe"
-                    | "Contraseña"
-                    | "Senha"
-                    | "Пароль"
-            )
-            .then_some(field)
+            Some(LoginField::Ready(field))
         }
     }
 
-    fn run(password: Option<&str>) -> Option<()> {
+    fn password_box(ui: &IUIAutomation) -> Option<IUIAutomationElement> {
+        match login_field(ui)? {
+            LoginField::Ready(field) => Some(field),
+            _ => None,
+        }
+    }
+
+    pub(super) const LOCK_CURTAIN_POLL_STEPS: usize = 22;
+    pub(super) const LOCK_CURTAIN_RETRY_STEP: usize = 8;
+
+    pub(super) fn is_visible_logon_edit_candidate(
+        is_edit: bool,
+        is_enabled: bool,
+        is_offscreen: bool,
+        has_keyboard_focus: bool,
+        is_logon_foreground: bool,
+    ) -> bool {
+        is_edit && is_enabled && !is_offscreen && has_keyboard_focus && is_logon_foreground
+    }
+
+    pub(super) fn should_retry_lock_curtain_dismiss(
+        step: usize,
+        retries_done: u8,
+        on_winlogon: bool,
+        visible_edit_focused: bool,
+    ) -> bool {
+        step == LOCK_CURTAIN_RETRY_STEP
+            && retries_done == 0
+            && on_winlogon
+            && !visible_edit_focused
+    }
+
+    fn any_visible_logon_edit_focused(ui: &IUIAutomation) -> bool {
+        unsafe {
+            let Ok(el) = ui.GetFocusedElement() else {
+                return false;
+            };
+            let Ok(pid) = el.CurrentProcessId() else {
+                return false;
+            };
+            let is_edit = el
+                .CurrentControlType()
+                .ok()
+                .is_some_and(|ct| ct == UIA_EditControlTypeId);
+            let is_enabled = el.CurrentIsEnabled().ok().is_some_and(|b| b.as_bool());
+            let is_offscreen = el.CurrentIsOffscreen().ok().is_none_or(|b| b.as_bool());
+            let has_keyboard_focus = el
+                .CurrentHasKeyboardFocus()
+                .ok()
+                .is_some_and(|b| b.as_bool());
+            is_visible_logon_edit_candidate(
+                is_edit,
+                is_enabled,
+                is_offscreen,
+                has_keyboard_focus,
+                matches!(login_surface(), Some(LoginSurface::Logon(id)) if id == pid as u32),
+            )
+        }
+    }
+
+    fn inject_secret_via_unicode_send_input(secret: &str) -> bool {
+        const MAX_UNITS_PER_CHUNK: usize = 16;
+        let mut chunk = Vec::with_capacity(MAX_UNITS_PER_CHUNK * 2);
+        let mut units_in_chunk = 0usize;
+        let flush_chunk = |buf: &mut Vec<super::INPUT>| -> bool {
+            if buf.is_empty() {
+                return true;
+            }
+            let ok = send_inputs(buf);
+            for inp in buf.iter_mut() {
+                inp.u.ki.w_scan = 0;
+            }
+            buf.clear();
+            ok
+        };
+
+        for ch in secret.chars() {
+            let mut u16_buf = [0u16; 2];
+            let encoded = ch.encode_utf16(&mut u16_buf);
+            let enc_len = encoded.len();
+            if units_in_chunk + enc_len > MAX_UNITS_PER_CHUNK {
+                if !flush_chunk(&mut chunk) {
+                    u16_buf = [0u16; 2];
+                    let _ = u16_buf;
+                    return false;
+                }
+                units_in_chunk = 0;
+            }
+            if enc_len == 2 {
+                let (hi, lo) = (encoded[0], encoded[1]);
+                chunk.push(make_unicode_input(hi, false));
+                chunk.push(make_unicode_input(lo, false));
+                chunk.push(make_unicode_input(lo, true));
+                chunk.push(make_unicode_input(hi, true));
+            } else {
+                let u = encoded[0];
+                chunk.push(make_unicode_input(u, false));
+                chunk.push(make_unicode_input(u, true));
+            }
+            u16_buf = [0u16; 2];
+            let _ = u16_buf;
+            units_in_chunk += enc_len;
+        }
+        flush_chunk(&mut chunk)
+    }
+
+    fn run(password: Option<&str>) -> Option<DesktopUnlockStatus> {
+        const UNLOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
         let started = std::time::Instant::now();
         let ui: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
-        let mut field = password_box(&ui);
-        if field.is_none() && password.is_none() && locked_or_prelogin() {
-            // Dismiss the lock curtain, then wait for a real password control, never a timer alone.
-            if started.elapsed() >= std::time::Duration::from_secs(2)
-                || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon")
-                || !send_vk_tap(0x10)
+        let mut state = login_field(&ui)?;
+        if password.is_none() && !matches!(state, LoginField::Ready(_)) {
+            let mut retries = 0;
+            if matches!(state, LoginField::Curtain)
+                && started.elapsed() < UNLOCK_BUDGET
+                && !any_visible_logon_edit_focused(&ui)
+                && !send_vk_tap_with_hold(0x20, 30)
             {
                 return None;
             }
-            for _ in 0..10 {
+            for step in 1..=LOCK_CURTAIN_POLL_STEPS {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                field = password_box(&ui);
-                if field.is_some() || !locked_or_prelogin() {
+                state = login_field(&ui)?;
+                if matches!(state, LoginField::Ready(_)) || started.elapsed() >= UNLOCK_BUDGET {
                     break;
+                }
+                if should_retry_lock_curtain_dismiss(
+                    step,
+                    retries,
+                    matches!(state, LoginField::Curtain),
+                    any_visible_logon_edit_focused(&ui),
+                )
+                {
+                    send_vk_tap_with_hold(0x20, 35).then_some(())?;
+                    retries += 1;
                 }
             }
         }
-        let field = field?;
-        unsafe {
-            let value: IUIAutomationValuePattern = field.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
-            if value.CurrentIsReadOnly().ok()?.as_bool() {
-                return None;
+        let LoginField::Ready(field) = state else {
+            return password.is_none().then_some(DesktopUnlockStatus::Waiting);
+        };
+        // Windows 10/11 XAML LogonUI.exe PasswordBoxAutomationPeer often omits or blocks
+        // writable UIA ValuePattern; only fail closed if ValuePattern explicitly reports ReadOnly.
+        let writable_value_pattern: Option<IUIAutomationValuePattern> = unsafe {
+            match field.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                Ok(val) => {
+                    if val.CurrentIsReadOnly().ok().is_some_and(|ro| ro.as_bool()) {
+                        return None;
+                    }
+                    Some(val)
+                }
+                Err(_) => None,
             }
-            if let Some(secret) = password {
-                let still_focused = || {
-                    let current = password_box(&ui)?;
-                    (ui.CompareElements(&field, &current).ok()?.as_bool()
-                        && started.elapsed() < std::time::Duration::from_secs(2))
-                        .then_some(())
-                };
+        };
+        if let Some(secret) = password {
+            let still_focused = || {
+                let current = password_box(&ui)?;
+                (unsafe { ui.CompareElements(&field, &current).ok()?.as_bool() }
+                    && started.elapsed() < UNLOCK_BUDGET)
+                    .then_some(())
+            };
+            still_focused()?;
+            let mut injected = false;
+            if let Some(ref value) = writable_value_pattern {
+                injected = unsafe { value.SetValue(&BSTR::from(secret)).is_ok() };
+            }
+            if !injected {
+                // On the isolated WinSta0\Winlogon desktop with verified LogonUI.exe PasswordBox
+                // focus, clear any partial text and inject Unicode key events directly without
+                // touching the clipboard, immediately zeroizing the INPUT buffer.
+                let _ = send_vk_chord(&[0x11, 0x41]);
+                let _ = send_vk_tap(0x08);
+                std::thread::sleep(std::time::Duration::from_millis(15));
                 still_focused()?;
-                // Address the element directly. Never put secrets on the clipboard or in SendInput.
-                value.SetValue(&BSTR::from(secret)).ok()?;
-                still_focused()?;
+                if !inject_secret_via_unicode_send_input(secret) {
+                    return None;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            // Windows Hello numeric PIN auto-submits immediately upon the final digit; only tap
+            // Enter if LogonUI.exe still holds focus on WinSta0\Winlogon.
+            if locked_or_prelogin()
+                && query_active_input_desktop_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"))
+                && password_box(&ui).is_some()
+            {
                 send_vk_tap(0x0d).then_some(())?;
             }
         }
-        Some(())
+        Some(DesktopUnlockStatus::Complete)
     }
 
     pub(crate) fn unlock_password_field(password: Option<&str>) -> bool {
-        // Bind before COM can create any thread-owned windows.
-        if !locked_or_prelogin()
-            || !bind_fresh_thread_to_active_input_desktop()
-                .is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"))
+        unlock_password_status(password) == DesktopUnlockStatus::Complete
+    }
+
+    static LAST_CURTAIN_TAP: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn decide_external_curtain_probe(
+        bound: &str,
+        session: Session,
+        probe: bool,
+        curtain_foreground: bool,
+        active_desktop: Option<&str>,
+        tap_recently_sent: bool,
+    ) -> ExternalCurtainDecision {
+        if !probe
+            || session != Session::Locked
+            || !bound.eq_ignore_ascii_case("Default")
+            || !curtain_foreground
         {
-            return false;
+            return ExternalCurtainDecision::Reject;
+        }
+        let Some(active) = active_desktop else {
+            return ExternalCurtainDecision::Reject;
+        };
+        if active.eq_ignore_ascii_case("Winlogon") {
+            return ExternalCurtainDecision::WaitOnly;
+        }
+        if !active.eq_ignore_ascii_case(bound) {
+            return ExternalCurtainDecision::Reject;
+        }
+        if tap_recently_sent {
+            ExternalCurtainDecision::WaitOnly
+        } else {
+            ExternalCurtainDecision::TapAndWait
+        }
+    }
+
+    // LockApp can own the Default desktop while the session is locked. A probe
+    // may dismiss it, but only a fresh Winlogon probe can authorize submission.
+    fn probe_external_curtain(bound: &str, session: Session, probe: bool) -> DesktopUnlockStatus {
+        use DesktopUnlockStatus::{Rejected, Waiting};
+
+        if !probe || session != Session::Locked || !bound.eq_ignore_ascii_case("Default") {
+            return Rejected;
+        }
+        if !matches!(login_surface(), Some(LoginSurface::Curtain))
+            || locked_session() != Some(Session::Locked)
+        {
+            return Rejected;
+        }
+        let active = query_active_input_desktop_name();
+        let curtain_rechecked = matches!(login_surface(), Some(LoginSurface::Curtain));
+        let Ok(mut last) = LAST_CURTAIN_TAP.try_lock() else {
+            return Waiting;
+        };
+        let tap_recently_sent =
+            last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(18));
+        match decide_external_curtain_probe(
+            bound,
+            session,
+            probe,
+            curtain_rechecked,
+            active.as_deref(),
+            tap_recently_sent,
+        ) {
+            ExternalCurtainDecision::Reject => Rejected,
+            ExternalCurtainDecision::WaitOnly => Waiting,
+            ExternalCurtainDecision::TapAndWait => {
+                if !send_vk_tap_with_hold(0x20, 30) {
+                    return Rejected;
+                }
+                *last = Some(std::time::Instant::now());
+                Waiting
+            }
+        }
+    }
+
+    pub(crate) fn unlock_password_status(password: Option<&str>) -> DesktopUnlockStatus {
+        let mode = if password.is_some() { "submit" } else { "probe" };
+        // Bind before COM can create any thread-owned windows.
+        let Some(session) = locked_session() else {
+            return DesktopUnlockStatus::Rejected;
+        };
+        let Some(bound) = bind_fresh_thread_to_active_input_desktop() else {
+            return DesktopUnlockStatus::Rejected;
+        };
+        if !bound.eq_ignore_ascii_case("Winlogon") {
+            let result = probe_external_curtain(&bound, session, password.is_none());
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "host.unlock",
+                &format!("win_unlock mode={mode} status={result:?} reason=non_winlogon"),
+            );
+            return result;
+        }
+        if let Ok(mut last) = LAST_CURTAIN_TAP.try_lock() {
+            *last = None;
         }
         unsafe {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-                return false;
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "host.unlock",
+                    &format!("win_unlock mode={mode} ok=false reason=com_init_failed"),
+                );
+                return DesktopUnlockStatus::Rejected;
             }
-            let result = run(password).is_some();
+            let result = run(password).unwrap_or(DesktopUnlockStatus::Rejected);
             CoUninitialize();
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "host.unlock",
+                &format!("win_unlock mode={mode} status={result:?}"),
+            );
             result
         }
     }
 }
 
-pub(crate) use desktop_unlock::unlock_password_field;
+pub(crate) use desktop_unlock::{unlock_password_field, unlock_password_status};
 
 struct WinUiWalkCtx {
     mon_x: i32,
@@ -10396,7 +10797,12 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
                     }
                 };
                 let mut req_sys_held = false;
+                let mut req_exec_held = false;
                 let mut req_disp_held = false;
+                // S16: Windows 10/11 Modern Standby (S0ix) ignores `PowerRequestSystemRequired (1)`
+                // once the monitor turns off; holding `PowerRequestExecutionRequired (3)` keeps
+                // network & signal alive during display-off (Win7 gracefully returns 0).
+                const POWER_REQUEST_EXECUTION_REQUIRED: i32 = 3;
                 let mut applied: u32 = 0;
                 loop {
                     let next_mask = {
@@ -10434,6 +10840,13 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
                             } else if !want_sys && req_sys_held {
                                 let _ = clear_fn(pwr_req, POWER_REQUEST_SYSTEM_REQUIRED);
                                 req_sys_held = false;
+                            }
+                            if want_sys && !req_exec_held {
+                                req_exec_held =
+                                    set_fn(pwr_req, POWER_REQUEST_EXECUTION_REQUIRED) != 0;
+                            } else if !want_sys && req_exec_held {
+                                let _ = clear_fn(pwr_req, POWER_REQUEST_EXECUTION_REQUIRED);
+                                req_exec_held = false;
                             }
                             if want_disp && !req_disp_held {
                                 req_disp_held = set_fn(pwr_req, POWER_REQUEST_DISPLAY_REQUIRED) != 0;
@@ -12635,6 +13048,54 @@ enum WinStepResult {
     },
 }
 
+#[inline]
+fn win_dxgi_capture_tier_label(is_warp_adapter: bool, is_gpu_zero_copy: bool) -> &'static str {
+    if is_gpu_zero_copy {
+        "DXGI-GPU-ZeroCopy"
+    } else if is_warp_adapter {
+        "DXGI-WARP"
+    } else {
+        "DXGI"
+    }
+}
+
+#[inline]
+fn win_gdi_bitblt_rop(is_system_worker: bool, is_secure_desktop: bool) -> u32 {
+    if is_system_worker || is_secure_desktop {
+        SRCCOPY | CAPTUREBLT
+    } else {
+        SRCCOPY
+    }
+}
+
+#[inline]
+fn should_log_win_gdi_capture_tier(
+    dxgi_active: bool,
+    force_emit: bool,
+    is_system_worker: bool,
+    dxgi_init_failed: bool,
+) -> bool {
+    !dxgi_active && (!force_emit || is_system_worker || dxgi_init_failed)
+}
+
+#[inline]
+fn should_skip_prelogin_black_gdi_early_seed(
+    is_system_worker: bool,
+    frame_all_black: bool,
+) -> bool {
+    is_system_worker && frame_all_black
+}
+
+#[inline]
+fn should_drop_prelogin_black_gdi_fallback(
+    is_system_worker: bool,
+    frame_all_black: bool,
+    dxgi_attached: bool,
+    already_sent_black: bool,
+) -> bool {
+    is_system_worker && frame_all_black && (dxgi_attached || already_sent_black)
+}
+
 struct WinThreadLocalCaptureEngine {
     dxgi: WinDxgiState,
     wgc: WinWgcState,
@@ -12648,6 +13109,8 @@ struct WinThreadLocalCaptureEngine {
     uac_frame_delivered: bool,
     post_desktop_switch_until: Option<std::time::Instant>,
     last_gpu_move_delta: Option<(i16, i16)>,
+    prelogin_last_frame_black: bool,
+    last_prelogin_anchor_nudge_ms: u64,
 }
 
 impl WinThreadLocalCaptureEngine {
@@ -12669,6 +13132,8 @@ impl WinThreadLocalCaptureEngine {
         self.wgc.stalled_monitor = None;
         self.last_logged_tier = 0;
         self.uac_frame_delivered = false;
+        self.prelogin_last_frame_black = false;
+        self.last_prelogin_anchor_nudge_ms = 0;
         self.gdi.release_resources();
     }
 
@@ -12691,6 +13156,7 @@ impl WinThreadLocalCaptureEngine {
         &mut self,
         monitor: &DesktopMonitorInfo,
         allow_cross_adapter_idd: bool,
+        allow_software_warp: bool,
         want_cursor: bool,
         wait_ms: u32,
         force_seed: bool,
@@ -12712,6 +13178,8 @@ impl WinThreadLocalCaptureEngine {
             let in_switch_grace = self.is_in_desktop_switch_grace();
             let fail_backoff = if in_switch_grace {
                 std::time::Duration::from_millis(35)
+            } else if allow_software_warp {
+                std::time::Duration::from_millis(250)
             } else {
                 dxgi_transient_fail_backoff(self.dxgi.loss_streak)
             };
@@ -12723,7 +13191,7 @@ impl WinThreadLocalCaptureEngine {
                 return (DxgiCaptureOutcome::FallbackGdi, DxgiLossReason::None, 0, false);
             }
             self.dxgi.duplicator =
-                WinDxgiDuplicator::try_create(monitor, allow_cross_adapter_idd, false);
+                WinDxgiDuplicator::try_create(monitor, allow_cross_adapter_idd, allow_software_warp);
             if self.dxgi.duplicator.is_none() {
                 self.dxgi.created_at = None;
                 let switched_to_secure =
@@ -12748,16 +13216,27 @@ impl WinThreadLocalCaptureEngine {
             self.dxgi.last_frame_ms = win_monotonic_ms();
             self.dxgi.last_stall_probe_ms = 0;
             self.gdi.has_hash = false;
+            if allow_software_warp {
+                nudge_uac_dwm_composition_anchor_window();
+            }
         }
         let Some(ref mut dup) = self.dxgi.duplicator else {
             return (DxgiCaptureOutcome::FallbackGdi, DxgiLossReason::None, 0, false);
         };
+        if allow_software_warp && !dup.emitted_initial {
+            nudge_uac_dwm_composition_anchor_window();
+        }
         sync_host_guard_for_hw_capture();
         let had_emitted = dup.emitted_initial && !force_seed;
+        let effective_wait_ms = if allow_software_warp && (!dup.emitted_initial || force_seed) {
+            wait_ms.max(24)
+        } else {
+            wait_ms
+        };
         let (outcome, loss, tenths) = dup.capture_rgba(
             monitor,
             want_cursor,
-            wait_ms,
+            effective_wait_ms,
             force_seed,
             gpu_direct_dev_ptr,
             need_cpu_rgba,
@@ -12979,6 +13458,8 @@ impl WinThreadLocalCaptureEngine {
         let t_gdi = std::time::Instant::now();
         let w = monitor.width.clamp(320, 7680) as i32;
         let h = monitor.height.clamp(240, 4320) as i32;
+        let is_system_worker = IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed);
+        let rop = win_gdi_bitblt_rop(is_system_worker, self.was_secure_desktop);
         let hw_capture_active = self.dxgi.duplicator.is_some() || self.wgc.capturer.is_some();
         let ghwnd_raw = HOST_GUARD_HWND.load(Ordering::Acquire);
         let guard_excluded = ghwnd_raw != 0 && HOST_GUARD_EXCLUDED.load(Ordering::Acquire);
@@ -13004,7 +13485,6 @@ impl WinThreadLocalCaptureEngine {
             } else {
                 false
             };
-            let _ = CAPTUREBLT;
             let blt_ok = BitBlt(
                 self.gdi.mem_dc,
                 0,
@@ -13014,7 +13494,7 @@ impl WinThreadLocalCaptureEngine {
                 screen_dc,
                 monitor.origin_x,
                 monitor.origin_y,
-                SRCCOPY,
+                rop,
             );
             if temp_unmasked_guard {
                 let _ = SetWindowDisplayAffinity(ghwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -13105,12 +13585,23 @@ impl WinThreadLocalCaptureEngine {
                 super::bgra_to_rgba_u32(src, &mut buf);
                 (w as u32, h as u32, buf)
             };
-            if self.dxgi.duplicator.is_none() && !force_emit {
+            if should_log_win_gdi_capture_tier(
+                self.dxgi.duplicator.is_some(),
+                force_emit,
+                is_system_worker,
+                self.dxgi.last_init_fail.is_some(),
+            ) {
+                let prelogin_suffix = if is_system_worker {
+                    " prelogin=true"
+                } else {
+                    ""
+                };
+                let captureblt = (rop & CAPTUREBLT) != 0;
                 log_win_capture_tier_once(
                     &mut self.last_logged_tier,
                     3,
                     &format!(
-                        "windows vblank capture active tier=GDI monitor={} out={out_w}x{out_h}",
+                        "windows vblank capture active tier=GDI monitor={} out={out_w}x{out_h} captureblt={captureblt}{prelogin_suffix}",
                         monitor.id
                     ),
                 );
@@ -13161,6 +13652,16 @@ impl WinThreadLocalCaptureEngine {
         let want_cursor = super::is_cursor_capture_enabled();
         self.last_gpu_move_delta = None;
         let is_system_worker = IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed);
+        if is_system_worker {
+            ensure_uac_dwm_composition_anchor_window();
+            let now_nudge_ms = win_monotonic_ms();
+            if (!has_live_frame || self.prelogin_last_frame_black)
+                && now_nudge_ms.saturating_sub(self.last_prelogin_anchor_nudge_ms) >= 250
+            {
+                self.last_prelogin_anchor_nudge_ms = now_nudge_ms;
+                nudge_uac_dwm_composition_anchor_window();
+            }
+        }
         let mut returned_from_secure = false;
         if !is_system_worker {
             if is_current_session_wts_disconnected() {
@@ -13231,23 +13732,36 @@ impl WinThreadLocalCaptureEngine {
         let post_stall_seed = std::mem::replace(&mut self.dxgi.pending_post_stall_seed, false);
         let force_seed =
             !has_live_frame || returned_from_secure || desktop_switched || post_stall_seed;
+        let effective_force_seed = force_seed || (is_system_worker && self.prelogin_last_frame_black);
 
         // Deterministic <5ms static-screen seed: whenever `slot.latest` is empty (initial connect,
         // reconnect after `stop_capture()`, or return from UAC/Lock-Screen) and DXGI/WGC has not
         // warmed up yet, emit an immediate GDI DIB frame BEFORE `D3D11CreateDevice` so controllers
         // NEVER wait for GPU wake or screen motion!
+        // On pre-login `WinSta0\Winlogon` (`is_system_worker == true`), skip emitting an all-black
+        // GDI seed and clear the GDI hash so DXGI/WARP runs immediately instead of locking on black.
         if force_seed
             && self.dxgi.duplicator.is_none()
             && self.wgc.capturer.is_none()
             && let Some((w, h, rgba, tenths)) =
                 self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, true)
         {
-            return WinStepResult::Frame {
-                width: w,
-                height: h,
-                rgba,
-                capture_tenths_ms: tenths,
-            };
+            let black_seed = is_system_worker && is_sampled_rgba_all_black(&rgba);
+            if should_skip_prelogin_black_gdi_early_seed(is_system_worker, black_seed) {
+                return_pooled_rgba_vec(rgba);
+                self.gdi.has_hash = false;
+                self.prelogin_last_frame_black = true;
+            } else {
+                if is_system_worker {
+                    self.prelogin_last_frame_black = false;
+                }
+                return WinStepResult::Frame {
+                    width: w,
+                    height: h,
+                    rgba,
+                    capture_tenths_ms: tenths,
+                };
+            }
         }
 
         // Tier 1: DXGI Desktop Duplication (`AcquireNextFrame(8..12ms)` kernel VBlank wait)
@@ -13255,9 +13769,10 @@ impl WinThreadLocalCaptureEngine {
         let (dxgi_out, dxgi_loss, dxgi_tenths, blocked_in_dxgi) = self.try_dxgi(
             monitor,
             allow_cross_first,
+            is_system_worker,
             want_cursor,
             vblank_wait_ms,
-            force_seed,
+            effective_force_seed,
             gpu_direct_dev_ptr,
             need_cpu_rgba,
         );
@@ -13286,6 +13801,9 @@ impl WinThreadLocalCaptureEngine {
         }
         match dxgi_out {
             DxgiCaptureOutcome::GpuFrame(w, h, gpu_tex) => {
+                if is_system_worker {
+                    self.prelogin_last_frame_black = false;
+                }
                 self.last_gpu_move_delta = self
                     .dxgi
                     .duplicator
@@ -13299,6 +13817,9 @@ impl WinThreadLocalCaptureEngine {
                 };
             }
             DxgiCaptureOutcome::Frame(w, h, rgba) => {
+                if is_system_worker {
+                    self.prelogin_last_frame_black = is_sampled_rgba_all_black(&rgba);
+                }
                 self.last_gpu_move_delta = self
                     .dxgi
                     .duplicator
@@ -13312,7 +13833,7 @@ impl WinThreadLocalCaptureEngine {
                 };
             }
             DxgiCaptureOutcome::Unchanged => {
-                if !force_seed {
+                if !effective_force_seed {
                     // Self-heal silently wedged DXGI sessions (e.g. after long background DPMS
                     // monitor sleep, Modern Standby, or GPU driver power state transition where
                     // `AcquireNextFrame` returns `DXGI_ERROR_WAIT_TIMEOUT` indefinitely even while
@@ -13500,9 +14021,10 @@ impl WinThreadLocalCaptureEngine {
                         let (c_out, c_loss, c_tenths, c_blocked) = self.try_dxgi(
                             monitor,
                             true,
+                            is_system_worker,
                             want_cursor,
                             vblank_wait_ms,
-                            force_seed,
+                            effective_force_seed,
                             gpu_direct_dev_ptr,
                             need_cpu_rgba,
                         );
@@ -13552,18 +14074,40 @@ impl WinThreadLocalCaptureEngine {
             }
         }
 
-        // Tier 3: Cached GDI DIB `BitBlt(SRCCOPY)` fallback (guarantees immediate static-screen seed
-        // whenever `force_seed` is true, and serves Frame 1 on completely idle DXGI screens)
+        // Tier 3: Cached GDI DIB `BitBlt(SRCCOPY)` (or `SRCCOPY | CAPTUREBLT` on pre-login/secure
+        // desktop) fallback (guarantees immediate static-screen seed whenever `force_seed` is true,
+        // and serves Frame 1 on completely idle DXGI screens)
         if self.dxgi.duplicator.is_none() && self.wgc.capturer.is_none() {
             sync_host_guard_for_pure_gdi_capture();
-        } else if !force_seed && HOST_GUARD_EXCLUDED.load(Ordering::Acquire) {
+        } else if !effective_force_seed && HOST_GUARD_EXCLUDED.load(Ordering::Acquire) {
             return WinStepResult::Unchanged {
                 blocked_in_dxgi: false,
             };
         }
         if let Some((out_w, out_h, rgba, tenths)) =
-            self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, force_seed)
+            self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, effective_force_seed)
         {
+            if is_system_worker {
+                let is_black = is_sampled_rgba_all_black(&rgba);
+                if is_black {
+                    self.gdi.has_hash = false;
+                    let already_sent_black = self.prelogin_last_frame_black && has_live_frame;
+                    self.prelogin_last_frame_black = true;
+                    if should_drop_prelogin_black_gdi_fallback(
+                        is_system_worker,
+                        is_black,
+                        self.dxgi.duplicator.is_some(),
+                        already_sent_black,
+                    ) {
+                        return_pooled_rgba_vec(rgba);
+                        return WinStepResult::Unchanged {
+                            blocked_in_dxgi: false,
+                        };
+                    }
+                } else {
+                    self.prelogin_last_frame_black = false;
+                }
+            }
             let dxgi_failed = self.dxgi.duplicator.is_none() && self.dxgi.last_init_fail.is_some();
             record_win_frame_for_screen_off_detector(monitor.is_virtual, &rgba, dxgi_failed);
             WinStepResult::Frame {
@@ -13634,6 +14178,8 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
         uac_frame_delivered: false,
         post_desktop_switch_until: None,
         last_gpu_move_delta: None,
+        prelogin_last_frame_black: false,
+        last_prelogin_anchor_nudge_ms: 0,
     };
     let mut last_emit_us: u64 = 0;
 
@@ -17245,6 +17791,15 @@ fn dispatch_input_inner(
     Ok(())
 }
 
+#[inline]
+const fn should_release_win_modifier_vk(
+    held_mod_mask: u8,
+    mod_bit: u8,
+    os_key_down: bool,
+) -> bool {
+    (held_mod_mask & mod_bit) != 0 || os_key_down
+}
+
 fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) -> bool {
     release_all_modifiers_with_state_ex(state, false)
 }
@@ -17267,23 +17822,30 @@ fn release_all_modifiers_with_state_ex(
         return true;
     }
     cancel_all_active_win_touches(reset_touch_init);
-    const SPECIFIC_MOD_VKS: [(u16, u16); 8] = [
-        (0xA2, 0xE0), // VK_LCONTROL
-        (0xA3, 0xE4), // VK_RCONTROL
-        (0xA0, 0xE1), // VK_LSHIFT
-        (0xA1, 0xE5), // VK_RSHIFT
-        (0xA4, 0xE2), // VK_LMENU
-        (0xA5, 0xE6), // VK_RMENU
-        (0x5B, 0xE3), // VK_LWIN
-        (0x5C, 0xE7), // VK_RWIN
+    let held_mod_mask = state.as_ref().map_or(0, |st| st.held_modifier_mask);
+    const SPECIFIC_MOD_VKS: [(u8, u16, u16); 8] = [
+        (0x01, 0xA2, 0xE0), // VK_LCONTROL
+        (0x10, 0xA3, 0xE4), // VK_RCONTROL
+        (0x02, 0xA0, 0xE1), // VK_LSHIFT
+        (0x20, 0xA1, 0xE5), // VK_RSHIFT
+        (0x04, 0xA4, 0xE2), // VK_LMENU
+        (0x40, 0xA5, 0xE6), // VK_RMENU
+        (0x08, 0x5B, 0xE3), // VK_LWIN
+        (0x80, 0x5C, 0xE7), // VK_RWIN
     ];
-    const GENERIC_MOD_VKS: [u16; 3] = [
-        0x11, // VK_CONTROL
-        0x10, // VK_SHIFT
-        0x12, // VK_MENU
+    const GENERIC_MOD_VKS: [(u8, u16); 3] = [
+        (0x11, 0x11), // VK_CONTROL
+        (0x22, 0x10), // VK_SHIFT
+        (0x44, 0x12), // VK_MENU
     ];
+    let mut released_mod_mask = 0u8;
     let mut batch = Vec::with_capacity(24);
-    for &(vk, hid) in &SPECIFIC_MOD_VKS {
+    for &(mod_bit, vk, hid) in &SPECIFIC_MOD_VKS {
+        let os_down = (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0;
+        if !should_release_win_modifier_vk(held_mod_mask, mod_bit, os_down) {
+            continue;
+        }
+        released_mod_mask |= mod_bit;
         let scan = unsafe { MapVirtualKeyW(u32::from(vk), 0) } as u16;
         let ext = if super::is_windows_extended_vk(vk, hid) {
             KEYEVENTF_EXTENDEDKEY
@@ -17317,7 +17879,11 @@ fn release_all_modifiers_with_state_ex(
             },
         });
     }
-    for &vk in &GENERIC_MOD_VKS {
+    for &(family_mask, vk) in &GENERIC_MOD_VKS {
+        let os_down = (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0;
+        if !should_release_win_modifier_vk(released_mod_mask, family_mask, os_down) {
+            continue;
+        }
         let scan = unsafe { MapVirtualKeyW(u32::from(vk), 0) } as u16;
         batch.push(INPUT {
             r#type: INPUT_KEYBOARD,
@@ -18210,6 +18776,19 @@ fn send_vk_tap(vk: u16) -> bool {
         return true;
     }
     send_inputs(&[make_vk_input(vk, 0, true), make_vk_input(vk, 0, false)])
+}
+
+fn send_vk_tap_with_hold(vk: u16, hold_ms: u64) -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    if !send_inputs(&[make_vk_input(vk, 0, true)]) {
+        return false;
+    }
+    if hold_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+    }
+    send_inputs(&[make_vk_input(vk, 0, false)])
 }
 
 fn send_vk_chord(vks: &[u16]) -> bool {
@@ -23812,12 +24391,14 @@ mod win_unit_tests {
         for (desc, dev_id) in [
             ("parsec virtual display adapter", "root\\parsec\\vdd"),
             ("sudovda virtual display", "root\\sudovda\\0000"),
+            ("zako virtual display", "root\\zako\\0000"),
             ("usb mobile monitor virtual display", "root\\usbmmidd\\0000"),
         ] {
             assert!(is_generic_non_mtt_idd_adapter(desc, dev_id));
             assert!(!is_competing_remote_app_vdd_adapter(desc, dev_id));
             assert!(is_third_party_remote_vdd_adapter(desc, dev_id));
         }
+        assert!(is_indirect_or_virtual_adapter_name("zako display"));
         assert!(!is_third_party_remote_vdd_adapter(
             "virtual display driver",
             "root\\mttvdd\\0000"
@@ -24064,5 +24645,241 @@ mod win_unit_tests {
             map_logical_mouse_buttons_for_win32(true, true, true),
             (true, true)
         );
+    }
+
+    #[test]
+    fn excluded_password_change_label_allows_password_and_pin_rejects_change_fields() {
+        for allowed in [
+            "Password",
+            "密码",
+            "PIN",
+            "PIN 码",
+            "输入密码",
+            "Enter password",
+            "Enter PIN",
+            "",
+        ] {
+            assert!(
+                !is_excluded_password_change_label(allowed),
+                "expected credential box label {allowed:?} to be allowed"
+            );
+        }
+        for rejected in [
+            "New password",
+            "Confirm password",
+            "新密码",
+            "确认密码",
+            "確認密碼",
+            "Neues Kennwort",
+            "Nouveau mot de passe",
+            "Confirmar contraseña",
+        ] {
+            assert!(
+                is_excluded_password_change_label(rejected),
+                "expected password-change label {rejected:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn win_release_all_modifiers_skips_unheld_and_releases_tracked_or_os_down() {
+        assert!(!should_release_win_modifier_vk(0x00, 0x02, false));
+        assert!(should_release_win_modifier_vk(0x02, 0x02, false));
+        assert!(should_release_win_modifier_vk(0x00, 0x02, true));
+        assert!(!should_release_win_modifier_vk(0x01, 0x02, false));
+        assert!(should_release_win_modifier_vk(0x02, 0x22, false));
+        assert!(!should_release_win_modifier_vk(0x01, 0x22, false));
+    }
+
+    #[test]
+    fn desktop_unlock_visible_logon_edit_and_curtain_retry_helpers_prevent_offscreen_short_circuit() {
+        // Offscreen PasswordBox behind LockApp.exe clock curtain must NOT suppress VK_SPACE dismiss.
+        assert!(!desktop_unlock::is_visible_logon_edit_candidate(
+            true, true, true, true, true
+        ));
+        // Disabled / non-foreground / unfocused / non-edit elements must also NOT suppress dismiss.
+        assert!(!desktop_unlock::is_visible_logon_edit_candidate(
+            true, false, false, true, true
+        ));
+        assert!(!desktop_unlock::is_visible_logon_edit_candidate(
+            true, true, false, true, false
+        ));
+        assert!(!desktop_unlock::is_visible_logon_edit_candidate(
+            true, true, false, false, true
+        ));
+        assert!(!desktop_unlock::is_visible_logon_edit_candidate(
+            false, true, false, true, true
+        ));
+        // Only a visible, enabled, focused foreground LogonUI edit skips curtain dismiss.
+        assert!(desktop_unlock::is_visible_logon_edit_candidate(
+            true, true, false, true, true
+        ));
+
+        // Single gentle retry fires only at LOCK_CURTAIN_RETRY_STEP (~800ms) on Winlogon
+        // when no visible edit is focused yet.
+        assert!(desktop_unlock::should_retry_lock_curtain_dismiss(
+            desktop_unlock::LOCK_CURTAIN_RETRY_STEP,
+            0,
+            true,
+            false
+        ));
+        assert!(!desktop_unlock::should_retry_lock_curtain_dismiss(
+            desktop_unlock::LOCK_CURTAIN_RETRY_STEP - 1,
+            0,
+            true,
+            false
+        ));
+        assert!(!desktop_unlock::should_retry_lock_curtain_dismiss(
+            desktop_unlock::LOCK_CURTAIN_RETRY_STEP,
+            1,
+            true,
+            false
+        ));
+        assert!(!desktop_unlock::should_retry_lock_curtain_dismiss(
+            desktop_unlock::LOCK_CURTAIN_RETRY_STEP,
+            0,
+            false,
+            false
+        ));
+        assert!(!desktop_unlock::should_retry_lock_curtain_dismiss(
+            desktop_unlock::LOCK_CURTAIN_RETRY_STEP,
+            0,
+            true,
+            true
+        ));
+        assert!(send_vk_tap_with_hold(0x20, 30));
+    }
+
+    #[test]
+    fn desktop_unlock_external_lockapp_curtain_probe_matrix_enforces_security_boundaries() {
+        use desktop_unlock::{ExternalCurtainDecision, Session, decide_external_curtain_probe};
+
+        // Locked session on Default desktop with verified system LockApp.exe curtain -> tap once.
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Locked,
+                true,
+                true,
+                Some("Default"),
+                false
+            ),
+            ExternalCurtainDecision::TapAndWait
+        );
+        // Repeated probe within the 18s coalesce window waits without double-tapping VK_SPACE.
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Locked,
+                true,
+                true,
+                Some("Default"),
+                true
+            ),
+            ExternalCurtainDecision::WaitOnly
+        );
+        // If active desktop already transitioned to Winlogon, wait for a fresh Winlogon probe.
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Locked,
+                true,
+                true,
+                Some("Winlogon"),
+                false
+            ),
+            ExternalCurtainDecision::WaitOnly
+        );
+        // Credential submission (probe=false) is NEVER allowed on Default desktop.
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Locked,
+                false,
+                true,
+                Some("Default"),
+                false
+            ),
+            ExternalCurtainDecision::Reject
+        );
+        // Pre-login session, non-Default desktop, or non-LockApp foreground MUST be rejected.
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Prelogin,
+                true,
+                true,
+                Some("Default"),
+                false
+            ),
+            ExternalCurtainDecision::Reject
+        );
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Screen-saver",
+                Session::Locked,
+                true,
+                true,
+                Some("Screen-saver"),
+                false
+            ),
+            ExternalCurtainDecision::Reject
+        );
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Locked,
+                true,
+                false,
+                Some("Default"),
+                false
+            ),
+            ExternalCurtainDecision::Reject
+        );
+        assert_eq!(
+            decide_external_curtain_probe(
+                "Default",
+                Session::Locked,
+                true,
+                true,
+                Some("OtherDesktop"),
+                false
+            ),
+            ExternalCurtainDecision::Reject
+        );
+    }
+
+    #[test]
+    fn prelogin_capture_helpers_enable_captureblt_tier_logging_and_avoid_black_seed_lockout() {
+        // Normal user desktop stays pure SRCCOPY; pre-login / secure desktop adds CAPTUREBLT.
+        assert_eq!(win_gdi_bitblt_rop(false, false), SRCCOPY);
+        assert_eq!(win_gdi_bitblt_rop(true, false), SRCCOPY | CAPTUREBLT);
+        assert_eq!(win_gdi_bitblt_rop(false, true), SRCCOPY | CAPTUREBLT);
+
+        // DXGI tier labels distinguish WARP software duplication from hardware DXGI.
+        assert_eq!(win_dxgi_capture_tier_label(false, false), "DXGI");
+        assert_eq!(win_dxgi_capture_tier_label(true, false), "DXGI-WARP");
+        assert_eq!(win_dxgi_capture_tier_label(false, true), "DXGI-GPU-ZeroCopy");
+
+        // GDI tier logging fires on pre-login or after DXGI failure even when force_emit=true,
+        // while keeping normal desktop initial seed quiet before DXGI warms up.
+        assert!(!should_log_win_gdi_capture_tier(false, true, false, false));
+        assert!(should_log_win_gdi_capture_tier(false, true, true, false));
+        assert!(should_log_win_gdi_capture_tier(false, true, false, true));
+        assert!(should_log_win_gdi_capture_tier(false, false, false, false));
+        assert!(!should_log_win_gdi_capture_tier(true, false, true, false));
+
+        // Pre-login skips all-black early GDI seed so DXGI/WARP runs immediately.
+        assert!(should_skip_prelogin_black_gdi_early_seed(true, true));
+        assert!(!should_skip_prelogin_black_gdi_early_seed(true, false));
+        assert!(!should_skip_prelogin_black_gdi_early_seed(false, true));
+
+        // Pre-login drops duplicate black GDI fallback frames while DXGI is attached or after
+        // a black placeholder was already sent, without dropping non-black frames.
+        assert!(should_drop_prelogin_black_gdi_fallback(true, true, true, false));
+        assert!(should_drop_prelogin_black_gdi_fallback(true, true, false, true));
+        assert!(!should_drop_prelogin_black_gdi_fallback(true, true, false, false));
+        assert!(!should_drop_prelogin_black_gdi_fallback(true, false, true, true));
+        assert!(!should_drop_prelogin_black_gdi_fallback(false, true, true, true));
     }
 }

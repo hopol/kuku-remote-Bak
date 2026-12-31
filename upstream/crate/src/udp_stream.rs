@@ -263,7 +263,11 @@ pub(crate) fn take_punched_client_socket_with_siblings(
     let pos = g
         .iter()
         .position(|(p, _, _, _)| *p == peer)
-        .or_else(|| g.iter().position(|(p, _, _, _)| p.ip() == peer.ip()))?;
+        .or_else(|| {
+            (!peer.ip().is_loopback())
+                .then(|| g.iter().position(|(p, _, _, _)| p.ip() == peer.ip()))
+                .flatten()
+        })?;
     let (_, taken, tok, _) = g.remove(pos);
     let mut siblings: Vec<SocketAddr> = Vec::new();
     // Collect distinct sibling endpoints that share `taken` (prioritizing non-neighbor targets
@@ -314,7 +318,11 @@ pub fn take_punched_mux_client(
     let pos = g
         .iter()
         .position(|(p, _, _, _)| *p == peer)
-        .or_else(|| g.iter().position(|(p, _, _, _)| p.ip() == peer.ip()))?;
+        .or_else(|| {
+            (!peer.ip().is_loopback())
+                .then(|| g.iter().position(|(p, _, _, _)| p.ip() == peer.ip()))
+                .flatten()
+        })?;
     let (_, taken, tok, _) = g.remove(pos);
     Some((taken, tok))
 }
@@ -327,6 +335,7 @@ pub struct SharedClientUdpTransport {
     pub peer_addr: SocketAddr,
     peer_addr_state: Arc<RwLock<SocketAddr>>,
     pub is_shared_mux: bool,
+    pub congestion: Arc<crate::p2p::subtransport::SharedQuadCongestionState>,
     fast_rx: Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
 }
 
@@ -696,6 +705,7 @@ fn spawn_stream_driver(
     io: Arc<Mutex<StreamIoShared>>,
     driver_wake: Arc<Notify>,
     mut pkt_rx: mpsc::UnboundedReceiver<(SocketAddr, InboundSegEvent)>,
+    congestion: Arc<crate::p2p::subtransport::SharedQuadCongestionState>,
     on_done: Option<Box<dyn FnOnce() + Send + 'static>>,
 ) {
     tokio::spawn(async move {
@@ -781,6 +791,7 @@ fn spawn_stream_driver(
                             now_ack.saturating_duration_since(popped.first_sent_at).as_secs_f64()
                                 * 1000.0;
                         rtt_est.observe_sample_ms(sample_ms);
+                        congestion.observe_rtt_ms(sample_ms);
                     }
                 } else {
                     break;
@@ -795,6 +806,7 @@ fn spawn_stream_driver(
                             now_ack.saturating_duration_since(seg.first_sent_at).as_secs_f64()
                                 * 1000.0;
                         rtt_est.observe_sample_ms(sample_ms);
+                        congestion.observe_rtt_ms(sample_ms);
                     }
                     seg.sacked = true;
                     highest_sacked = Some(match highest_sacked {
@@ -834,9 +846,11 @@ fn spawn_stream_driver(
         let mut fail_reason: Option<String> = None;
         let mut next_burst_allowed_at: Option<Instant> = None;
         loop {
-            // 1. Drain outbound write buffer into 1280-PMTU-safe 960B segments within window,
-            //    pacing every 16 segments by 1ms when more segments remain queued so a 256-segment
-            //    window never blasts out back-to-back in a single tight syscall burst.
+            // 1. Drain outbound write buffer into 1280-PMTU-safe 960B segments within coupled
+            //    4-tuple BBR-lite cwnd & burst budget so reliable ARQ segments never overflow
+            //    shallow SD-WAN/TUN queues or starve concurrent KRP-UDP video frames (`C2.4`).
+            let (step_burst_cap, step_pace_dur) = congestion.reliable_burst_budget();
+            let cwnd_cap = congestion.reliable_cwnd_segments().min(MAX_IN_FLIGHT_SEGS);
             let can_send_burst_now =
                 next_burst_allowed_at.is_none_or(|deadline| Instant::now() >= deadline);
             let mut batch_dgrams: Vec<Vec<u8>> = Vec::new();
@@ -848,8 +862,8 @@ fn spawn_stream_driver(
                 let mut sent_in_step = 0usize;
                 if let Ok(mut g) = io.lock() {
                     if can_send_burst_now {
-                        while sent_in_step < MAX_BURST_SEGS_PER_STEP
-                            && unacked.len() < MAX_IN_FLIGHT_SEGS
+                        while sent_in_step < step_burst_cap
+                            && unacked.len() < cwnd_cap
                             && !g.tx_buf.is_empty()
                         {
                             let take_n = g.tx_buf.len().min(MAX_SEG_PAYLOAD);
@@ -882,7 +896,7 @@ fn spawn_stream_driver(
                             });
                         }
                         more_tx_window_queued =
-                            unacked.len() < MAX_IN_FLIGHT_SEGS && !g.tx_buf.is_empty();
+                            unacked.len() < cwnd_cap && !g.tx_buf.is_empty();
                     }
                     if woke_writer
                         && let Some(w) = g.write_waker.take()
@@ -911,8 +925,8 @@ fn spawn_stream_driver(
                 break;
             }
             if can_send_burst_now {
-                if batch_dgrams.len() >= MAX_BURST_SEGS_PER_STEP && more_tx_window_queued {
-                    next_burst_allowed_at = Some(Instant::now() + BURST_PACE_INTERVAL);
+                if batch_dgrams.len() >= step_burst_cap && more_tx_window_queued {
+                    next_burst_allowed_at = Some(Instant::now() + step_pace_dur);
                 } else {
                     next_burst_allowed_at = None;
                 }
@@ -1264,6 +1278,13 @@ impl HostUdpStreamAcceptor {
                 map.insert(conn_id, HostActiveStreamSlot { tx: seg_tx });
             }
             let streams_cleanup = Arc::clone(&self.streams);
+            let is_ovl = crate::p2p::env::NetworkEnvManager::global()
+                .current_snapshot()
+                .decide_target_route(peer.ip())
+                .is_sdwan_overlay();
+            let quad_cc = Arc::new(crate::p2p::subtransport::SharedQuadCongestionState::new(
+                is_ovl,
+            ));
             spawn_stream_driver(
                 conn_id,
                 DIR_H2C,
@@ -1277,6 +1298,7 @@ impl HostUdpStreamAcceptor {
                 Arc::clone(&io),
                 Arc::clone(&wake),
                 seg_rx,
+                quad_cc,
                 Some(Box::new(move || {
                     if let Ok(mut m) = streams_cleanup.lock() {
                         m.remove(&conn_id);
@@ -1356,6 +1378,41 @@ pub async fn connect_udp_reliable_stream(
     connect_udp_reliable_stream_with_nat_stride(peer_addr, timeout, None).await
 }
 
+tokio::task_local! {
+    static SCOPED_VERIFIED_UDP_STORE: Arc<crate::p2p::candidate::VerifiedUdpPathStore>;
+}
+
+/// Scopes a session-isolated [`crate::p2p::candidate::VerifiedUdpPathStore`] around `fut` so
+/// outbound `udp://` dials hand their verified `Arc<UdpSocket>` directly into
+/// [`connect_udp_reliable_stream_with_verified_path`] without touching global stash tables.
+pub async fn with_verified_udp_path_store<F, T>(
+    store: Arc<crate::p2p::candidate::VerifiedUdpPathStore>,
+    fut: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    SCOPED_VERIFIED_UDP_STORE.scope(store, fut).await
+}
+
+pub(crate) fn resolve_scoped_verified_mux_path(
+    peer_addr: SocketAddr,
+) -> Option<(Arc<crate::udp_fast::HostUdpMux>, Option<u64>)> {
+    SCOPED_VERIFIED_UDP_STORE
+        .try_with(|store| store.resolve_mux_for_peer(peer_addr))
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn claim_scoped_verified_udp_path(
+    peer_addr: SocketAddr,
+) -> Option<crate::p2p::candidate::ClaimedVerifiedUdpPath> {
+    SCOPED_VERIFIED_UDP_STORE
+        .try_with(|store| store.try_claim_verified_path_for_peer(peer_addr))
+        .ok()
+        .flatten()
+}
+
 /// Same as [`connect_udp_reliable_stream`], using an optional signed `host_nat_stride` from
 /// signaling to guide neighbor SYN/hole-punch probing (`[+1*s .. +6*s]`).
 pub async fn connect_udp_reliable_stream_with_nat_stride(
@@ -1363,6 +1420,22 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
     timeout: Duration,
     host_nat_stride: Option<i16>,
 ) -> io::Result<UdpReliableStream> {
+    if let Some((mux, punch_tok)) = resolve_scoped_verified_mux_path(peer_addr) {
+        return connect_udp_reliable_stream_over_mux_with_nat_stride(
+            mux,
+            peer_addr,
+            punch_tok,
+            timeout,
+            host_nat_stride,
+        )
+        .await;
+    }
+    if let Some(mut claimed) = claim_scoped_verified_udp_path(peer_addr) {
+        if claimed.path().peer_nat_stride.is_none() {
+            claimed.path_mut().peer_nat_stride = host_nat_stride;
+        }
+        return connect_udp_reliable_stream_with_claimed_verified_path(claimed, timeout).await;
+    }
     if let Some((mux, punch_tok)) = take_punched_mux_client(peer_addr) {
         return connect_udp_reliable_stream_over_mux_with_nat_stride(
             mux,
@@ -1373,10 +1446,59 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
         )
         .await;
     }
+    let pre_punched = take_punched_client_socket_with_siblings(peer_addr);
+    connect_udp_reliable_stream_inner(peer_addr, timeout, host_nat_stride, pre_punched, None).await
+}
+
+/// Dials a cookie-authenticated `UdpReliableStream` over an exclusively leased
+/// [`crate::p2p::candidate::ClaimedVerifiedUdpPath`], releasing the socket lease on handshake
+/// failure and permanently retiring it from the store upon stream establishment.
+pub async fn connect_udp_reliable_stream_with_claimed_verified_path(
+    claimed: crate::p2p::candidate::ClaimedVerifiedUdpPath,
+    timeout: Duration,
+) -> io::Result<UdpReliableStream> {
+    let remote_addr = claimed.path().remote_addr;
+    let peer_nat_stride = claimed.path().peer_nat_stride;
+    let pre_punched = (
+        Arc::clone(&claimed.path().local_socket),
+        claimed.path().punch_token,
+        claimed.path().sibling_addrs.clone(),
+    );
+    connect_udp_reliable_stream_inner(
+        remote_addr,
+        timeout,
+        peer_nat_stride,
+        Some(pre_punched),
+        Some(claimed),
+    )
+    .await
+}
+
+/// Dials a cookie-authenticated `UdpReliableStream` directly over a pre-verified
+/// [`crate::p2p::candidate::VerifiedUdpPath`] without touching global socket-stash pools.
+pub async fn connect_udp_reliable_stream_with_verified_path(
+    path: crate::p2p::candidate::VerifiedUdpPath,
+    timeout: Duration,
+) -> io::Result<UdpReliableStream> {
+    connect_udp_reliable_stream_inner(
+        path.remote_addr,
+        timeout,
+        path.peer_nat_stride,
+        Some((path.local_socket, path.punch_token, path.sibling_addrs)),
+        None,
+    )
+    .await
+}
+
+async fn connect_udp_reliable_stream_inner(
+    peer_addr: SocketAddr,
+    timeout: Duration,
+    host_nat_stride: Option<i16>,
+    pre_punched: Option<(Arc<UdpSocket>, Option<u64>, Vec<SocketAddr>)>,
+    claimed_lease: Option<crate::p2p::candidate::ClaimedVerifiedUdpPath>,
+) -> io::Result<UdpReliableStream> {
     let (sock, used_punched_sock, expected_punch_token, sibling_peers) =
-        if let Some((punched, punch_tok, siblings)) =
-            take_punched_client_socket_with_siblings(peer_addr)
-        {
+        if let Some((punched, punch_tok, siblings)) = pre_punched {
             // Keep stashed punched sockets UNCONNECTED (`is_connected_sock = false`) so the OS kernel
             // never drops incoming `UDP_PKT_HOLE_PUNCH` / `SYN-ACK` packets from port-stride `prflx`
             // NAT ports and `send_to` can probe `+1/-1/+2` neighbor ports from the exact punched port!
@@ -1400,12 +1522,16 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
             ([0, 0, 0, 0], 0).into()
         };
         let tun_active = crate::discovery::is_any_tun_adapter_active();
-        let allow_if_pin = !cfg!(target_os = "android") || !tun_active;
+        let has_android_net = !crate::p2p::android_net::current_android_networks().is_empty();
+        let allow_phys_pin = !cfg!(target_os = "android") || has_android_net || !tun_active;
+        let allow_os_if_pin = !cfg!(target_os = "android") || !tun_active;
         let mut bound_phys = false;
+        let sref = socket2::SockRef::from(&s2);
         if let std::net::IpAddr::V4(v4) = peer_addr.ip() {
-            let phys_cand = if allow_if_pin {
+            let prefer_wan_bypass = crate::discovery::should_bypass_tun_for_v4(v4);
+            let phys_cand = if allow_phys_pin {
                 crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
-                    if crate::discovery::should_bypass_tun_for_v4(v4) {
+                    if prefer_wan_bypass {
                         crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(
                             v4,
                         )
@@ -1417,30 +1543,64 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
                 None
             };
             if let Some((local_v4, if_idx)) = phys_cand {
-                let sref = socket2::SockRef::from(&s2);
-                if allow_if_pin {
-                    crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
-                }
-                let bind_sa = SocketAddr::from((local_v4, 0));
-                if s2.bind(&bind_sa.into()).is_ok() {
-                    bound_phys = true;
-                } else if allow_if_pin {
-                    crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
+                let android_net_bound = crate::p2p::android_net::bind_sockref_to_android_network(
+                    &sref,
+                    Some(std::net::IpAddr::V4(local_v4)),
+                    Some(peer_addr.ip()),
+                    prefer_wan_bypass,
+                );
+                if !cfg!(target_os = "android") || !tun_active || android_net_bound {
+                    if allow_os_if_pin && !android_net_bound {
+                        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                    }
+                    let bind_sa = SocketAddr::from((local_v4, 0));
+                    if s2.bind(&bind_sa.into()).is_ok() {
+                        bound_phys = true;
+                    } else if allow_os_if_pin && !android_net_bound {
+                        crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
+                    }
                 }
             }
-        } else if allow_if_pin
-            && let std::net::IpAddr::V6(v6) = peer_addr.ip()
-            && crate::discovery::is_global_unicast_ipv6(v6)
-            && let Some((local_v6, if_idx)) =
-                crate::discovery::find_primary_physical_egress_v6_if_tun_active()
-        {
-            let sref = socket2::SockRef::from(&s2);
-            crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
-            let bind_sa = SocketAddr::from((local_v6, 0));
-            if s2.bind(&bind_sa.into()).is_ok() {
-                bound_phys = true;
-            } else {
-                crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
+            if !bound_phys && cfg!(target_os = "android") && has_android_net {
+                let _ = crate::p2p::android_net::bind_sockref_to_android_network(
+                    &sref,
+                    None,
+                    Some(peer_addr.ip()),
+                    prefer_wan_bypass,
+                );
+            }
+        } else if let std::net::IpAddr::V6(v6) = peer_addr.ip() {
+            let prefer_wan_bypass = crate::discovery::is_global_unicast_ipv6(v6);
+            if allow_phys_pin
+                && prefer_wan_bypass
+                && let Some((local_v6, if_idx)) =
+                    crate::discovery::find_primary_physical_egress_v6_if_tun_active()
+            {
+                let android_net_bound = crate::p2p::android_net::bind_sockref_to_android_network(
+                    &sref,
+                    Some(std::net::IpAddr::V6(local_v6)),
+                    Some(peer_addr.ip()),
+                    true,
+                );
+                if !cfg!(target_os = "android") || !tun_active || android_net_bound {
+                    if allow_os_if_pin && !android_net_bound {
+                        crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+                    }
+                    let bind_sa = SocketAddr::from((local_v6, 0));
+                    if s2.bind(&bind_sa.into()).is_ok() {
+                        bound_phys = true;
+                    } else if allow_os_if_pin && !android_net_bound {
+                        crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
+                    }
+                }
+            }
+            if !bound_phys && cfg!(target_os = "android") && has_android_net {
+                let _ = crate::p2p::android_net::bind_sockref_to_android_network(
+                    &sref,
+                    None,
+                    Some(peer_addr.ip()),
+                    prefer_wan_bypass,
+                );
             }
         }
         if !bound_phys {
@@ -1519,7 +1679,10 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
             if let Some(pkt_tok) = parse_hole_punch_probe_token(&buf[..n]) {
                 let tok_ok = match (pkt_tok, expected_punch_token) {
                     (tok, Some(exp)) if tok != 0 => tok == exp,
-                    (0, _) => src.ip() == peer_addr.ip(),
+                    (0, _) => {
+                        src.ip() == peer_addr.ip()
+                            || sibling_peers.iter().any(|s| s.ip() == src.ip())
+                    }
                     _ => false,
                 };
                 if tok_ok && (!prflx_latched || latched_peer != src) {
@@ -1541,17 +1704,10 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
             }
             let is_krp_magic = n >= FIN_WIRE_LEN && buf[0..2] == KRP_UDP_MAGIC;
             if !is_krp_magic {
-                // Peer-reflexive (`prflx`) port discovery: incoming packet from expected peer IP
-                // reveals the Host NAT's true external source port; latch and fire `SYN` directly to it!
-                if !prflx_latched || latched_peer != src {
-                    if latched_peer != src {
-                        cookie = None;
-                    }
-                    latched_peer = src;
-                    prflx_latched = true;
-                    let syn_now = encode_syn_packet(conn_id, cookie.as_ref());
-                    let _ = sock.send_to(&syn_now, latched_peer).await;
-                }
+                // Ignore non-KRP datagrams (such as late RFC 5389 STUN Binding Responses from a
+                // co-located `:17690` relay/STUN port on the same IP) so they never hijack
+                // `latched_peer` away from the real KRP listener; valid `0x15` hole-punch probes
+                // are already authenticated and handled by `parse_hole_punch_probe_token` above.
                 continue;
             }
             if buf[2] == UDP_PKT_STREAM_SYN_ACK && n >= SYN_WIRE_LEN && buf[3] == DIR_H2C {
@@ -1587,6 +1743,9 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
             io::ErrorKind::TimedOut,
             format!("UDP P2P stream handshake timed out ({peer_addr})"),
         ));
+    }
+    if let Some(lease) = claimed_lease {
+        let _ = lease.promote_to_stream();
     }
 
     // Keep the client UDP socket UNCONNECTED (Tailscale `magicsock` style) so mid-session peer
@@ -1658,6 +1817,13 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
         }
     });
 
+    let is_ovl = crate::p2p::env::NetworkEnvManager::global()
+        .current_snapshot()
+        .decide_target_route(latched_peer.ip())
+        .is_sdwan_overlay();
+    let quad_cc = Arc::new(crate::p2p::subtransport::SharedQuadCongestionState::new(
+        is_ovl,
+    ));
     spawn_stream_driver(
         conn_id,
         DIR_C2H,
@@ -1667,6 +1833,7 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
         Arc::clone(&io),
         Arc::clone(&wake),
         seg_rx,
+        Arc::clone(&quad_cc),
         None,
     );
 
@@ -1675,6 +1842,7 @@ pub async fn connect_udp_reliable_stream_with_nat_stride(
         peer_addr: latched_peer,
         peer_addr_state: Arc::clone(&peer_state),
         is_shared_mux: true,
+        congestion: quad_cc,
         fast_rx: Mutex::new(Some(fast_rx)),
     });
 
@@ -1868,6 +2036,13 @@ pub async fn connect_udp_reliable_stream_over_mux_with_nat_stride(
         mux_for_rx.unregister_outbound_client_stream(latched_peer, client_stream_reg_id);
     });
 
+    let is_ovl = crate::p2p::env::NetworkEnvManager::global()
+        .current_snapshot()
+        .decide_target_route(latched_peer.ip())
+        .is_sdwan_overlay();
+    let quad_cc = Arc::new(crate::p2p::subtransport::SharedQuadCongestionState::new(
+        is_ovl,
+    ));
     let mux_for_cleanup = Arc::clone(&mux);
     spawn_stream_driver(
         conn_id,
@@ -1878,6 +2053,7 @@ pub async fn connect_udp_reliable_stream_over_mux_with_nat_stride(
         Arc::clone(&io),
         Arc::clone(&wake),
         seg_rx,
+        Arc::clone(&quad_cc),
         Some(Box::new(move || {
             mux_for_cleanup.unregister_outbound_client_stream(latched_peer, client_stream_reg_id);
         })),
@@ -1888,6 +2064,7 @@ pub async fn connect_udp_reliable_stream_over_mux_with_nat_stride(
         peer_addr: latched_peer,
         peer_addr_state: Arc::clone(&peer_state),
         is_shared_mux: true,
+        congestion: quad_cc,
         fast_rx: Mutex::new(Some(fast_rx)),
     });
 
@@ -2548,5 +2725,61 @@ mod tests {
         let mcast: SocketAddr = "224.0.0.1:45123".parse().unwrap();
         assert!(!should_update_stream_peer_addr(cur_v4, unspec, true));
         assert!(!should_update_stream_peer_addr(cur_v4, mcast, true));
+    }
+
+    #[tokio::test]
+    async fn late_rfc5389_stun_response_from_same_ip_never_hijacks_latched_peer_on_verified_path() {
+        let host_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let host_addr = host_sock.local_addr().unwrap();
+        let (acceptor, mut accept_rx) = HostUdpStreamAcceptor::new();
+        let acc_c = Arc::clone(&acceptor);
+        let h_sock_c = Arc::clone(&host_sock);
+        let rx_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = h_sock_c.recv_from(&mut buf).await {
+                acc_c.handle_datagram(&buf[..n], peer, &h_sock_c);
+            }
+        });
+
+        // Co-located STUN port on the exact same IP (`127.0.0.1:<stun_port>`) injects a late
+        // RFC 5389 STUN Binding Response (`0x0101`, magic cookie `0x2112A442`) right as handshake starts.
+        let fake_stun_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_local = client_sock.local_addr().unwrap();
+        let mut late_stun = [0u8; 32];
+        late_stun[0..2].copy_from_slice(&[0x01, 0x01]);
+        late_stun[2..4].copy_from_slice(&12u16.to_be_bytes());
+        late_stun[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        fake_stun_sock
+            .send_to(&late_stun, client_local)
+            .await
+            .expect("inject queued late STUN packet");
+
+        let host_echo = tokio::spawn(async move {
+            let (mut hs, _) = accept_rx.recv().await.expect("accept verified path");
+            let mut got = [0u8; 16];
+            hs.read_exact(&mut got).await.unwrap();
+            hs.write_all(&got).await.unwrap();
+            hs.shutdown().await.unwrap();
+        });
+
+        let vpath = crate::p2p::candidate::VerifiedUdpPath::new(
+            client_sock,
+            host_addr,
+            Some(0x7788_99AA),
+            kuku_proto::P2pRouteClassWire::PhysicalWan,
+        );
+        let mut cs = connect_udp_reliable_stream_with_verified_path(vpath, Duration::from_secs(2))
+            .await
+            .expect("VerifiedUdpPath handshake must ignore late STUN packet and connect cleanly");
+        assert_eq!(cs.peer_addr, host_addr);
+        cs.write_all(b"verified-path-ok").await.unwrap();
+        cs.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        cs.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed, b"verified-path-ok");
+
+        host_echo.await.unwrap();
+        rx_task.abort();
     }
 }

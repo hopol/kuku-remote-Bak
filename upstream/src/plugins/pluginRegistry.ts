@@ -1,8 +1,11 @@
 import { useSyncExternalStore } from "react";
+import { migrateRetiredOfficialPluginConfigs } from "../utils/corePeripheralPreferences.ts";
 import {
   getOfficialPluginDescriptor,
   OFFICIAL_PLUGIN_CATALOG,
 } from "./officialCatalog.ts";
+
+export { migrateRetiredOfficialPluginConfigs };
 import {
   PLUGIN_ICON_WHITELIST,
   sanitizeLocalizedTextMap,
@@ -34,6 +37,15 @@ const RETIRED_OFFICIAL_PLUGIN_IDS = new Set<string>([
   "kuku.expert-tuning",
   "kuku.unattended-host",
   "kuku.virtual-display",
+  "kuku.file-tools",
+  "kuku.touch-keymap",
+  "kuku.hotkeys",
+  "kuku.codec-qos",
+  "kuku.host-totp",
+  "kuku.gamepad-vigem",
+  "kuku.mic-uplink",
+  "kuku.power-control",
+  "kuku.labs-gfx",
 ]);
 
 export function isRetiredOfficialPluginId(id: string): boolean {
@@ -258,18 +270,9 @@ export function detectLegacyPluginMigrations(
 
   pushIfNeeded("kuku.port-mapping", signals.hasPortMappingRules);
   pushIfNeeded("kuku.mcp-gateway", signals.hasMcpGatewayEnabled);
+  pushIfNeeded("kuku.piv-security", signals.hasPivBinding);
   pushIfNeeded("kuku.screen-wall", signals.hasScreenWallPins);
-  pushIfNeeded("kuku.power-control", signals.hasPowerWolOrWebhook);
-  pushIfNeeded("kuku.touch-keymap", signals.hasCustomTouchKeymapPlans);
-  pushIfNeeded("kuku.file-tools", signals.hasClipboardFileSyncOrFsScope);
-  pushIfNeeded("kuku.labs-gfx", signals.hasHybridGfxActive);
   pushIfNeeded("kuku.vm-kukuvm", signals.hasKuKuVmHosts);
-  pushIfNeeded(
-    "kuku.host-totp",
-    Boolean(signals.hasHostTotp || signals.hasHostTotpOrExpertPrefs)
-  );
-  pushIfNeeded("kuku.hotkeys", signals.hasCustomShortcutsOrBossKey);
-  pushIfNeeded("kuku.codec-qos", signals.hasCodecQosPrefs);
   return candidates;
 }
 
@@ -712,6 +715,7 @@ export function createPluginRegistryStore(
     }
   };
 
+  migrateRetiredOfficialPluginConfigs(storage);
   let snapshot: PluginsStateDocument = loadState();
   let installedPackageVersions: Record<string, string> = {};
   const memorySecrets = new Map<string, Record<string, string>>();
@@ -779,7 +783,7 @@ export function createPluginRegistryStore(
       const officialIds = new Set<string>(OFFICIAL_PLUGIN_CATALOG.map((d) => d.id));
       const nextPlugins: Record<string, PluginRuntimeState> = {};
       const nextCustomManifests: Record<string, InstalledCustomPluginManifest> =
-        profile === "store" ? {} : { ...(snapshot.customManifests ?? {}) };
+        profile === "store" ? {} : { ...snapshot.customManifests };
       let changed = false;
       let pkgChanged = false;
       const nextInstalledPackageVersions: Record<string, string> = {};
@@ -1058,7 +1062,7 @@ export function createPluginRegistryStore(
         }
         const nextPlugins = { ...snapshot.plugins };
         delete nextPlugins[id];
-        const nextCustomManifests = { ...(snapshot.customManifests ?? {}) };
+        const nextCustomManifests = { ...snapshot.customManifests };
         delete nextCustomManifests[id];
         delete installedPackageVersions[id];
         persistState({
@@ -1263,7 +1267,7 @@ export function createPluginRegistryStore(
       );
     },
     readRawPlainConfig: (id) => readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`),
-    readRawSecretConfig: (id) => ({ ...(memorySecrets.get(id) ?? {}) }),
+    readRawSecretConfig: (id) => ({ ...memorySecrets.get(id) }),
     hydratePluginConfig: (id, plain, secrets) => {
       if (plain && typeof plain === "object" && !Array.isArray(plain)) {
         const cleanPlain: Record<string, unknown> = {};
@@ -1295,7 +1299,7 @@ export function createPluginRegistryStore(
       if (!desc) {
         if (profile === "store" || !snapshot.plugins[id]) return {};
         const curPlain = readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
-        const curSecret: Record<string, string> = { ...(memorySecrets.get(id) ?? {}) };
+        const curSecret: Record<string, string> = { ...memorySecrets.get(id) };
         const schemaMap = new Map(
           (snapshot.customManifests?.[id]?.settingsSchema ?? []).map((f) => [f.key, f])
         );
@@ -1327,7 +1331,7 @@ export function createPluginRegistryStore(
         return { ...curPlain, ...curSecret } as Record<string, boolean | number | string>;
       }
       const curPlain = readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
-      const curSecret: Record<string, unknown> = { ...(memorySecrets.get(id) ?? {}) };
+      const curSecret: Record<string, unknown> = { ...memorySecrets.get(id) };
       const fieldMap = new Map(desc.settingsSchema.map((f) => [f.key, f]));
       for (const [k, v] of Object.entries(patch)) {
         const field = fieldMap.get(k);
@@ -1496,12 +1500,11 @@ export type PluginGatedWorkspaceSection =
 export function resolveActiveSectionForPlugins(
   section: PluginGatedWorkspaceSection,
   enabled: {
-    fileTools: boolean;
+    fileTools?: boolean;
     appLauncher: boolean;
     screenWall: boolean;
   }
 ): PluginGatedWorkspaceSection {
-  if (section === "transfer" && !enabled.fileTools) return "devices";
   if (section === "apps" && !enabled.appLauncher) return "devices";
   if (section === "wall" && !enabled.screenWall) return "devices";
   return section;

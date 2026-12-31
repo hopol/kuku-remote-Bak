@@ -21,9 +21,11 @@ import {
   useMemo,
   useRef,
   useState,
+  type Dispatch,
   type MutableRefObject,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
+  type SetStateAction,
 } from "react";
 import { capturePointerSafe, isIosClient, remoteApi } from "../api/remote";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
@@ -83,7 +85,7 @@ import {
   type StageViewportMetrics,
   type StageViewportState,
 } from "../utils/stageViewportEngine";
-import { KukuLogo, OfflineScreenArt } from "./Icons";
+import { KukuLogo, KukuVmLogo, OfflineScreenArt } from "./Icons";
 import {
   createSignalBarsStabilityState,
   stabilizeSignalBars,
@@ -105,8 +107,6 @@ import { MobileKeyboardDock } from "./MobileKeyboardDock";
 import { MobileControlCenter, type ControlCenterPage } from "./MobileControlCenter";
 import { LandscapeEdgeTriggers, MobileGestureGuide } from "./MobileGestureGuide";
 import { TouchVirtualMouseOverlay } from "./TouchVirtualMouseOverlay";
-import { usePluginEnabled } from "../plugins/pluginRegistry";
-import { PluginSlotErrorBoundary } from "../plugins/PluginSlotHost";
 import { PluginStageOverlay } from "../plugins/PluginStageOverlay";
 import {
   detectMultiTouchSwipe,
@@ -181,6 +181,7 @@ import { EndpointSwitchPopover, type EndpointSelectionPayload } from "./Endpoint
 import {
   computeFullscreenTargetDimensions,
   FitOscillationGuard,
+  shouldAcceptFitOscillationStreamSample,
 } from "../utils/fitWindowGuard";
 import { shouldAutoEnableHiDpi } from "../utils/secondDisplayEligibility";
 
@@ -230,7 +231,7 @@ interface RemoteStageViewProps {
   onOpenAllDisplaysInTabs?: (host: ConnectedHostView, targets: RemoteTargetSummary[]) => void;
   activeHost: ConnectedHostView | null;
   activeTarget: RemoteTargetSummary | null;
-  streamStats: { fps: number; w: number; h: number };
+  streamStats: { fps: number; w: number; h: number; sessionKey?: string };
   hasFirstFrame: boolean;
   streamStale: boolean;
   setStreamStale: (v: boolean) => void;
@@ -402,6 +403,7 @@ interface RemoteStageViewProps {
     attempt: number;
     maxAttempts: number;
     exhausted: boolean;
+    zeroFrameExhausted?: boolean;
   } | null;
   onRetryReconnectNow?: () => void;
   onSendNav: (
@@ -420,6 +422,8 @@ interface RemoteStageViewProps {
   } | null;
   onCancelPendingConnect?: () => void;
   stageViewportState?: StageViewportState;
+  fitWindowMap?: Record<string, boolean>;
+  onChangeFitWindowMap?: Dispatch<SetStateAction<Record<string, boolean>>>;
   stageMetricsRef?: MutableRefObject<StageViewportMetrics | null>;
   minimapCanvasRef?: RefObject<HTMLCanvasElement | null>;
   onChangeStageScaleMode?: (mode: StageScaleMode, options?: { transient?: boolean }) => void;
@@ -1094,6 +1098,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     pendingConnect = null,
     onCancelPendingConnect,
     stageViewportState = DEFAULT_STAGE_VIEWPORT_STATE,
+    fitWindowMap: fitWindowMapProp,
+    onChangeFitWindowMap: onChangeFitWindowMapProp,
     stageMetricsRef,
     minimapCanvasRef,
     onChangeStageScaleMode,
@@ -1407,10 +1413,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [touchKeymapStore, setTouchKeymapStore] = useState<TouchKeymapStoreState>(() =>
     loadTouchKeymapStore()
   );
-  const touchKeymapPluginEnabled = usePluginEnabled("kuku.touch-keymap");
-  const micUplinkPluginEnabled = usePluginEnabled("kuku.mic-uplink");
-  const labsGfxPluginEnabled = usePluginEnabled("kuku.labs-gfx");
-  const gamepadPluginEnabled = usePluginEnabled("kuku.gamepad-vigem");
   const pluginStageCursor = usePluginStageCursor();
   const pluginGestureBindings = usePluginGestureBindings();
   const pluginHudPolicy = usePluginHudPolicy();
@@ -1704,7 +1706,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     lagPopupOpen,
     stagePrefs.stageTopBarMode,
   ]);
-  const [fitWindowMap, setFitWindowMap] = useState<Record<string, boolean>>({});
+  const [uncontrolledFitWindowMap, setUncontrolledFitWindowMap] = useState<
+    Record<string, boolean>
+  >({});
+  const fitWindowMap = fitWindowMapProp ?? uncontrolledFitWindowMap;
+  const setFitWindowMap = onChangeFitWindowMapProp ?? setUncontrolledFitWindowMap;
   const [fitWindowPermanentMap, setFitWindowPermanentMap] = useState<Record<string, boolean>>({});
   const [sessionPinnedResShortMap, setSessionPinnedResShortMap] = useState<Record<string, number>>({});
   const [savedResPolicies, setSavedResPolicies] = useState<
@@ -1749,23 +1755,51 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   onTrackVirtualDisplayRef.current = onTrackVirtualDisplay;
   const onUntrackVirtualDisplayRef = useRef(onUntrackVirtualDisplay);
   onUntrackVirtualDisplayRef.current = onUntrackVirtualDisplay;
-  const fitWindowVddSessionRef = useRef<{
-    sessionKey: string;
-    hostId: string;
-    vddId: string;
-    origTargetId: string;
-    origSessionKey: string;
-  } | null>(null);
-  const fitWindowVddCreatingRef = useRef<string | null>(null);
+  const fitWindowVddSessionRef = useRef<
+    Map<
+      string,
+      {
+        sessionKey: string;
+        hostId: string;
+        vddId: string;
+        origTargetId: string;
+        origSessionKey: string;
+      }
+    >
+  >(new Map());
+  const fitWindowVddCreatingRef = useRef<Set<string>>(new Set());
   const fitWindowVddRemovingRef = useRef<Set<string>>(new Set());
   const fitWindowVddUnavailableShownRef = useRef<Set<string>>(new Set());
 
+  const findFitWindowVddSession = useCallback(
+    (hostId?: string | null, matchKeyOrTargetId?: string | null) => {
+      if (matchKeyOrTargetId) {
+        const direct = fitWindowVddSessionRef.current.get(matchKeyOrTargetId);
+        if (direct && (!hostId || direct.hostId === hostId)) return direct;
+      }
+      for (const session of fitWindowVddSessionRef.current.values()) {
+        if (hostId && session.hostId !== hostId) continue;
+        if (
+          !matchKeyOrTargetId ||
+          session.sessionKey === matchKeyOrTargetId ||
+          session.origSessionKey === matchKeyOrTargetId ||
+          session.vddId === matchKeyOrTargetId
+        ) {
+          return session;
+        }
+      }
+      return null;
+    },
+    []
+  );
+
   const teardownFitWindowVirtualDisplay = useCallback(
-    (hostOverride?: ConnectedHostView | null) => {
-      const session = fitWindowVddSessionRef.current;
+    (hostOverride?: ConnectedHostView | null, sessionKeyOverride?: string | null) => {
+      const targetHostId = hostOverride?.host_id ?? activeHostRef.current?.host_id ?? null;
+      const session = findFitWindowVddSession(targetHostId, sessionKeyOverride);
       if (!session) return;
       if (fitWindowVddRemovingRef.current.has(session.vddId)) return;
-      fitWindowVddSessionRef.current = null;
+      fitWindowVddSessionRef.current.delete(session.sessionKey);
       fitWindowVddRemovingRef.current.add(session.vddId);
       setFitWindowMap((prev) => {
         if (!prev[session.sessionKey] && !prev[session.origSessionKey]) return prev;
@@ -1803,39 +1837,45 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           fitWindowVddRemovingRef.current.delete(session.vddId);
         });
     },
-    []
+    [findFitWindowVddSession, setFitWindowMap]
   );
 
   useEffect(() => {
     if (
       stagePrefs.fitWindowDisplayTarget !== "virtual_experimental" &&
-      fitWindowVddSessionRef.current &&
       activeHostRef.current?.connected
     ) {
-      teardownFitWindowVirtualDisplay(activeHostRef.current);
+      const matching = findFitWindowVddSession(activeHostRef.current.host_id);
+      if (matching) {
+        teardownFitWindowVirtualDisplay(activeHostRef.current, matching.sessionKey);
+      }
     }
-  }, [stagePrefs.fitWindowDisplayTarget, teardownFitWindowVirtualDisplay]);
+  }, [
+    stagePrefs.fitWindowDisplayTarget,
+    findFitWindowVddSession,
+    teardownFitWindowVirtualDisplay,
+  ]);
 
   useEffect(() => {
     return () => {
-      const session = fitWindowVddSessionRef.current;
-      if (
-        session &&
-        activeHostRef.current?.connected &&
-        activeHostRef.current.host_id === session.hostId &&
-        !fitWindowVddRemovingRef.current.has(session.vddId)
-      ) {
-        fitWindowVddSessionRef.current = null;
-        fitWindowVddRemovingRef.current.add(session.vddId);
-        void remoteApi
-          .removeRemoteVirtualDisplay(session.hostId, session.vddId)
-          .then(() => {
-            onUntrackVirtualDisplayRef.current?.(session.hostId, session.vddId);
-          })
-          .catch(() => {})
-          .finally(() => {
-            fitWindowVddRemovingRef.current.delete(session.vddId);
-          });
+      for (const [key, session] of Array.from(fitWindowVddSessionRef.current.entries())) {
+        if (
+          activeHostRef.current?.connected &&
+          activeHostRef.current.host_id === session.hostId &&
+          !fitWindowVddRemovingRef.current.has(session.vddId)
+        ) {
+          fitWindowVddSessionRef.current.delete(key);
+          fitWindowVddRemovingRef.current.add(session.vddId);
+          void remoteApi
+            .removeRemoteVirtualDisplay(session.hostId, session.vddId)
+            .then(() => {
+              onUntrackVirtualDisplayRef.current?.(session.hostId, session.vddId);
+            })
+            .catch(() => {})
+            .finally(() => {
+              fitWindowVddRemovingRef.current.delete(session.vddId);
+            });
+        }
       }
     };
   }, []);
@@ -2204,20 +2244,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       autoVddAttemptedEpochRef.current = "";
       if (!reconnectStatus?.active) {
         autoVddSessionRef.current = null;
-        fitWindowVddSessionRef.current = null;
-        fitWindowVddCreatingRef.current = null;
-        fitWindowVddUnavailableShownRef.current.clear();
+        if (activeHost?.host_id) {
+          for (const [k, s] of Array.from(fitWindowVddSessionRef.current.entries())) {
+            if (s.hostId === activeHost.host_id) {
+              fitWindowVddSessionRef.current.delete(k);
+            }
+          }
+        }
         if (activeDesktopTargetKey) {
+          fitWindowVddCreatingRef.current.delete(activeDesktopTargetKey);
+          fitWindowVddUnavailableShownRef.current.delete(activeDesktopTargetKey);
           manualSessionResOverrideRef.current.delete(activeDesktopTargetKey);
           fitOscillationGuardRef.current.reset(activeDesktopTargetKey);
-        } else {
-          manualSessionResOverrideRef.current.clear();
-          fitOscillationGuardRef.current.resetAll();
         }
       }
       setHiDpiOverrideMap((prev) => (Object.keys(prev).length > 0 ? {} : prev));
       setHostSupportsHiDpiMap((prev) => (Object.keys(prev).length > 0 ? {} : prev));
-      if (activeDesktopTargetKey) {
+      if (activeHost && activeDesktopTargetKey) {
         autoHiDpiProbedRef.current.delete(activeDesktopTargetKey);
         setFitWindowMap((prev) =>
           prev[activeDesktopTargetKey] ? { ...prev, [activeDesktopTargetKey]: false } : prev
@@ -2228,14 +2271,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         setSessionPinnedResShortMap((prev) =>
           prev[activeDesktopTargetKey] ? { ...prev, [activeDesktopTargetKey]: 0 } : prev
         );
-      } else {
+      } else if (!activeHost) {
         autoHiDpiProbedRef.current.clear();
-        setFitWindowMap({});
         setFitWindowPermanentMap({});
         setSessionPinnedResShortMap({});
       }
     }
-  }, [activeHost?.connected, activeDesktopTargetKey, reconnectStatus?.active]);
+  }, [activeHost?.connected, activeHost?.host_id, activeDesktopTargetKey, reconnectStatus?.active, setFitWindowMap]);
 
   // Automatic resolution policy application on every connect / reconnect:
   // - `on_connect`: Automatically switches the controlled display to the saved resolution (or `fit_window` / `match_mobile`).
@@ -2776,14 +2818,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       if (autoFitFrom1To1FullscreenRef.current?.sessionKey === activeDesktopSessionKey) {
         autoFitFrom1To1FullscreenRef.current = null;
       }
-      if (
-        fitWindowVddSessionRef.current &&
-        activeHost?.connected &&
-        fitWindowVddSessionRef.current.hostId === activeHost.host_id &&
-        (activeTarget?.id === fitWindowVddSessionRef.current.vddId ||
-          activeDesktopSessionKey === fitWindowVddSessionRef.current.origSessionKey)
-      ) {
-        teardownFitWindowVirtualDisplay(activeHost);
+      const matchingVddSession = activeHost?.connected
+        ? findFitWindowVddSession(activeHost.host_id, activeDesktopSessionKey) ??
+          findFitWindowVddSession(activeHost.host_id, activeTarget?.id)
+        : null;
+      if (matchingVddSession && activeHost?.connected) {
+        teardownFitWindowVirtualDisplay(activeHost, matchingVddSession.sessionKey);
       } else if (
         restoreHostResolution &&
         activeHost?.connected &&
@@ -2963,8 +3003,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           return;
         }
         if (
-          fitWindowVddCreatingRef.current ||
-          fitWindowVddSessionRef.current?.hostId === hostId
+          fitWindowVddCreatingRef.current.has(activeDesktopSessionKey) ||
+          findFitWindowVddSession(hostId)
         ) {
           return;
         }
@@ -2986,7 +3026,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           targetFpsRef.current > 60
             ? Math.min(144, Math.max(60, Math.round(targetFpsRef.current)))
             : 60;
-        fitWindowVddCreatingRef.current = origSessionKey;
+        fitWindowVddCreatingRef.current.add(origSessionKey);
         void remoteApi
           .createRemoteVirtualDisplay(
             hostId,
@@ -3021,13 +3061,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
               return;
             }
             const vddSessionKey = `${hostId}::${newest.id}`;
-            fitWindowVddSessionRef.current = {
+            fitWindowVddSessionRef.current.set(vddSessionKey, {
               sessionKey: vddSessionKey,
               hostId,
               vddId: newest.id,
               origTargetId,
               origSessionKey,
-            };
+            });
             lastFitReqRef.current = { key: vddSessionKey, w: vddW, h: vddH };
             setFitWindowMap((prev) => ({
               ...prev,
@@ -3060,9 +3100,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             }
           })
           .finally(() => {
-            if (fitWindowVddCreatingRef.current === origSessionKey) {
-              fitWindowVddCreatingRef.current = null;
-            }
+            fitWindowVddCreatingRef.current.delete(origSessionKey);
           });
         return;
       }
@@ -3381,13 +3419,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           : restoreW > 0 && restoreH > 0
           ? savedForSession?.hiDpi ?? null
           : null;
-      if (
-        fitWindowVddSessionRef.current &&
-        fitWindowVddSessionRef.current.hostId === autoFit.hostId &&
-        (fitWindowVddSessionRef.current.sessionKey === autoFit.sessionKey ||
-          fitWindowVddSessionRef.current.origSessionKey === autoFit.sessionKey)
-      ) {
-        teardownFitWindowVirtualDisplay(activeHostRef.current);
+      const autoFitVddSession = findFitWindowVddSession(autoFit.hostId, autoFit.sessionKey);
+      if (autoFitVddSession) {
+        teardownFitWindowVirtualDisplay(activeHostRef.current, autoFitVddSession.sessionKey);
       } else if (
         !(
           stagePrefs.fitWindowDisplayTarget === "virtual_experimental" &&
@@ -4606,7 +4640,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     }
     const sw = streamStats.w;
     const sh = streamStats.h;
-    if (sw <= 0 || sh <= 0) return;
+    if (
+      !shouldAcceptFitOscillationStreamSample({
+        activeSessionKey: activeDesktopTargetKey,
+        sampleSessionKey: streamStats.sessionKey,
+        hasFirstFrame,
+        streamW: sw,
+        streamH: sh,
+      })
+    ) {
+      return;
+    }
     if (!stageForceNative1To1 && qualityPreset !== "original") {
       const refRes = latestTargetResRef.current;
       const refW = refRes?.[0] ?? 0;
@@ -4623,8 +4667,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     activeHost?.connected,
     hasActiveTarget,
     isTargetRunning,
+    hasFirstFrame,
     streamStats.w,
     streamStats.h,
+    streamStats.sessionKey,
     stageForceNative1To1,
     qualityPreset,
     handleFitOscillationSample,
@@ -4988,13 +5034,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           preferYuv444={preferYuv444}
           liveYuv444={liveYuv444}
           onTogglePreferYuv444={onTogglePreferYuv444}
-          hybridGfxEnabled={labsGfxPluginEnabled && hybridGfxEnabled}
-          liveHybridGfxActive={labsGfxPluginEnabled && liveHybridGfxActive}
+          hybridGfxEnabled={hybridGfxEnabled}
+          liveHybridGfxActive={liveHybridGfxActive}
           hybridPipelineMode={hybridPipelineMode}
           hybridSharpCoveragePct={hybridSharpCoveragePct}
           hybridTileKbps={hybridTileKbps}
           hybridTileDecodeMs={hybridTileDecodeMs}
-          onToggleHybridGfx={labsGfxPluginEnabled ? onToggleHybridGfx : undefined}
+          onToggleHybridGfx={onToggleHybridGfx}
           dataSaver={dataSaver}
           onToggleDataSaver={onToggleDataSaver}
           preferredCodec={preferredCodec}
@@ -5045,27 +5091,19 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onToggleRotateScreen={onToggleRotateScreen}
           viewport={viewport}
           onResetViewport={onResetViewport}
-          gamepadConnected={gamepadPluginEnabled && gamepadConnected}
+          gamepadConnected={gamepadConnected}
           activeKeymap={activeKeymap}
           presets={presets}
           onToggleKeymapMaster={onToggleKeymapMaster}
-          touchKeymapEnabled={touchKeymapPluginEnabled && touchKeymapStore.enabled}
-          onToggleTouchKeymap={
-            touchKeymapPluginEnabled
-              ? () => updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
-              : undefined
+          touchKeymapEnabled={touchKeymapStore.enabled}
+          onToggleTouchKeymap={() =>
+            updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
           }
-          onOpenTouchKeymapEditor={
-            touchKeymapPluginEnabled
-              ? () => {
-                  setTouchKeymapEditingPlan(activeTouchKeymapPlan);
-                  setTouchKeymapEditorOpen(true);
-                }
-              : undefined
-          }
-          onOpenTouchKeymapPlans={
-            touchKeymapPluginEnabled ? () => setTouchKeymapDrawerOpen(true) : undefined
-          }
+          onOpenTouchKeymapEditor={() => {
+            setTouchKeymapEditingPlan(activeTouchKeymapPlan);
+            setTouchKeymapEditorOpen(true);
+          }}
+          onOpenTouchKeymapPlans={() => setTouchKeymapDrawerOpen(true)}
           stickyModifiers={stickyModifiers}
           onToggleStickyModifier={onToggleStickyModifier}
           onTapVirtualHidKey={(u) => onTapVirtualHidKey?.(u)}
@@ -5084,12 +5122,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           portMappingActiveCount={portMappingActiveCount}
           remoteAudioEnabled={remoteAudioEnabled}
           onToggleRemoteAudio={onToggleRemoteAudio}
-          micUplinkActive={micUplinkPluginEnabled && micUplinkActive}
-          micUplinkSupported={micUplinkPluginEnabled ? micUplinkSupported : false}
+          micUplinkActive={micUplinkActive}
+          micUplinkSupported={micUplinkSupported}
           micUplinkMode={micUplinkMode}
-          onToggleMicUplink={micUplinkPluginEnabled ? onToggleMicUplink : undefined}
-          onMicUplinkPttChange={micUplinkPluginEnabled ? onMicUplinkPttChange : undefined}
-          onChangeMicUplinkMode={micUplinkPluginEnabled ? onChangeMicUplinkMode : undefined}
+          onToggleMicUplink={onToggleMicUplink}
+          onMicUplinkPttChange={onMicUplinkPttChange}
+          onChangeMicUplinkMode={onChangeMicUplinkMode}
           hostMuted={hostMuted}
           onToggleHostMuted={onToggleHostMuted}
           blackoutEnabled={blackoutEnabled}
@@ -5144,6 +5182,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             ? handDragging
               ? "grabbing"
               : "grab"
+            : viewOnlyMode && !isMobile
+            ? "default"
             : desktopLockedPointerActive || relativeMouseLocked
             ? "none"
             : !hostCursorHidden && remoteCursorCss === "none"
@@ -5154,6 +5194,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           const desktopRemoteCursorActive =
             isDesktopTarget &&
             !isMobile &&
+            !viewOnlyMode &&
             !handPanActive &&
             !desktopLockedPointerActive &&
             !relativeMouseLocked;
@@ -5929,7 +5970,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         {/* Popover A: Signal Button Details (Live Latency RTT + FPS + Speed + Codec + Encryption + Copy All) */}
                         {signalPopupOpen && (
                           <div
-                            className="kr-kuku-floating-ctl"
+                            className="kr-kuku-floating-ctl kr-stage-signal-popup"
                             onPointerDown={(e) => e.stopPropagation()}
                             onWheel={(e) => e.stopPropagation()}
                             onTouchMove={(e) => e.stopPropagation()}
@@ -5953,8 +5994,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               padding: "13px 15px 11px",
                               borderRadius: 14,
                               background: "rgba(22, 24, 34, 0.96)",
-                              backdropFilter: "blur(16px)",
-                              WebkitBackdropFilter: "blur(16px)",
+                              backdropFilter:
+                                typeof document !== "undefined" &&
+                                document.documentElement?.dataset?.iosLegacyBackdrop === "1"
+                                  ? "none"
+                                  : "blur(16px)",
+                              WebkitBackdropFilter:
+                                typeof document !== "undefined" &&
+                                document.documentElement?.dataset?.iosLegacyBackdrop === "1"
+                                  ? "none"
+                                  : "blur(16px)",
                               border: "1px solid rgba(255, 255, 255, 0.14)",
                               boxShadow: "0 16px 38px rgba(0, 0, 0, 0.62)",
                               color: "#f4f4f5",
@@ -6800,7 +6849,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     <div className="kr-stage-placeholder ku-stage-wait">
                       <Card className="ku-stage-status">
                         <div className="flex min-w-0 items-center gap-3">
-                          {isStopped ? <OfflineScreenArt size={38} /> : <KukuLogo size={38} />}
+                          {isStopped ? (
+                            <OfflineScreenArt size={38} />
+                          ) : activeTarget.capabilities.node_kind === "kuku_vm_instance" ? (
+                            <KukuVmLogo size={38} />
+                          ) : (
+                            <KukuLogo size={38} />
+                          )}
                           <div className="min-w-0 flex-1">
                             <div className="truncate text-base font-semibold" title={activeTarget.name}>{activeTarget.name}</div>
                             <div className="truncate text-xs text-muted-foreground" title={activeHost.host_name}>
@@ -6819,11 +6874,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             ? t("stage.stoppedOverlay")
                             : isStarting
                             ? t("stage.bootingOverlay", { name: activeTarget.name })
+                            : !hasFirstFrame && (streamStale || showZeroFrameDiagHint)
+                            ? t("stage.zeroFrameWaitingTitle")
                             : streamStale
                             ? t("stage.reconnecting")
                             : t("desk.stageProgress", { name: activeTarget.name })}
                         </div>
-                        {!isStopped && !isStarting && !streamStale && !isMobile && (
+                        {!isStopped && !isStarting && !streamStale && !showZeroFrameDiagHint && !isMobile && (
                           <ol aria-label={t("desk.stageDetails")} className="grid gap-2 border-t border-border pt-3 text-xs text-muted-foreground">
                             <li><Check />{t("proHome.connStep1")}</li>
                             <li><Check />{t("proHome.connStep2")}</li>
@@ -6850,14 +6907,40 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             )}
                           </div>
                         )}
-                        {isStopped && activeTarget.capabilities.android?.supports_vm_lifecycle && (
-                          <Button variant="default" size="sm"
-                            type="button"
-                            className="kr-kuku-floating-ctl self-center"
-                            onClick={() => onStartTarget(activeHost.host_id, activeTarget.id)}
-                          >
-                            {t("stage.startNowBtn")}
-                          </Button>
+                        {isStopped && (
+                          <div className="flex flex-wrap items-center justify-center gap-2">
+                            {activeTarget.capabilities.android?.supports_vm_lifecycle && (
+                              <Button variant="default" size="sm"
+                                type="button"
+                                className="kr-kuku-floating-ctl"
+                                onClick={() => onStartTarget(activeHost.host_id, activeTarget.id)}
+                              >
+                                {t("stage.startNowBtn")}
+                              </Button>
+                            )}
+                            {onOpenEndpointSwitchForHost && activeHost?.host_id && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                type="button"
+                                className="kr-kuku-floating-ctl"
+                                onClick={() => onOpenEndpointSwitchForHost(activeHost.host_id)}
+                              >
+                                {t("endpointSwitch.switchRouteBtn")}
+                              </Button>
+                            )}
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              type="button"
+                              className="kr-kuku-floating-ctl"
+                              onClick={() => (onDisconnectSession ?? onBackToDevices)()}
+                            >
+                              {onDisconnectSession
+                                ? t("stage.disconnectAndBackBtn")
+                                : t("stage.backToDevicesShort")}
+                            </Button>
+                          </div>
                         )}
 
                         {!isStopped && (streamStale || showZeroFrameDiagHint) && !isHandoffHolding && (
@@ -6882,6 +6965,32 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             >
                               {t("stage.reconnectBtn")}
                             </Button>
+                            {(zeroFrameSlowHint || showZeroFrameDiagHint) &&
+                              onOpenEndpointSwitchForHost &&
+                              activeHost?.host_id && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  type="button"
+                                  className="kr-kuku-floating-ctl"
+                                  onClick={() => onOpenEndpointSwitchForHost(activeHost.host_id)}
+                                >
+                                  {t("endpointSwitch.switchRouteBtn")}
+                                </Button>
+                              )}
+                            {(zeroFrameSlowHint || showZeroFrameDiagHint || streamStale) && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                type="button"
+                                className="kr-kuku-floating-ctl"
+                                onClick={() => (onDisconnectSession ?? onBackToDevices)()}
+                              >
+                                {onDisconnectSession
+                                  ? t("stage.disconnectAndBackBtn")
+                                  : t("stage.backToDevicesShort")}
+                              </Button>
+                            )}
                           </div>
                         )}
                       </Card>
@@ -7030,7 +7139,18 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         </>
                       ) : (
                         <>
-                          <h2 className="text-base font-semibold">{t("kuku.reconnectExhaustedTitle")}</h2>
+                          <h2 className="text-base font-semibold">
+                            {reconnectStatus.zeroFrameExhausted
+                              ? t("kuku.reconnectZeroFrameExhaustedTitle")
+                              : t("kuku.reconnectExhaustedTitle")}
+                          </h2>
+                          {reconnectStatus.zeroFrameExhausted && (
+                            <p className="max-w-xs text-center text-xs leading-relaxed text-muted-foreground">
+                              {t("kuku.reconnectZeroFrameExhaustedDesc", {
+                                max: reconnectStatus.maxAttempts,
+                              })}
+                            </p>
+                          )}
                           <div className="flex flex-wrap items-center justify-center gap-2">
                             <Button type="button" onClick={() => onRetryReconnectNow?.()}>
                               {t("kuku.reconnectRetryBtn")}
@@ -7602,8 +7722,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   )}
 
                 {/* Touch Virtual Key Mapping Overlay (buttons, 8-way joystick, combos, macros) */}
-                {touchKeymapPluginEnabled &&
-                  hasFirstFrame &&
+                {hasFirstFrame &&
                   activeHost.connected &&
                   !isStopped &&
                   !viewOnlyMode &&
@@ -7611,7 +7730,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   !touchKeymapEditorOpen &&
                   !mobileKeyboardOpen &&
                   stageWrapRef && (
-                    <PluginSlotErrorBoundary pluginId="kuku.touch-keymap">
+                    <PanelErrorBoundary>
                       <Suspense fallback={null}>
                         <LazyTouchKeymapOverlay
                           t={t}
@@ -7652,7 +7771,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           onReleaseAll={() => onKeymapReleaseAll?.()}
                         />
                       </Suspense>
-                    </PluginSlotErrorBoundary>
+                    </PanelErrorBoundary>
                   )}
 
                 {/* Floating mouse for direct touch */}
@@ -8563,7 +8682,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onToggleSmartMacWinMap={() => onToggleSmartMacWinMap?.()}
                     winToMacModifierMap={winToMacModifierMap}
                     onToggleWinToMacModifierMap={onToggleWinToMacModifierMap}
-                    gamepadConnected={gamepadPluginEnabled && gamepadConnected}
+                    gamepadConnected={gamepadConnected}
                     viewOnlyMode={viewOnlyMode}
                     onToggleViewOnlyMode={() => onToggleViewOnlyMode?.()}
                     landscapeRotated={isLandscapeStage}
@@ -8609,38 +8728,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     activeKeymap={activeKeymap}
                     onToggleKeymapMaster={() => onToggleKeymapMaster?.()}
                     onSelectPreset={(p) => onSelectPreset?.(p)}
-                    touchKeymapStore={touchKeymapPluginEnabled ? touchKeymapStore : undefined}
-                    activeTouchKeymapPlan={touchKeymapPluginEnabled ? activeTouchKeymapPlan : undefined}
-                    onToggleTouchKeymap={
-                      touchKeymapPluginEnabled
-                        ? () => updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
-                        : undefined
+                    touchKeymapStore={touchKeymapStore}
+                    activeTouchKeymapPlan={activeTouchKeymapPlan}
+                    onToggleTouchKeymap={() =>
+                      updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
                     }
-                    onSelectTouchKeymapPlan={
-                      touchKeymapPluginEnabled ? handleSelectTouchKeymapPlan : undefined
+                    onSelectTouchKeymapPlan={handleSelectTouchKeymapPlan}
+                    onChangeTouchKeymapOpacity={(opacity) =>
+                      updateTouchKeymapStore((prev) => ({ ...prev, globalOpacity: opacity }))
                     }
-                    onChangeTouchKeymapOpacity={
-                      touchKeymapPluginEnabled
-                        ? (opacity) =>
-                            updateTouchKeymapStore((prev) => ({ ...prev, globalOpacity: opacity }))
-                        : undefined
+                    onChangeTouchKeymapSettings={(patch) =>
+                      updateTouchKeymapStore((prev) => ({ ...prev, ...patch }))
                     }
-                    onChangeTouchKeymapSettings={
-                      touchKeymapPluginEnabled
-                        ? (patch) => updateTouchKeymapStore((prev) => ({ ...prev, ...patch }))
-                        : undefined
-                    }
-                    onOpenTouchKeymapEditor={
-                      touchKeymapPluginEnabled
-                        ? () => {
-                            setTouchKeymapEditingPlan(activeTouchKeymapPlan);
-                            setTouchKeymapEditorOpen(true);
-                          }
-                        : undefined
-                    }
-                    onOpenTouchKeymapPlans={
-                      touchKeymapPluginEnabled ? () => setTouchKeymapDrawerOpen(true) : undefined
-                    }
+                    onOpenTouchKeymapEditor={() => {
+                      setTouchKeymapEditingPlan(activeTouchKeymapPlan);
+                      setTouchKeymapEditorOpen(true);
+                    }}
+                    onOpenTouchKeymapPlans={() => setTouchKeymapDrawerOpen(true)}
                     autoClipboard={autoClipboard}
                     onToggleAutoClipboard={onToggleAutoClipboard}
                     onPushClipboard={onPushClipboard}
@@ -8681,8 +8785,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   />
                 </>
               )}
-              {touchKeymapPluginEnabled && touchKeymapEditorOpen && stageWrapRef && (
-                <PluginSlotErrorBoundary pluginId="kuku.touch-keymap">
+              {touchKeymapEditorOpen && stageWrapRef && (
+                <PanelErrorBoundary>
                   <Suspense fallback={null}>
                     <LazyTouchKeymapEditor
                   t={t}
@@ -8738,10 +8842,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   }}
                 />
                   </Suspense>
-                </PluginSlotErrorBoundary>
+                </PanelErrorBoundary>
               )}
-              {touchKeymapPluginEnabled && touchKeymapDrawerOpen && (
-                <PluginSlotErrorBoundary pluginId="kuku.touch-keymap">
+              {touchKeymapDrawerOpen && (
+                <PanelErrorBoundary>
                   <Suspense fallback={null}>
                     <LazyTouchKeymapPlanDrawer
                   t={t}
@@ -8872,7 +8976,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   }}
                 />
                   </Suspense>
-                </PluginSlotErrorBoundary>
+                </PanelErrorBoundary>
               )}
             </>
           );
@@ -8905,7 +9009,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             </ol>
             <p role="status" className="text-xs text-muted-foreground">{t("stage.fastConnectingHint")}</p>
             <div className="flex flex-wrap items-center justify-center gap-2">
-              {pendingSlowHint && onOpenEndpointSwitchForPending && (
+              {pendingSlowHint && Boolean(pendingConnect.hostId) && onOpenEndpointSwitchForPending && (
                 <Button
                   type="button"
                   variant="secondary"

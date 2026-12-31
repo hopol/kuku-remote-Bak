@@ -1512,6 +1512,10 @@ export const remoteApi = {
     return invoke<SelfHostedRelayNode[]>("remove_self_hosted_relay", { id });
   },
 
+  savedHostPresence(hostId: string): Promise<boolean | null> {
+    return invoke<boolean | null>("saved_host_presence", { hostId });
+  },
+
   probeSelfHostedRelay(params: {
     id?: string | null;
     wsUrl?: string | null;
@@ -1688,6 +1692,21 @@ export const remoteApi = {
     }).catch(() => {});
   },
 
+  cancelPendingDirectConnect(
+    hostId?: string | null,
+    addr?: string | null
+  ): Promise<boolean> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve(false);
+    }
+    return invoke<boolean>("cancel_pending_direct_connect", {
+      hostId: hostId ?? null,
+      addr: addr ?? null,
+    })
+      .then((ok) => Boolean(ok))
+      .catch(() => false);
+  },
+
   setNativePointerLock(
     locked: boolean,
     fixXPct = 0.5,
@@ -1850,6 +1869,10 @@ export const remoteApi = {
 
   disconnectRemoteHost(hostId: string): Promise<void> {
     return invoke<void>("disconnect_remote_host", { hostId });
+  },
+
+  setFileTransferHosts(hostIds: string[]): Promise<void> {
+    return invoke<void>("set_file_transfer_hosts", { hostIds });
   },
 
   /**
@@ -3068,7 +3091,7 @@ export const remoteApi = {
   },
 
   desktopUnlock(hostId: string, targetId: string, hostKey: string, password: string | null) {
-    return invoke<boolean>("desktop_unlock", { hostId, targetId, hostKey, password });
+    return invoke<boolean | null>("desktop_unlock", { hostId, targetId, hostKey, password });
   },
 
   sendRemoteKeyCombo(hostId: string, targetId: string, combo: string): Promise<string> {
@@ -4421,11 +4444,16 @@ export const remoteApi = {
   setKeepAwakePreferences(opts: {
     enabled?: boolean | null;
     preventLidSleep?: boolean | null;
+    onlyOnAcPower?: boolean | null;
   }): Promise<KeepAwakeStatus> {
-    return invoke<KeepAwakeStatus>("set_keep_awake_preferences", {
+    const payload: Record<string, boolean | null> = {
       enabled: opts.enabled ?? null,
       preventLidSleep: opts.preventLidSleep ?? null,
-    });
+    };
+    if (opts.onlyOnAcPower !== undefined) {
+      payload.onlyOnAcPower = opts.onlyOnAcPower;
+    }
+    return invoke<KeepAwakeStatus>("set_keep_awake_preferences", payload);
   },
 
   installMacosPreloginService(): Promise<import("../types/remote").MacosPreloginStatus> {
@@ -5225,6 +5253,36 @@ export function isIosClient(): boolean {
   return /iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
 }
 
+/**
+ * Returns `true` on iOS/iPadOS `< 17` (e.g. iOS 16.4.1) where WebKit's isolated `GPUProcess`
+ * suffers IOSurface exhaustion, backdrop blur bleed, and Jetsam white-screen crashes when heavy
+ * `backdrop-filter: blur(...)` overlays composite over a live 2D/VideoFrame `<canvas>` (#127).
+ */
+export function isLegacyIosClient(
+  uaOverride?: string,
+  maxTouchPointsOverride?: number
+): boolean {
+  const ua =
+    uaOverride ?? (typeof navigator !== "undefined" ? navigator.userAgent || "" : "");
+  const touchPoints =
+    maxTouchPointsOverride ??
+    (typeof navigator !== "undefined" ? navigator.maxTouchPoints ?? 0 : 0);
+  const isIosUa =
+    /iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && touchPoints > 1);
+  if (!isIosUa) return false;
+  const osMatch = ua.match(/(?:CPU (?:iPhone )?OS|iPhone OS)\s+(\d+)_/i);
+  if (osMatch) {
+    const major = Number.parseInt(osMatch[1], 10);
+    return Number.isFinite(major) && major > 0 && major < 17;
+  }
+  const verMatch = ua.match(/\bVersion\/(\d+)\./i);
+  if (verMatch) {
+    const major = Number.parseInt(verMatch[1], 10);
+    return Number.isFinite(major) && major > 0 && major < 17;
+  }
+  return false;
+}
+
 export function isIpadClient(): boolean {
   return (
     typeof navigator !== "undefined" &&
@@ -5759,11 +5817,14 @@ async function callCloudPluginMarketJson<T>(
   if (authToken && authToken.trim()) {
     headers.authorization = `Bearer ${authToken.trim()}`;
   }
-  const resp = await fetch(`${base}${path}`, {
+  const init: RequestInit = {
     method,
     headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  };
+  if (body !== undefined && method !== "GET") {
+    init.body = JSON.stringify(body);
+  }
+  const resp = await fetch(`${base}${path}`, init);
   const text = await resp.text();
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}${text ? `: ${text.slice(0, 120)}` : ""}`);

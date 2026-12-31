@@ -104,9 +104,13 @@ pub struct PortMappingRuleRuntimeView {
     pub failure: Option<PortMappingFailureDetail>,
 }
 
+fn default_port_mapping_bool_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortMappingUpsertInput {
-    #[serde(default)]
+    #[serde(default, alias = "id")]
     pub rule_id: Option<String>,
     pub device_id: String,
     pub name: String,
@@ -115,7 +119,9 @@ pub struct PortMappingUpsertInput {
     pub local_port: u16,
     pub target_host: String,
     pub target_port: u16,
+    #[serde(default = "default_port_mapping_bool_true")]
     pub enabled: bool,
+    #[serde(default = "default_port_mapping_bool_true")]
     pub auto_start: bool,
     #[serde(default)]
     pub max_streams: Option<u16>,
@@ -2259,7 +2265,10 @@ mod tests {
         .expect("controller should connect to test host");
 
         let coord = PortMappingCoordinator::load(&dir);
-        let p_manual = PortMappingCoordinator::pick_free_local_port(Some("127.0.0.1"), None).unwrap();
+        let base_pref = 34_100 + ((uuid::Uuid::new_v4().as_u128() as u16) % 10_000);
+        let p_manual =
+            PortMappingCoordinator::pick_free_local_port(Some("127.0.0.1"), Some(base_pref))
+                .unwrap();
         let mut r_manual_in = tcp_input(host_id, "Manual Only", p_manual);
         r_manual_in.auto_start = false;
         let r_manual = coord.upsert_rule(r_manual_in).unwrap();
@@ -2327,5 +2336,95 @@ mod tests {
         cli.disconnect();
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&host_dir);
+    }
+
+    #[test]
+    fn port_mapping_rules_json_persists_tcp_and_socks5_and_recovers_from_corruption() {
+        let dir = temp_dir("persist-roundtrip");
+        let rules_path = dir.join(RULES_FILE_NAME);
+        fs::write(&rules_path, b"{broken-json").unwrap();
+
+        // Corrupt port_mapping_rules.json falls back cleanly to an empty store.
+        let coord = PortMappingCoordinator::load(&dir);
+        assert!(coord.list_device_ids_with_rules().is_empty());
+
+        let tcp_rule = coord
+            .upsert_rule(tcp_input("dev-alpha", "SSH Tunnel", 22022))
+            .unwrap();
+        let socks_rule = coord
+            .upsert_rule(PortMappingUpsertInput {
+                rule_id: None,
+                device_id: "dev-alpha".to_owned(),
+                name: "SOCKS5 Proxy".to_owned(),
+                mode: PortMappingMode::Socks5,
+                bind_ip: "127.0.0.1".to_owned(),
+                local_port: 10808,
+                target_host: "127.0.0.1".to_owned(),
+                target_port: 1080,
+                enabled: true,
+                auto_start: true,
+                max_streams: Some(32),
+                preset_tag: Some("socks5".to_owned()),
+            })
+            .unwrap();
+
+        assert!(rules_path.is_file());
+        let raw = fs::read_to_string(&rules_path).unwrap();
+        assert!(raw.contains(r#""mode": "tcp""#));
+        assert!(raw.contains(r#""mode": "socks5""#));
+
+        // Reloading from disk preserves both rules and tombstones on deletion.
+        let reloaded = PortMappingCoordinator::load(&dir);
+        assert_eq!(reloaded.list_device_ids_with_rules(), vec!["dev-alpha".to_owned()]);
+        reloaded.delete_rule(&tcp_rule.rule_id).unwrap();
+
+        let reloaded2 = PortMappingCoordinator::load(&dir);
+        let snap = reloaded2.export_sync_snapshot();
+        assert_eq!(snap.rules.len(), 1);
+        assert_eq!(snap.rules[0].rule_id, socks_rule.rule_id);
+        assert_eq!(snap.rules[0].mode, PortMappingMode::Socks5);
+        assert!(snap.deleted_ids.contains_key(&tcp_rule.rule_id));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_mapping_upsert_input_defaults_missing_auto_start_and_accepts_id_alias() {
+        // Regression for fb_929174db: plugin/older payloads omitting `auto_start` (or sending
+        // `id` instead of `rule_id`) must deserialize cleanly instead of failing Tauri command
+        // argument deserialization with `missing field 'auto_start'`.
+        let create_payload = serde_json::json!({
+            "device_id": "dev-plugin",
+            "name": "Web",
+            "mode": "tcp",
+            "bind_ip": "127.0.0.1",
+            "local_port": 8080,
+            "target_host": "127.0.0.1",
+            "target_port": 8080,
+            "enabled": true
+        });
+        let parsed_create: PortMappingUpsertInput =
+            serde_json::from_value(create_payload).expect("missing auto_start must default true");
+        assert_eq!(parsed_create.rule_id, None);
+        assert!(parsed_create.enabled);
+        assert!(parsed_create.auto_start);
+
+        let edit_payload = serde_json::json!({
+            "id": "pm-existing-1",
+            "device_id": "dev-plugin",
+            "name": "SSH",
+            "mode": "tcp",
+            "bind_ip": "127.0.0.1",
+            "local_port": 2222,
+            "target_host": "127.0.0.1",
+            "target_port": 22,
+            "enabled": false,
+            "auto_start": false
+        });
+        let parsed_edit: PortMappingUpsertInput =
+            serde_json::from_value(edit_payload).expect("id alias must map to rule_id");
+        assert_eq!(parsed_edit.rule_id.as_deref(), Some("pm-existing-1"));
+        assert!(!parsed_edit.enabled);
+        assert!(!parsed_edit.auto_start);
     }
 }

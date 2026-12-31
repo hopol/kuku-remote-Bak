@@ -1,7 +1,7 @@
 export interface DesktopUnlockPreference {
   enabled: boolean;
   password: string;
-  // Legacy entries remain manual until the owner re-enters the password on a paired host.
+  // Legacy entries may be bound when the paired host identity resolves.
   hostKey?: string;
 }
 
@@ -33,25 +33,51 @@ export function buildUpdatedDesktopUnlockPreference(params: {
   return { enabled, password, hostKey };
 }
 
+export const DESKTOP_UNLOCK_PROBE_BUDGET_MS = 6500;
+export const DESKTOP_UNLOCK_WAIT_MS = 18000;
+
+export function resolveEffectiveDesktopUnlockPreference(
+  host: string,
+  preference: DesktopUnlockPreference | undefined,
+  unlockPair: { host: string; key: string } | null | undefined
+): DesktopUnlockPreference | undefined {
+  if (!preference) return undefined;
+  if (
+    preference.enabled &&
+    preference.password &&
+    !preference.hostKey &&
+    unlockPair?.host === host &&
+    unlockPair.key
+  ) {
+    return { ...preference, hostKey: unlockPair.key };
+  }
+  return preference;
+}
+
 type Submit = (
   host: string,
   target: string,
   key: string,
   password: string | null
-) => Promise<boolean>;
+) => Promise<boolean | null>;
 
 export async function unlockOnFirstFrame(
   host: string,
   target: string,
   preference: DesktopUnlockPreference | undefined,
   current: () => boolean,
-  submit: Submit
-): Promise<void> {
+  submit: Submit,
+  deadline = Infinity
+): Promise<"retry_probe" | void> {
   if (!preference?.enabled || !preference.hostKey || !preference.password || !current()) return;
   const { hostKey, password } = preference;
   const started = performance.now();
   const ready = await submit(host, target, hostKey, null);
-  if (!ready || performance.now() - started >= 4000 || !current()) return;
+  const now = performance.now();
+  if (now >= deadline || now - started >= DESKTOP_UNLOCK_PROBE_BUDGET_MS || !current()) return;
+  // False includes legacy "skipped", authorization failures and ambiguous RPC outcomes.
+  if (ready === null) return "retry_probe";
+  if (ready !== true) return;
   await submit(host, target, hostKey, password);
 }
 
@@ -65,7 +91,7 @@ export async function unlockDesktopVerified(
   if (!hostKey || !password) return "unpaired";
   const started = performance.now();
   const ready = await submit(host, target, hostKey, null);
-  if (!ready || performance.now() - started >= 4000) return "not_ready";
+  if (!ready || performance.now() - started >= DESKTOP_UNLOCK_PROBE_BUDGET_MS) return "not_ready";
   const submitted = await submit(host, target, hostKey, password);
   return submitted ? "submitted" : "not_ready";
 }

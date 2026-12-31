@@ -1,0 +1,247 @@
+{
+  "schemaVersion": 2,
+  "source": "github-merged-prs+integrated-prs+community-acknowledgements",
+  "repos": [
+    "kukuvm/kuku-remote",
+    "kukuvm/kuku-relay",
+    "kukuvm/kuku-plugins",
+    "kukuvm/kuku-plugin-sdk",
+    "kukuvm/kuku-proto",
+    "kukuvm/kuku-core",
+    "kukuvm/kuku-apk",
+    "kukuvm/kuku-gfx"
+  ],
+  "manifestHash": "0617a9b7ae99f368cd77c407a313750ec39a0479e3e15bbfa216e547f908cf99",
+  "count": 15,
+  "contributors": [
+    {
+      "githubLogin": "WilliamWang1721",
+      "githubId": 140129782,
+      "profileUrl": "https://github.com/WilliamWang1721",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/140129782?v=4&s=96",
+      "prCount": 6,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-14T05:27:50Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#9",
+        "#12",
+        "#13",
+        "#14",
+        "#15",
+        "#16"
+      ]
+    },
+    {
+      "githubLogin": "taogl88",
+      "githubId": 190446906,
+      "profileUrl": "https://github.com/taogl88",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/190446906?v=4&s=96",
+      "prCount": 4,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-25T14:11:50Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#105",
+        "#124",
+        "#128",
+        "#130"
+      ]
+    },
+    {
+      "githubLogin": "Ryan119911",
+      "githubId": 94781150,
+      "profileUrl": "https://github.com/Ryan119911",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/94781150?v=4&s=96",
+      "prCount": 3,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-21T13:13:15Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#76",
+        "#115",
+        "#121"
+      ]
+    },
+    {
+      "githubLogin": "Sunakier",
+      "githubId": 128236579,
+      "profileUrl": "https://github.com/Sunakier",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/128236579?v=4&s=96",
+      "prCount": 2,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-15T03:07:33Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#17",
+        "#20"
+      ]
+    },
+    {
+      "githubLogin": "ArtichoKaleyard",
+      "githubId": 148449486,
+      "profileUrl": "https://github.com/ArtichoKaleyard",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/148449486?v=4&s=96",
+      "prCount": 2,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-23T06:48:23Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#93",
+        "#109"
+      ]
+    },
+    {
+      "githubLogin": "stevessr",
+      "githubId": 89645372,
+      "profileUrl": "https://github.com/stevessr",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/89645372?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-19T08:18:06Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#58"
+      ]
+    },
+    {
+      "githubLogin": "ra9fael",
+      "githubId": 42881610,
+      "profileUrl": "https://github.com/ra9fael",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/42881610?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-19T18:41:12Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#42"
+      ]
+    },
+    {
+      "githubLogin": "MonteNegroX",
+      "githubId": 133212006,
+      "profileUrl": "https://github.com/MonteNegroX",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/133212006?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-24T10:23:23Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#98"
+      ]
+    },
+    {
+      "githubLogin": "r0n9",
+      "githubId": 11883963,
+      "profileUrl": "https://github.com/r0n9",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/11883963?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-29T01:58:54Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#119"
+      ]
+    },
+    {
+      "githubLogin": "yixing233",
+      "githubId": 66261780,
+      "profileUrl": "https://github.com/yixing233",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/66261780?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-31T05:30:21Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#134"
+      ]
+    },
+    {
+      "githubLogin": "Azincc",
+      "githubId": 25275727,
+      "profileUrl": "https://github.com/Azincc",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/25275727?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-31T05:30:22Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#123"
+      ]
+    },
+    {
+      "githubLogin": "CyrilPeng",
+      "githubId": 48341401,
+      "profileUrl": "https://github.com/CyrilPeng",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/48341401?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-31T05:30:22Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#129"
+      ]
+    },
+    {
+      "githubLogin": "YozoraTempest",
+      "githubId": 54313560,
+      "profileUrl": "https://github.com/YozoraTempest",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/54313560?v=4&s=96",
+      "prCount": 1,
+      "repos": [
+        "kukuvm/kuku-remote"
+      ],
+      "firstContributionAt": "2026-12-31T05:30:22Z",
+      "source": "github_pr",
+      "prNumbers": [
+        "#126"
+      ]
+    },
+    {
+      "githubLogin": "jtao1395",
+      "githubId": 315632410,
+      "profileUrl": "https://github.com/jtao1395",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/315632410?v=4&s=96",
+      "prCount": 0,
+      "repos": [],
+      "firstContributionAt": null,
+      "source": "community_acknowledgement",
+      "note": "Early community feedback, testing & suggestions"
+    },
+    {
+      "githubLogin": "ultraypy",
+      "githubId": 56919476,
+      "profileUrl": "https://github.com/ultraypy",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/56919476?v=4&s=96",
+      "prCount": 0,
+      "repos": [],
+      "firstContributionAt": null,
+      "source": "community_acknowledgement",
+      "note": "Early community feedback, testing & suggestions"
+    }
+  ]
+}

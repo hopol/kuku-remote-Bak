@@ -1161,12 +1161,13 @@ pub fn should_prefer_uinput_first(
 /// Prioritizes privilege-isolated `xdg-desktop-portal` on Wayland and optional isolated systemd Root
 /// DRM/KMS daemon for lockscreen/unattended use rather than adding the user to the global `input` group.
 #[cfg(any(target_os = "linux", test))]
-pub fn format_linux_permission_hint(
+pub fn format_linux_permission_hint_with_error(
     has_gui: bool,
     is_wayland: bool,
     _has_x11: bool,
     screen_ok: bool,
     input_ok: bool,
+    last_wayland_error: Option<&str>,
 ) -> Option<String> {
     if screen_ok && input_ok {
         return None;
@@ -1184,10 +1185,18 @@ pub fn format_linux_permission_hint(
         if !input_ok {
             missing.push("authorize Wayland RemoteDesktop portal input via xdg-desktop-portal (no input group needed), or install the optional isolated systemd Root DRM/KMS pre-login service");
         }
-        return Some(format!(
+        let mut hint = format!(
             "Wayland session missing permissions/tools: {}",
             missing.join("; ")
-        ));
+        );
+        if !screen_ok
+            && let Some(err) = last_wayland_error.map(str::trim).filter(|s| !s.is_empty())
+        {
+            hint.push_str(" (最近授权失败: ");
+            hint.push_str(err);
+            hint.push(')');
+        }
+        return Some(hint);
     }
     let mut missing = Vec::new();
     if !screen_ok {
@@ -1202,6 +1211,29 @@ pub fn format_linux_permission_hint(
         "X11 session missing permissions/tools: {} (ensure XAUTHORITY / DISPLAY grants local X11 access)",
         missing.join("; ")
     ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn format_linux_permission_hint(
+    has_gui: bool,
+    is_wayland: bool,
+    has_x11: bool,
+    screen_ok: bool,
+    input_ok: bool,
+) -> Option<String> {
+    let last_err = if screen_ok {
+        None
+    } else {
+        crate::linux::pipewire_capture::last_wayland_portal_error()
+    };
+    format_linux_permission_hint_with_error(
+        has_gui,
+        is_wayland,
+        has_x11,
+        screen_ok,
+        input_ok,
+        last_err.as_deref(),
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2042,11 +2074,412 @@ fn run_command_stdin_detached_safe(bin: &str, args: &[&str], stdin_bytes: &[u8],
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedXorgCmdline {
+    display: Option<String>,
+    auth_path: Option<String>,
+    vt: Option<u32>,
+    is_wrapper: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreloginXorgCandidate {
+    display: String,
+    auth_path: Option<String>,
+    auth_exists: bool,
+    vt: Option<u32>,
+    is_wrapper: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_active_vt_number(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 || !trimmed[..3].eq_ignore_ascii_case("tty") {
+        return None;
+    }
+    let digits = &trimmed[3..];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse::<u32>().ok()?;
+    (1..=63).contains(&n).then_some(n)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_x11_display_arg(arg: &str) -> Option<String> {
+    let rest = arg.trim().strip_prefix(':')?;
+    let (num_part, screen_part) = match rest.split_once('.') {
+        Some((n, s)) => (n, Some(s)),
+        None => (rest, None),
+    };
+    if num_part.is_empty() || !num_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(scr) = screen_part
+        && (scr.is_empty() || !scr.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let n = num_part.parse::<u32>().ok()?;
+    (n <= 65_535).then(|| format!(":{n}"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_xorg_vt_arg(arg: &str) -> Option<u32> {
+    let trimmed = arg.trim();
+    if trimmed.len() < 3 || !trimmed[..2].eq_ignore_ascii_case("vt") {
+        return None;
+    }
+    let digits = &trimmed[2..];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse::<u32>().ok()?;
+    (1..=63).contains(&n).then_some(n)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_x11_display_from_unix_socket_path(path: &str) -> Option<String> {
+    let normalized = path.trim().trim_start_matches('@');
+    let tail = normalized.strip_prefix("/tmp/.X11-unix/X")?;
+    if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = tail.parse::<u32>().ok()?;
+    (n <= 65_535).then(|| format!(":{n}"))
+}
+
+/// Parses NUL-separated `/proc/<pid>/cmdline` bytes and matches standalone Xorg servers
+/// (`/Xorg`, `/Xorg.wrap`, `/X`), strictly excluding `Xwayland` / `-rootless` servers.
+#[cfg(any(target_os = "linux", test))]
+fn parse_xorg_cmdline_bytes(raw: &[u8]) -> Option<ParsedXorgCmdline> {
+    let args: Vec<&str> = raw
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .filter_map(|slice| std::str::from_utf8(slice).ok())
+        .collect();
+    let exe = args.first()?.trim();
+    if exe.is_empty() || exe.to_ascii_lowercase().contains("xwayland") {
+        return None;
+    }
+    let basename = exe.rsplit('/').next().unwrap_or(exe);
+    let is_wrapper = match basename {
+        "Xorg" | "X" => false,
+        "Xorg.wrap" => true,
+        _ => return None,
+    };
+
+    let mut display: Option<String> = None;
+    let mut auth_path: Option<String> = None;
+    let mut vt: Option<u32> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = args[i].trim();
+        if arg.eq_ignore_ascii_case("-rootless") || arg.to_ascii_lowercase().contains("xwayland") {
+            return None;
+        }
+        match arg {
+            "-auth" => {
+                if let Some(next) = args
+                    .get(i + 1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    auth_path = Some(next.to_owned());
+                }
+                i += 2;
+                continue;
+            }
+            "-displayfd" | "-seat" | "-config" | "-configdir" | "-logfile" | "-modulepath"
+            | "-fp" | "-verbose" | "-logverbose" | "-nolisten" | "-listen" | "-background"
+            | "-dpi" | "-layout" | "-screen" | "-depth" | "-fbbpp" | "-listenfd" | "-initfd" => {
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        if display.is_none()
+            && let Some(parsed_disp) = parse_x11_display_arg(arg)
+        {
+            display = Some(parsed_disp);
+        } else if vt.is_none()
+            && let Some(parsed_vt) = parse_xorg_vt_arg(arg)
+        {
+            vt = Some(parsed_vt);
+        }
+        i += 1;
+    }
+
+    if display.is_none()
+        && let Some(ref auth) = auth_path
+        && let Some(tail) = auth.rsplit('/').next()
+        && let Some(parsed_disp) = parse_x11_display_arg(tail)
+    {
+        display = Some(parsed_disp);
+    }
+
+    Some(ParsedXorgCmdline {
+        display,
+        auth_path,
+        vt,
+        is_wrapper,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn select_best_prelogin_xorg_candidate(
+    mut candidates: Vec<PreloginXorgCandidate>,
+    active_vt: Option<u32>,
+) -> Option<(String, Option<String>)> {
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| {
+        let a_vt_match = active_vt.is_some() && a.vt == active_vt;
+        let b_vt_match = active_vt.is_some() && b.vt == active_vt;
+        let a_disp_num = a
+            .display
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        let b_disp_num = b
+            .display
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        b_vt_match
+            .cmp(&a_vt_match)
+            .then_with(|| b.auth_exists.cmp(&a.auth_exists))
+            .then_with(|| (!b.is_wrapper).cmp(&(!a.is_wrapper)))
+            .then_with(|| b.vt.is_some().cmp(&a.vt.is_some()))
+            .then_with(|| a_disp_num.cmp(&b_disp_num))
+    });
+    let best = candidates.into_iter().next()?;
+    Some((best.display, best.auth_path))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn should_activate_prelogin_x11_fallback(
+    zero_crtc_streak: u32,
+    zero_crtc_elapsed_ms: u64,
+) -> bool {
+    zero_crtc_streak >= 2 || zero_crtc_elapsed_ms >= 1_000
+}
+
 #[cfg(target_os = "linux")]
-fn open_x11_display(x11: &X11Lib) -> Option<*mut c_void> {
-    let disp_env = non_empty_env("DISPLAY")?;
-    let c_disp = CString::new(disp_env).ok()?;
+pub(crate) fn read_active_linux_vt() -> Option<String> {
+    let raw = std::fs::read_to_string("/sys/class/tty/tty0/active").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_xorg_display_via_proc_or_tmp(pid: u32) -> Option<String> {
+    let mut socket_inodes: Vec<u64> = Vec::new();
+    if let Ok(fd_entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        for entry in fd_entries.flatten() {
+            if let Ok(target) = std::fs::read_link(entry.path()) {
+                let s = target.to_string_lossy();
+                if let Some(inner) = s.strip_prefix("socket:[").and_then(|v| v.strip_suffix(']'))
+                    && let Ok(inode) = inner.parse::<u64>()
+                {
+                    socket_inodes.push(inode);
+                }
+            }
+        }
+    }
+    if !socket_inodes.is_empty()
+        && let Ok(unix_table) = std::fs::read_to_string("/proc/net/unix")
+    {
+        for line in unix_table.lines().skip(1) {
+            let mut cols = line.split_whitespace();
+            let Some(inode_str) = cols.nth(6) else {
+                continue;
+            };
+            let Some(path) = cols.next() else {
+                continue;
+            };
+            if let Ok(inode) = inode_str.parse::<u64>()
+                && socket_inodes.contains(&inode)
+                && let Some(disp) = parse_x11_display_from_unix_socket_path(path)
+            {
+                return Some(disp);
+            }
+        }
+    }
+    let mut best_n: Option<u32> = None;
+    if let Ok(entries) = std::fs::read_dir("/tmp/.X11-unix") {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if let Some(tail) = fname.strip_prefix('X')
+                && !tail.is_empty()
+                && tail.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(n) = tail.parse::<u32>()
+            {
+                best_n = Some(best_n.map_or(n, |cur| cur.min(n)));
+            }
+        }
+    }
+    best_n.map(|n| format!(":{n}"))
+}
+
+#[cfg(target_os = "linux")]
+fn find_fallback_prelogin_xauthority(display: &str) -> Option<String> {
+    // 1. GDM on systemd-logind: `/run/user/*/gdm/Xauthority`
+    if let Ok(entries) = std::fs::read_dir("/run/user") {
+        let mut uid_dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        uid_dirs.sort();
+        for dir in uid_dirs {
+            let cand = dir.join("gdm/Xauthority");
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    // 2. Debian/Ubuntu legacy GDM3: `/var/run/gdm3/auth-for-gdm-*/database`
+    for gdm_dir in ["/var/run/gdm3", "/run/gdm3"] {
+        if let Ok(entries) = std::fs::read_dir(gdm_dir) {
+            let mut dirs: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("auth-for-gdm-"))
+                .map(|e| e.path())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                let cand = dir.join("database");
+                if cand.is_file() {
+                    return Some(cand.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    // 3. LightDM: `/var/run/lightdm/root/:0` (or matching `:N`)
+    for lightdm_cand in [
+        format!("/var/run/lightdm/root/{display}"),
+        "/var/run/lightdm/root/:0".to_owned(),
+    ] {
+        if std::path::Path::new(&lightdm_cand).is_file() {
+            return Some(lightdm_cand);
+        }
+    }
+    // 4. SDDM: `/var/run/sddm/*`
+    for sddm_dir in ["/var/run/sddm", "/run/sddm"] {
+        if let Ok(entries) = std::fs::read_dir(sddm_dir) {
+            let mut files: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            files.sort();
+            if let Some(first) = files.into_iter().next() {
+                return Some(first.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Scans `/proc/<pid>/cmdline` for a live standalone Xorg server (`Xorg`, `Xorg.wrap`, `X` —
+/// strictly excluding `Xwayland`) and returns `(DISPLAY, XAUTHORITY)` weighted by active VT.
+#[cfg(target_os = "linux")]
+pub(crate) fn discover_prelogin_xorg_display_auth() -> Option<(String, Option<String>)> {
+    let active_vt = read_active_linux_vt().and_then(|raw| parse_active_vt_number(&raw));
+    let rd = std::fs::read_dir("/proc").ok()?;
+    let mut candidates: Vec<PreloginXorgCandidate> = Vec::new();
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let Ok(raw_cmd) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let Some(parsed) = parse_xorg_cmdline_bytes(&raw_cmd) else {
+            continue;
+        };
+        let Some(display) = parsed
+            .display
+            .or_else(|| resolve_xorg_display_via_proc_or_tmp(pid))
+        else {
+            continue;
+        };
+        let auth_path = parsed
+            .auth_path
+            .filter(|p| std::path::Path::new(p).is_file())
+            .or_else(|| find_fallback_prelogin_xauthority(&display));
+        let auth_exists = auth_path
+            .as_deref()
+            .is_some_and(|p| std::path::Path::new(p).is_file());
+        candidates.push(PreloginXorgCandidate {
+            display,
+            auth_path,
+            auth_exists,
+            vt: parsed.vt,
+            is_wrapper: parsed.is_wrapper,
+        });
+    }
+    select_best_prelogin_xorg_candidate(candidates, active_vt)
+}
+
+#[cfg(target_os = "linux")]
+static X11_AUTH_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn open_x11_display_with_auth(
+    x11: &X11Lib,
+    display: &str,
+    xauthority: Option<&str>,
+) -> Option<*mut c_void> {
+    let trimmed_disp = display.trim();
+    if trimmed_disp.is_empty() {
+        return None;
+    }
+    let c_disp = CString::new(trimmed_disp).ok()?;
+    let clean_auth = xauthority.map(str::trim).filter(|s| !s.is_empty());
+    let _auth_guard = clean_auth.map(|_| {
+        X11_AUTH_ENV_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    });
+    let prev_xauth = if let Some(auth_path) = clean_auth {
+        let prev = std::env::var_os("XAUTHORITY");
+        // SAFETY: Only invoked with `xauthority = Some(...)` inside the single-purpose
+        // `--linux-prelogin-service` daemon (no concurrent GUI X11 threads) and serialized by
+        // `X11_AUTH_ENV_LOCK`, restoring the prior value immediately after `XOpenDisplay`.
+        unsafe {
+            std::env::set_var("XAUTHORITY", auth_path);
+        }
+        Some(prev)
+    } else {
+        None
+    };
+
     let (dpy, had_err) = x11.with_error_trap(|| unsafe { (x11.open_display)(c_disp.as_ptr()) });
+
+    if let Some(prev) = prev_xauth {
+        // SAFETY: Matching restore under `X11_AUTH_ENV_LOCK` right after `XOpenDisplay`.
+        unsafe {
+            match prev {
+                Some(val) => std::env::set_var("XAUTHORITY", val),
+                None => std::env::remove_var("XAUTHORITY"),
+            }
+        }
+    }
+
     if dpy.is_null() || had_err {
         if !dpy.is_null() {
             unsafe {
@@ -2056,6 +2489,50 @@ fn open_x11_display(x11: &X11Lib) -> Option<*mut c_void> {
         None
     } else {
         Some(dpy)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_x11_display(x11: &X11Lib) -> Option<*mut c_void> {
+    let disp_env = non_empty_env("DISPLAY")?;
+    open_x11_display_with_auth(x11, &disp_env, None)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_prelogin_xorg_root_monitor() -> Vec<DesktopMonitorInfo> {
+    let Some((display, auth_path)) = discover_prelogin_xorg_display_auth() else {
+        return Vec::new();
+    };
+    let Some(x11) = X11Lib::get() else {
+        return Vec::new();
+    };
+    let Some(dpy) = open_x11_display_with_auth(x11, &display, auth_path.as_deref()) else {
+        return Vec::new();
+    };
+    let (dims, _) = x11.with_error_trap(|| unsafe {
+        let scr = (x11.default_screen)(dpy);
+        let w = (x11.display_width)(dpy, scr);
+        let h = (x11.display_height)(dpy, scr);
+        let _ = (x11.close_display)(dpy);
+        (w, h)
+    });
+    if dims.0 >= 160 && dims.1 >= 120 {
+        vec![DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: format!("Display 1 · Xorg {display} [Pre-Login] (Primary)"),
+            width: dims.0 as u32,
+            height: dims.1 as u32,
+            pixel_width: 0,
+            pixel_height: 0,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: false,
+            native_id: fnv1a_str_id(&format!("Xorg-Prelogin-{display}")),
+        }]
+    } else {
+        Vec::new()
     }
 }
 
@@ -2080,6 +2557,11 @@ static LINUX_MONITOR_CACHE: OnceLock<Mutex<MonitorCacheState>> = OnceLock::new()
 
 #[cfg(target_os = "linux")]
 pub fn invalidate_monitor_cache() {
+    if let Some(cache) = NIRI_DRM_CACHE.get()
+        && let Ok(mut cache) = cache.lock()
+    {
+        cache.invalidate();
+    }
     if let Some(cache) = NIRI_LAYOUT_CACHE.get()
         && let Ok(mut cache) = cache.lock()
     {
@@ -2483,19 +2965,106 @@ fn niri_logical_monitors() -> Vec<DesktopMonitorInfo> {
 }
 
 #[cfg(target_os = "linux")]
+static LAST_KNOWN_DRM_MONITORS: OnceLock<Mutex<Vec<DesktopMonitorInfo>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn record_last_known_drm_monitors(monitors: &[DesktopMonitorInfo]) {
+    if monitors.is_empty() {
+        return;
+    }
+    let lk = LAST_KNOWN_DRM_MONITORS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = lk.lock() {
+        *g = monitors.to_vec();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn load_last_known_drm_monitors() -> Vec<DesktopMonitorInfo> {
+    LAST_KNOWN_DRM_MONITORS
+        .get()
+        .and_then(|lk| lk.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default()
+}
+
+/// Builds the DPMS-off DRM fallback monitor list when live DRM/KMS and sysfs queries return
+/// empty (e.g., NVIDIA DPMS Off powering down CRTCs and clearing connector modes).
+///
+/// Active whenever running inside the root Linux pre-login service (`prelogin`) or when a
+/// user session with `prefer_drm` enabled has a reachable root helper (`prefer_drm && helper_ok`).
+/// Prefers the last known DRM monitor snapshot if available, otherwise synthesizes a
+/// 1920x1080 `display-0` placeholder so `resolve_desktop_monitor` never returns `None` and
+/// the capture loop can fire the escalated root `/dev/uinput` DPMS wake nudge.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_drm_dpms_off_fallback_monitors(
+    prelogin: bool,
+    prefer_drm: bool,
+    helper_ok: bool,
+    last_known_drm: &[DesktopMonitorInfo],
+) -> Vec<DesktopMonitorInfo> {
+    if !(prelogin || (prefer_drm && helper_ok)) {
+        return Vec::new();
+    }
+    if !last_known_drm.is_empty() {
+        return last_known_drm.to_vec();
+    }
+    vec![DesktopMonitorInfo {
+        id: "display-0".into(),
+        name: "Display 1 · DRM (DPMS Off)".into(),
+        width: 1920,
+        height: 1080,
+        pixel_width: 0,
+        pixel_height: 0,
+        origin_x: 0,
+        origin_y: 0,
+        refresh_rate: 60,
+        is_primary: true,
+        is_virtual: false,
+        native_id: fnv1a_str_id("drm-dpms-off-0"),
+    }]
+}
+
+#[cfg(target_os = "linux")]
 fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
     let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+    let prefer_drm = super::is_linux_prefer_drm_capture();
+    let helper_ok = !prelogin && crate::linux::helper_ipc::is_helper_connected_or_available();
     if prelogin {
         let drm = crate::linux::drm_capture::list_drm_monitors();
         if !drm.is_empty() {
+            record_last_known_drm_monitors(&drm);
             return drm;
+        }
+        // fb_85d21253: Under Ubuntu + NVIDIA GDM running Xorg (`nvidia_drv.so`), DRM/KMS may
+        // expose 0 active CRTCs while a standalone Xorg server renders the login screen. Query its
+        // real root dimensions before falling back to sysfs or the 1080p placeholder.
+        let xorg_prelogin = probe_prelogin_xorg_root_monitor();
+        if !xorg_prelogin.is_empty() {
+            return xorg_prelogin;
+        }
+        // S17 / GH #60 & #61: Under Linux pre-login systemd service with DPMS Off,
+        // `list_drm_monitors()` returns empty; probe DRM sysfs BEFORE `!has_gui_session()`
+        // early-returns `[]` so the capture thread can start and wake the display!
+        let sysfs = probe_drm_sysfs_monitors_live();
+        if !sysfs.is_empty() {
+            record_last_known_drm_monitors(&sysfs);
+            return sysfs;
+        }
+        let fallback = resolve_drm_dpms_off_fallback_monitors(
+            true,
+            prefer_drm,
+            helper_ok,
+            &load_last_known_drm_monitors(),
+        );
+        if !fallback.is_empty() {
+            return fallback;
         }
     }
     if !prelogin
-        && super::is_linux_prefer_drm_capture()
+        && prefer_drm
         && let Some(resp) = crate::linux::helper_ipc::helper_list_drm_monitors()
         && !resp.monitors.is_empty()
     {
+        record_last_known_drm_monitors(&resp.monitors);
         return resp.monitors;
     }
     if !has_gui_session() {
@@ -2553,12 +3122,14 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
     }
     let drm_mons = probe_drm_sysfs_monitors_live();
     if !drm_mons.is_empty() {
+        record_last_known_drm_monitors(&drm_mons);
         return drm_mons;
     }
     if !prelogin
         && let Some(resp) = crate::linux::helper_ipc::helper_list_drm_monitors()
         && !resp.monitors.is_empty()
     {
+        record_last_known_drm_monitors(&resp.monitors);
         return resp.monitors;
     }
     if has_wayland_env() && command_exists("grim") {
@@ -2583,7 +3154,12 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
             }];
         }
     }
-    Vec::new()
+    resolve_drm_dpms_off_fallback_monitors(
+        prelogin,
+        prefer_drm,
+        helper_ok,
+        &load_last_known_drm_monitors(),
+    )
 }
 
 pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
@@ -3009,6 +3585,9 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
     } else {
         gui && (x11_ok || helper_screen_ok || root_drm_ok || wayland_capture_ok)
     };
+    if screen_ok {
+        crate::linux::pipewire_capture::set_last_wayland_portal_error(None);
+    }
     let portal_input_active =
         crate::linux::pipewire_capture::active_portal_input_backend_label().is_some();
     let portal_input_ready = portal_input_active
@@ -3229,19 +3808,50 @@ pub fn request_permission(kind: &str) -> bool {
             }
             invalidate_permission_status_cache();
             crate::linux::portal_dbus::invalidate_portal_probe_cache();
-            let probe = crate::linux::portal_dbus::probe_portal_desktop_available();
+            let probe = crate::linux::portal_dbus::probe_portal_desktop_available_interactive();
             let pw_ok = crate::linux::pipewire_dl::PipeWireLib::is_available();
-            if !probe.dbus_reachable || !probe.screencast_available || !pw_ok {
+            if !pw_ok {
+                let detail = crate::linux::pipewire_dl::last_pipewire_load_error()
+                    .unwrap_or_else(|| "libpipewire-0.3.so.0 not found".to_owned());
+                let reason = format!("PipeWire 动态库加载失败 ({detail})");
+                crate::linux::pipewire_capture::set_last_wayland_portal_error(Some(reason.clone()));
                 tracing::warn!(
                     kind,
-                    dbus_reachable = probe.dbus_reachable,
-                    screencast_available = probe.screencast_available,
-                    remote_desktop_available = probe.remote_desktop_available,
-                    pipewire_available = pw_ok,
-                    "Wayland Portal/PipeWire unavailable for interactive permission request; \
+                    error = %detail,
+                    "Wayland PipeWire library unavailable for interactive permission request; \
+                     install libpipewire-0.3 or the optional isolated systemd Root DRM pre-login service"
+                );
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "host.perm",
+                    &format!(
+                        "interactive wayland permission request blocked (kind={kind}): {reason}"
+                    ),
+                );
+            } else if !probe.dbus_reachable {
+                let reason = "D-Bus 会话总线不可达 (dbus_unreachable; 请检查 DBUS_SESSION_BUS_ADDRESS 与 xdg-desktop-portal 服务)".to_owned();
+                crate::linux::pipewire_capture::set_last_wayland_portal_error(Some(reason.clone()));
+                tracing::warn!(
+                    kind,
+                    "Wayland session D-Bus unreachable for interactive permission request; \
                      install the optional isolated systemd Root DRM pre-login service for unattended / lockscreen control"
                 );
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "host.perm",
+                    &format!(
+                        "interactive wayland permission request blocked (kind={kind}): {reason}"
+                    ),
+                );
             } else {
+                if !probe.screencast_available {
+                    let msg = format!(
+                        "Wayland ScreenCast probe returned unavailable (rd_avail={}, rd_ver={}); attempting interactive portal session anyway",
+                        probe.remote_desktop_available, probe.remote_desktop_version
+                    );
+                    tracing::warn!(kind, "{msg}");
+                    kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.perm", &msg);
+                }
                 if wants_input && !probe.remote_desktop_available {
                     tracing::warn!(
                         kind,
@@ -3250,13 +3860,24 @@ pub fn request_permission(kind: &str) -> bool {
                     );
                 }
                 if let Err(err) = crate::linux::pipewire_capture::ensure_portal_session(true) {
+                    crate::linux::pipewire_capture::set_last_wayland_portal_error(Some(err.clone()));
                     tracing::warn!(
                         %err,
                         kind,
+                        screencast_available = probe.screencast_available,
                         remote_desktop_available = probe.remote_desktop_available,
                         "Interactive Wayland Portal authorization failed or cancelled"
                     );
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "host.perm",
+                        &format!(
+                            "interactive wayland portal request failed (kind={kind}, sc_avail={}, rd_avail={}): {err}",
+                            probe.screencast_available, probe.remote_desktop_available
+                        ),
+                    );
                 } else {
+                    crate::linux::pipewire_capture::set_last_wayland_portal_error(None);
                     invalidate_monitor_cache();
                 }
             }
@@ -3686,6 +4307,16 @@ impl X11CaptureSession {
     fn open() -> Option<Self> {
         let x11 = X11Lib::get()?;
         let dpy = open_x11_display(x11)?;
+        Self::from_open_display(x11, dpy)
+    }
+
+    fn open_with_display_auth(display: &str, xauthority: Option<&str>) -> Option<Self> {
+        let x11 = X11Lib::get()?;
+        let dpy = open_x11_display_with_auth(x11, display, xauthority)?;
+        Self::from_open_display(x11, dpy)
+    }
+
+    fn from_open_display(x11: &'static X11Lib, dpy: *mut c_void) -> Option<Self> {
         let (meta, had_err) = x11.with_error_trap(|| unsafe {
             let scr = (x11.default_screen)(dpy);
             let root = (x11.root_window)(dpy, scr);
@@ -4237,6 +4868,12 @@ fn linux_capture_worker_loop() {
     let mut last_prelogin_drm_warn_at: Option<Instant> = None;
     let mut last_lock_drm_fallback_warn_at: Option<Instant> = None;
     let mut cached_session_locked = false;
+    let mut prelogin_drm_zero_crtc_streak: u32 = 0;
+    let mut prelogin_drm_zero_crtc_since: Option<Instant> = None;
+    let mut prelogin_x11_target: Option<(String, Option<String>)> = None;
+    let mut prelogin_last_drm_reprobe_at: Option<Instant> = None;
+    let mut prelogin_last_x11_retry_at: Option<Instant> = None;
+    let mut prelogin_last_x11_warn_at: Option<Instant> = None;
     ensure_linux_lockscreen_watcher();
 
     loop {
@@ -4281,6 +4918,11 @@ fn linux_capture_worker_loop() {
                     x11_sess = None;
                     x11_multi_sessions.clear();
                     x11_multi_sessions.shrink_to_fit();
+                    prelogin_drm_zero_crtc_streak = 0;
+                    prelogin_drm_zero_crtc_since = None;
+                    prelogin_x11_target = None;
+                    prelogin_last_drm_reprobe_at = None;
+                    prelogin_last_x11_retry_at = None;
                     multi_bufs.clear();
                     multi_bufs.shrink_to_fit();
                     scratch_rgba.clear();
@@ -4353,48 +4995,258 @@ fn linux_capture_worker_loop() {
         };
 
         if prelogin_mode {
-            x11_sess = None;
             x11_multi_sessions.clear();
-            if let Some(d) = crate::linux::drm_capture::capture_drm_monitor_into(
-                &mon,
-                max_short,
-                include_cursor,
-                &mut scratch_rgba,
-            ) {
-                captured_dims = Some(d);
-                already_scaled = true;
-                ACTIVE_CAPTURE_USING_DRM.store(true, Ordering::Release);
-            } else if last_prelogin_drm_warn_at
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            // When pre-login Xorg fallback is active, periodically re-probe DRM/KMS (and verify
+            // the Xorg server target) so switching to a Wayland session or KMS recovery smoothly
+            // hands capture back to DRM and releases the X11 connection without leaks.
+            if x11_sess.is_some()
+                && prelogin_last_drm_reprobe_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
             {
-                last_prelogin_drm_warn_at = Some(Instant::now());
-                let drm_status = crate::linux::drm_capture::probe_drm_kms_status();
-                let egl_in_cooldown = crate::linux::egl_detile::is_egl_detile_in_cooldown();
-                let last_err =
-                    crate::linux::drm_capture::last_drm_capture_error().unwrap_or_default();
-                tracing::warn!(
-                    monitor_id = %mon.id,
-                    cards_found = drm_status.cards_found,
-                    active_crtcs = drm_status.active_crtcs,
-                    cap_sys_admin_ok = drm_status.cap_sys_admin_ok,
-                    egl_detile_available = drm_status.egl_detile_available,
-                    egl_detile_cooldown = egl_in_cooldown,
-                    nvidia_detected = drm_status.nvidia_detected,
-                    nvidia_modeset_ok = drm_status.nvidia_modeset_ok,
-                    last_err = %last_err,
-                    "[video.prelogin_drm] capture_drm_monitor_into returned None"
-                );
-                if drm_status.cards_found > 0
-                    && (drm_status.active_crtcs == 0 || last_err.contains("no_primary_plane_fb"))
-                {
-                    if drm_status.active_crtcs == 0 {
-                        crate::linux::drm_capture::log_drm_zero_crtc_diagnostics();
+                prelogin_last_drm_reprobe_at = Some(Instant::now());
+                let fresh_drm = crate::linux::drm_capture::enumerate_drm_monitor_descs_fresh();
+                if !fresh_drm.is_empty() {
+                    tracing::info!(
+                        active_crtcs = fresh_drm.len(),
+                        "[video.prelogin_x11] DRM active CRTCs recovered; switching back from Xorg fallback to DRM/KMS"
+                    );
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "video.prelogin_x11",
+                        &format!(
+                            "DRM active CRTCs recovered (count={}); switching back to DRM/KMS",
+                            fresh_drm.len()
+                        ),
+                    );
+                    x11_sess = None;
+                    prelogin_x11_target = None;
+                    prelogin_drm_zero_crtc_streak = 0;
+                    prelogin_drm_zero_crtc_since = None;
+                    invalidate_monitor_cache();
+                } else {
+                    let cur_xorg = discover_prelogin_xorg_display_auth();
+                    if cur_xorg != prelogin_x11_target {
+                        tracing::info!(
+                            prev = ?prelogin_x11_target.as_ref().map(|(d, _)| d.as_str()),
+                            next = ?cur_xorg.as_ref().map(|(d, _)| d.as_str()),
+                            "[video.prelogin_x11] active Xorg server changed or exited; releasing X11 session"
+                        );
+                        x11_sess = None;
+                        prelogin_x11_target = None;
+                        invalidate_monitor_cache();
                     }
-                    maybe_wake_linux_dpms_display(if last_err.contains("no_primary_plane_fb") {
-                        "prelogin_drm_no_primary_fb"
+                }
+            }
+
+            if let Some(ref mut sess) = x11_sess {
+                let x11_mon = if let Some((rw, rh)) = sess.root_dimensions() {
+                    if mon.id == super::ALL_MONITORS_TARGET_ID
+                        || mon.native_id == fnv1a_str_id("drm-dpms-off-0")
+                        || mon.width != rw
+                        || mon.height != rh
+                    {
+                        DesktopMonitorInfo {
+                            origin_x: 0,
+                            origin_y: 0,
+                            width: rw,
+                            height: rh,
+                            ..mon.clone()
+                        }
                     } else {
-                        "prelogin_drm_zero_crtc"
-                    });
+                        mon.clone()
+                    }
+                } else {
+                    mon.clone()
+                };
+                match sess.capture_monitor_into(
+                    &x11_mon,
+                    &mut scratch_rgba,
+                    allow_x11_unchanged_skip,
+                ) {
+                    X11CaptureOutcome::Changed(w, h) => {
+                        captured_dims = Some((w, h));
+                        ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
+                    }
+                    X11CaptureOutcome::Unchanged => {
+                        x11_unchanged = true;
+                        ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
+                    }
+                    X11CaptureOutcome::Failed => {
+                        tracing::warn!(
+                            "[video.prelogin_x11] Xorg capture failed; releasing X11 session and retrying DRM"
+                        );
+                        x11_sess = None;
+                        prelogin_x11_target = None;
+                        prelogin_last_x11_retry_at = Some(Instant::now());
+                    }
+                }
+            }
+
+            if x11_sess.is_none() && captured_dims.is_none() && !x11_unchanged {
+                if let Some(d) = crate::linux::drm_capture::capture_drm_monitor_into(
+                    &mon,
+                    max_short,
+                    include_cursor,
+                    &mut scratch_rgba,
+                ) {
+                    captured_dims = Some(d);
+                    already_scaled = true;
+                    prelogin_drm_zero_crtc_streak = 0;
+                    prelogin_drm_zero_crtc_since = None;
+                    ACTIVE_CAPTURE_USING_DRM.store(true, Ordering::Release);
+                } else {
+                    let last_err =
+                        crate::linux::drm_capture::last_drm_capture_error().unwrap_or_default();
+                    if last_err.contains("no_active_crtcs") {
+                        prelogin_drm_zero_crtc_streak =
+                            prelogin_drm_zero_crtc_streak.saturating_add(1);
+                        let elapsed_ms = u64::try_from(
+                            prelogin_drm_zero_crtc_since
+                                .get_or_insert_with(Instant::now)
+                                .elapsed()
+                                .as_millis(),
+                        )
+                        .unwrap_or(u64::MAX);
+                        if should_activate_prelogin_x11_fallback(
+                            prelogin_drm_zero_crtc_streak,
+                            elapsed_ms,
+                        ) && prelogin_last_x11_retry_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                        {
+                            prelogin_last_x11_retry_at = Some(Instant::now());
+                            if let Some((x_disp, x_auth)) = discover_prelogin_xorg_display_auth() {
+                                match X11CaptureSession::open_with_display_auth(
+                                    &x_disp,
+                                    x_auth.as_deref(),
+                                ) {
+                                    Some(mut sess) => {
+                                        let root_dims = sess.root_dimensions();
+                                        tracing::info!(
+                                            display = %x_disp,
+                                            has_auth = x_auth.is_some(),
+                                            root_w = root_dims.map(|d| d.0).unwrap_or(0),
+                                            root_h = root_dims.map(|d| d.1).unwrap_or(0),
+                                            zero_crtc_streak = prelogin_drm_zero_crtc_streak,
+                                            "[video.prelogin_x11] DRM returned no_active_crtcs; activated read-only Xorg pre-login capture fallback"
+                                        );
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Info,
+                                            "video.prelogin_x11",
+                                            &format!(
+                                                "activated read-only Xorg pre-login fallback display={x_disp} has_auth={} root={}x{}",
+                                                x_auth.is_some(),
+                                                root_dims.map(|d| d.0).unwrap_or(0),
+                                                root_dims.map(|d| d.1).unwrap_or(0),
+                                            ),
+                                        );
+                                        let x11_mon = if let Some((rw, rh)) = root_dims {
+                                            DesktopMonitorInfo {
+                                                origin_x: 0,
+                                                origin_y: 0,
+                                                width: rw,
+                                                height: rh,
+                                                ..mon.clone()
+                                            }
+                                        } else {
+                                            mon.clone()
+                                        };
+                                        match sess.capture_monitor_into(
+                                            &x11_mon,
+                                            &mut scratch_rgba,
+                                            false,
+                                        ) {
+                                            X11CaptureOutcome::Changed(w, h) => {
+                                                captured_dims = Some((w, h));
+                                                ACTIVE_CAPTURE_USING_DRM
+                                                    .store(false, Ordering::Release);
+                                                prelogin_x11_target = Some((x_disp, x_auth));
+                                                prelogin_last_drm_reprobe_at = Some(Instant::now());
+                                                x11_sess = Some(sess);
+                                                invalidate_monitor_cache();
+                                            }
+                                            X11CaptureOutcome::Unchanged => {
+                                                x11_unchanged = true;
+                                                ACTIVE_CAPTURE_USING_DRM
+                                                    .store(false, Ordering::Release);
+                                                prelogin_x11_target = Some((x_disp, x_auth));
+                                                prelogin_last_drm_reprobe_at = Some(Instant::now());
+                                                x11_sess = Some(sess);
+                                                invalidate_monitor_cache();
+                                            }
+                                            X11CaptureOutcome::Failed => {
+                                                tracing::warn!(
+                                                    display = %x_disp,
+                                                    has_auth = x_auth.is_some(),
+                                                    "[video.prelogin_x11] Xorg display opened but initial capture failed; dropping session"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        if prelogin_last_x11_warn_at
+                                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                                        {
+                                            prelogin_last_x11_warn_at = Some(Instant::now());
+                                            tracing::warn!(
+                                                display = %x_disp,
+                                                has_auth = x_auth.is_some(),
+                                                "[video.prelogin_x11] detected standalone Xorg but XOpenDisplay failed (verify PrivateTmp=no and Xauthority)"
+                                            );
+                                            kuku_proto::record_diag(
+                                                kuku_proto::DiagLevel::Warn,
+                                                "video.prelogin_x11",
+                                                &format!(
+                                                    "XOpenDisplay failed for pre-login Xorg display={x_disp} has_auth={}",
+                                                    x_auth.is_some()
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        prelogin_drm_zero_crtc_streak = 0;
+                        prelogin_drm_zero_crtc_since = None;
+                    }
+
+                    if captured_dims.is_none()
+                        && !x11_unchanged
+                        && last_prelogin_drm_warn_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                    {
+                        last_prelogin_drm_warn_at = Some(Instant::now());
+                        let drm_status = crate::linux::drm_capture::probe_drm_kms_status();
+                        let egl_in_cooldown =
+                            crate::linux::egl_detile::is_egl_detile_in_cooldown();
+                        tracing::warn!(
+                            monitor_id = %mon.id,
+                            cards_found = drm_status.cards_found,
+                            active_crtcs = drm_status.active_crtcs,
+                            cap_sys_admin_ok = drm_status.cap_sys_admin_ok,
+                            egl_detile_available = drm_status.egl_detile_available,
+                            egl_detile_cooldown = egl_in_cooldown,
+                            nvidia_detected = drm_status.nvidia_detected,
+                            nvidia_modeset_ok = drm_status.nvidia_modeset_ok,
+                            last_err = %last_err,
+                            "[video.prelogin_drm] capture_drm_monitor_into returned None"
+                        );
+                        if drm_status.cards_found > 0
+                            && (drm_status.active_crtcs == 0
+                                || last_err.contains("no_primary_plane_fb"))
+                        {
+                            if drm_status.active_crtcs == 0 {
+                                crate::linux::drm_capture::log_drm_zero_crtc_diagnostics();
+                            }
+                            maybe_wake_linux_dpms_display(
+                                if last_err.contains("no_primary_plane_fb") {
+                                    "prelogin_drm_no_primary_fb"
+                                } else {
+                                    "prelogin_drm_zero_crtc"
+                                },
+                            );
+                        }
+                    }
                 }
             }
         } else if (prefer_drm || session_locked)
@@ -6747,6 +7599,119 @@ fn niri_uinput_target<'a>(
     if matches.next().is_some() { None } else { Some(first) }
 }
 
+// Single-output frames already carry output-local coordinates. For a DRM mosaic,
+// first locate the physical tile, then use its connector to select the logical output.
+#[cfg(target_os = "linux")]
+fn niri_capture_point<'a>(
+    monitor: &'a DesktopMonitorInfo,
+    logical: &'a [DesktopMonitorInfo],
+    drm: &'a [DesktopMonitorInfo],
+    drm_active: bool,
+    x: i32,
+    y: i32,
+) -> Option<(&'a DesktopMonitorInfo, i32, i32)> {
+    if !drm_active || monitor.id != super::ALL_MONITORS_TARGET_ID {
+        return Some((niri_uinput_target(monitor, logical)?, x, y));
+    }
+    let bounds = super::compute_virtual_desktop_bounds(drm)?;
+    let (px, py) = super::map_pointer_to_monitor(&bounds, x, y);
+    let (px, py) = (px.round() as i64, py.round() as i64);
+    // Match capture_drm_monitor_into's four-source limit. Clamp gaps to the
+    // nearest visible pixel so a drag ending in letterboxing still releases.
+    let (source, dx, dy, _) = drm
+        .iter()
+        .take(4)
+        .filter(|m| m.width > 0 && m.height > 0)
+        .map(|m| {
+            let x = px - i64::from(m.origin_x);
+            let y = py - i64::from(m.origin_y);
+            let dx = x.clamp(0, i64::from(m.width) - 1);
+            let dy = y.clamp(0, i64::from(m.height) - 1);
+            (
+                m,
+                dx,
+                dy,
+                i128::from(x - dx).pow(2) + i128::from(y - dy).pow(2),
+            )
+        })
+        .min_by_key(|(_, _, _, distance)| *distance)?;
+    let target = niri_uinput_target(source, logical)?;
+    let norm = |offset: i64, size: u32| {
+        (offset as f64 * 65535.0 / f64::from((size - 1).max(1))).round() as i32
+    };
+    Some((target, norm(dx, source.width), norm(dy, source.height)))
+}
+
+#[cfg(target_os = "linux")]
+fn niri_helper_point(
+    monitor: &DesktopMonitorInfo,
+    logical: &[DesktopMonitorInfo],
+    drm: &[DesktopMonitorInfo],
+    drm_active: bool,
+    x: i32,
+    y: i32,
+) -> Option<(DesktopMonitorInfo, i32, i32)> {
+    let (target, x, y) = niri_capture_point(monitor, logical, drm, drm_active, x, y)?;
+    // The existing helper normalizes against its own DRM bounds. Addressing
+    // that full canvas makes this second normalization an identity operation.
+    let canvas = match drm {
+        [only] => only.clone(),
+        _ => super::compute_virtual_desktop_bounds(drm)?,
+    };
+    let (u, v) = map_monitor_point_to_uinput_abs(target, logical, x, y);
+    Some((canvas, u, v))
+}
+
+#[cfg(target_os = "linux")]
+static NIRI_DRM_CACHE: OnceLock<Mutex<NiriLayoutCache>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn niri_drm_monitors() -> Vec<DesktopMonitorInfo> {
+    NiriLayoutCache::get_or_probe(
+        NIRI_DRM_CACHE.get_or_init(|| Mutex::new(NiriLayoutCache::default())),
+        || {
+            crate::linux::helper_ipc::helper_list_drm_monitors()
+                .map(|response| response.monitors)
+                .unwrap_or_default()
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_wayland_helper(
+    monitor: &DesktopMonitorInfo,
+    packet: &KrpInputPacket,
+    wheel_clicks: (i32, i32),
+    drm_frame: bool,
+) -> bool {
+    use crate::linux::helper_ipc::helper_inject_uinput;
+    if let KrpInputPacket::PointerMouse {
+        relative: false,
+        buttons,
+        x_or_dx,
+        y_or_dy,
+    } = packet
+        && is_niri_session()
+        && let Some((canvas, x, y)) = niri_helper_point(
+            monitor,
+            &niri_logical_monitors(),
+            &niri_drm_monitors(),
+            drm_frame,
+            *x_or_dx,
+            *y_or_dy,
+        )
+    {
+        let mapped = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: *buttons,
+            x_or_dx: x,
+            y_or_dy: y,
+        };
+        return helper_inject_uinput(&canvas, &mapped, wheel_clicks);
+    }
+    helper_inject_uinput(monitor, packet, wheel_clicks)
+}
+
 #[cfg(target_os = "linux")]
 fn try_dispatch_via_uinput(
     monitor: &DesktopMonitorInfo,
@@ -6783,17 +7748,25 @@ fn try_dispatch_via_uinput(
                 } else {
                     Vec::new()
                 };
+                let drm_canvas = !compositor.is_empty()
+                    && monitor.id == super::ALL_MONITORS_TARGET_ID
+                    && ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire);
+                let drm = if drm_canvas {
+                    niri_drm_monitors()
+                } else {
+                    Vec::new()
+                };
                 let fallback;
-                let (target, outputs) = if let Some(target) = niri_uinput_target(monitor, &compositor) {
-                    (target, compositor.as_slice())
+                let (target, outputs, x, y) = if let Some((target, x, y)) =
+                    niri_capture_point(monitor, &compositor, &drm, drm_canvas, *x_or_dx, *y_or_dy)
+                {
+                    (target, compositor.as_slice(), x, y)
                 } else {
                     fallback = list_monitors();
-                    (monitor, fallback.as_slice())
+                    (monitor, fallback.as_slice(), *x_or_dx, *y_or_dy)
                 };
-                let (abs_x, abs_y) =
-                    map_monitor_point_to_uinput_abs(target, outputs, *x_or_dx, *y_or_dy);
-                let (dodge_gx, dodge_gy) =
-                    super::map_pointer_to_monitor(target, *x_or_dx, *y_or_dy);
+                let (abs_x, abs_y) = map_monitor_point_to_uinput_abs(target, outputs, x, y);
+                let (dodge_gx, dodge_gy) = super::map_pointer_to_monitor(target, x, y);
                 fire_linux_host_guard_dodge_hook(
                     dodge_gx.round() as i32,
                     dodge_gy.round() as i32,
@@ -6807,9 +7780,8 @@ fn try_dispatch_via_uinput(
                 })
                 .is_some();
                 if ok {
-                    let (gx, gy) = super::map_pointer_to_monitor(target, *x_or_dx, *y_or_dy);
-                    state.last_abs_x = gx;
-                    state.last_abs_y = gy;
+                    state.last_abs_x = dodge_gx;
+                    state.last_abs_y = dodge_gy;
                     state.seeded_abs = true;
                     state.last_buttons = cur_btns;
                 }
@@ -7467,11 +8439,11 @@ pub fn dispatch_input(
         }
 
         if is_wayland_session() {
-            let drm_active = ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
-                || super::is_linux_prefer_drm_capture();
+            let drm_frame = ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire);
+            let drm_active = drm_frame || super::is_linux_prefer_drm_capture();
             if drm_active {
                 if crate::linux::helper_ipc::is_helper_connected_or_available()
-                    && crate::linux::helper_ipc::helper_inject_uinput(monitor, packet, wheel_clicks)
+                    && dispatch_wayland_helper(monitor, packet, wheel_clicks, drm_frame)
                 {
                     return Ok(());
                 }
@@ -7491,7 +8463,7 @@ pub fn dispatch_input(
                     return Ok(());
                 }
                 if crate::linux::helper_ipc::is_helper_connected_or_available()
-                    && crate::linux::helper_ipc::helper_inject_uinput(monitor, packet, wheel_clicks)
+                    && dispatch_wayland_helper(monitor, packet, wheel_clicks, drm_frame)
                 {
                     return Ok(());
                 }
@@ -7738,6 +8710,30 @@ fn schedule_linux_power_suspend(hibernate: bool) -> Result<String, String> {
     ))
 }
 
+/// Returns the `KEY_LEFTSHIFT` tap duration (ms) for Linux `wake_screen`.
+///
+/// Only tap `KEY_LEFTSHIFT` when the active graphical seat is actually at a pre-login greeter
+/// or lockscreen, never inside an unlocked user desktop session. When an unlocked user GUI
+/// delegates `wake_screen` via `helper_send_key_combo` to the root `kuku-remote.service`
+/// daemon, process-level `is_linux_prelogin_service_mode()` stays `true` even after yielding
+/// to the user session, so the root daemon must require fresh `logind` greeter/lock
+/// verification (`prelogin_or_lock_verified`) before tapping Shift.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+const fn linux_wake_screen_shift_tap_ms(
+    prelogin_service_mode: bool,
+    prelogin_or_lock_verified: bool,
+    session_locked: bool,
+) -> u64 {
+    if prelogin_service_mode {
+        if prelogin_or_lock_verified { 80 } else { 0 }
+    } else if session_locked {
+        80
+    } else {
+        0
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn inject_linux_hid_chord(
     modifiers: u8,
@@ -7905,16 +8901,21 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                             xset_ok = dpms_ok || reset_ok;
                         }
                         let wayland = is_wayland_session();
-                        let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+                        let prelogin_service = crate::linux_service::is_linux_prelogin_service_mode();
                         let locked = is_session_locked_fast();
+                        let prelogin_or_lock_verified = if prelogin_service {
+                            verify_linux_lock_or_prelogin_fresh()
+                        } else {
+                            false
+                        };
                         let prefer_drm = super::is_linux_prefer_drm_capture();
-                        let escalate_wake = prelogin || locked || prefer_drm;
+                        let escalate_wake = prelogin_service || locked || prefer_drm;
                         let mut ok_steps = 0u32;
                         let mut errs: Vec<String> = Vec::new();
                         let mut attempted_input = false;
                         let mut detail = format!("xset_ok={xset_ok}");
                         if wayland
-                            || prelogin
+                            || prelogin_service
                             || ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
                             || crate::linux::helper_ipc::is_helper_connected_or_available()
                         {
@@ -7980,10 +8981,16 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                                 Ok(()) => ok_steps += 1,
                                 Err(e) => errs.push(format!("ptr2({dx2},{dy2}): {e}")),
                             }
-                            // Tap harmless KEY_LEFTSHIFT (80ms) on pre-login/lockscreen/DRM-preferred
-                            // hosts so GDM/Mutter wakes reliably even if it coalesces relative motion,
-                            // without toggling fcitx5/ibus IME inside a normal unlocked user session.
-                            let shift_ms = if escalate_wake { 80u64 } else { 0u64 };
+                            // Tap harmless KEY_LEFTSHIFT (80ms) strictly on pre-login/lockscreen
+                            // sessions (requiring fresh `logind` verification in the root daemon)
+                            // so GDM/Mutter wakes reliably even if it coalesces relative motion,
+                            // without toggling fcitx/fcitx5/ibus/Sogou IME inside unlocked user
+                            // sessions (including `prefer_drm` and root-helper IPC delegation).
+                            let shift_ms = linux_wake_screen_shift_tap_ms(
+                                prelogin_service,
+                                prelogin_or_lock_verified,
+                                locked,
+                            );
                             if shift_ms > 0 {
                                 match dispatch_input(
                                     &mon,
@@ -8017,8 +9024,12 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                             }
                             detail = format!(
                                 "mode={} xset_ok={xset_ok} ok_steps={ok_steps} ptr=({dx1},{dy1})->({dx2},{dy2}) shift_ms={shift_ms} errs={}",
-                                if prelogin {
-                                    "prelogin"
+                                if prelogin_service {
+                                    if prelogin_or_lock_verified {
+                                        "prelogin_or_locked"
+                                    } else {
+                                        "helper_unlocked"
+                                    }
                                 } else if locked {
                                     "locked"
                                 } else if prefer_drm {
@@ -8376,6 +9387,97 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
 // 6. Non-Blocking Clipboard & Session Lock State
 // ============================================================================
 
+/// Process-wide lock serializing Linux `wl-paste` / `wl-copy` / `xclip` subprocess invocations
+/// so `kuku-remote-lite` and headless agents never spawn concurrent overlapping `wl-paste` bursts
+/// on Wayland compositors (GitHub #133).
+#[cfg(target_os = "linux")]
+static LINUX_WL_CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "linux")]
+static LINUX_WL_PASTE_CACHE: OnceLock<Mutex<super::WaylandClipboardReadCache>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn linux_wl_paste_cache() -> &'static Mutex<super::WaylandClipboardReadCache> {
+    LINUX_WL_PASTE_CACHE
+        .get_or_init(|| Mutex::new(super::WaylandClipboardReadCache::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn invalidate_linux_wl_paste_cache() {
+    let mut g = linux_wl_paste_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.invalidate();
+}
+
+/// Returns `true` when the active Linux session is Wayland (`WAYLAND_DISPLAY`,
+/// `KUKU_ORIG_WAYLAND_DISPLAY`, Hyprland/Sway socket, or `XDG_SESSION_TYPE=wayland`).
+#[cfg(target_os = "linux")]
+pub fn is_linux_wayland_clipboard_env() -> bool {
+    has_wayland_env()
+        || non_empty_env("XDG_SESSION_TYPE")
+            .is_some_and(|v| v.eq_ignore_ascii_case("wayland"))
+}
+
+/// Records an in-process Linux clipboard text write (e.g. via Tauri GTK3 `Clipboard::set_text`),
+/// immediately invalidating any cached Wayland `wl-paste` snapshot and bumping the monotonic
+/// Linux clipboard sequence number.
+#[cfg(target_os = "linux")]
+pub fn record_linux_clipboard_text_written(text: &str) -> (u64, u64) {
+    invalidate_linux_wl_paste_cache();
+    let fp = if text.is_empty() {
+        "empty".to_owned()
+    } else {
+        format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()))
+    };
+    bump_or_read_linux_clip_seq(&fp, true)
+}
+
+#[cfg(target_os = "linux")]
+fn get_clipboard_unlocked() -> Result<String, String> {
+    if !has_gui_session() {
+        return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
+    }
+    let has_wl_paste = command_exists("wl-paste");
+    let has_xclip = command_exists("xclip");
+    let has_xsel = command_exists("xsel");
+    let wayland_env = has_wayland_env();
+    let use_wl_paste = if wayland_env {
+        has_wl_paste
+    } else {
+        !(has_xclip || has_xsel)
+    };
+    let candidates: &[(&str, &[&str])] = if use_wl_paste {
+        &[
+            ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]),
+            ("wl-paste", &["--no-newline", "--type", "text/plain"]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["--clipboard", "--output"]),
+        ]
+    };
+    const MAX_CLIP_BYTES: usize = 4 * 1024 * 1024;
+    for &(bin, args) in candidates {
+        let exists = match bin {
+            "wl-paste" => has_wl_paste,
+            "xclip" => has_xclip,
+            "xsel" => has_xsel,
+            _ => command_exists(bin),
+        };
+        if !exists {
+            continue;
+        }
+        if let Some(out) =
+            run_command_stdout_bounded(bin, args, Duration::from_millis(350), MAX_CLIP_BYTES)
+        {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
+    }
+    Err("CAPABILITY_UNSUPPORTED: install wl-clipboard (Wayland) or xclip / xsel (X11) to read Linux clipboard".into())
+}
+
 #[cfg_attr(test, allow(unreachable_code))]
 pub fn get_clipboard() -> Result<String, String> {
     #[cfg(test)]
@@ -8384,47 +9486,25 @@ pub fn get_clipboard() -> Result<String, String> {
     }
     #[cfg(target_os = "linux")]
     {
-        if !has_gui_session() {
-            return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
-        }
-        let has_wl_paste = command_exists("wl-paste");
-        let has_xclip = command_exists("xclip");
-        let has_xsel = command_exists("xsel");
-        let wayland_env = has_wayland_env();
-        let use_wl_paste = if wayland_env {
-            has_wl_paste
-        } else {
-            !(has_xclip || has_xsel)
-        };
-        let candidates: &[(&str, &[&str])] = if use_wl_paste {
-            &[
-                ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]),
-                ("wl-paste", &["--no-newline", "--type", "text/plain"]),
-            ]
-        } else {
-            &[
-                ("xclip", &["-selection", "clipboard", "-o"]),
-                ("xsel", &["--clipboard", "--output"]),
-            ]
-        };
-        const MAX_CLIP_BYTES: usize = 4 * 1024 * 1024;
-        for &(bin, args) in candidates {
-            let exists = match bin {
-                "wl-paste" => has_wl_paste,
-                "xclip" => has_xclip,
-                "xsel" => has_xsel,
-                _ => command_exists(bin),
-            };
-            if !exists {
-                continue;
-            }
-            if let Some(out) =
-                run_command_stdout_bounded(bin, args, Duration::from_millis(350), MAX_CLIP_BYTES)
-            {
-                return Ok(String::from_utf8_lossy(&out).into_owned());
+        let _wl_guard = LINUX_WL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if has_wayland_env() {
+            let now_ms = monotonic_ms();
+            let cached = linux_wl_paste_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_if_fresh(false, now_ms);
+            if let Some(bundle) = cached {
+                if bundle.kind == "text" {
+                    return Ok(bundle.text);
+                }
+                if bundle.kind == "empty" {
+                    return Ok(String::new());
+                }
             }
         }
-        Err("CAPABILITY_UNSUPPORTED: install wl-clipboard (Wayland) or xclip / xsel (X11) to read Linux clipboard".into())
+        get_clipboard_unlocked()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -8443,6 +9523,9 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
         if !has_gui_session() {
             return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
         }
+        let _wl_guard = LINUX_WL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let candidates: &[(&str, &[&str])] = if has_wayland_env() {
             &[
                 ("wl-copy", &[]),
@@ -8466,12 +9549,7 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
                 text.as_bytes(),
                 Duration::from_millis(800),
             ) {
-                let fp = if text.is_empty() {
-                    "empty".to_owned()
-                } else {
-                    format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()))
-                };
-                let _ = bump_or_read_linux_clip_seq(&fp, true);
+                let _ = record_linux_clipboard_text_written(text);
                 return Ok(());
             }
         }
@@ -8714,7 +9792,7 @@ struct LinuxClipboardSeqState {
 static LINUX_CLIPBOARD_SEQ_STATE: OnceLock<Mutex<LinuxClipboardSeqState>> = OnceLock::new();
 
 #[cfg(target_os = "linux")]
-fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> (u64, u64) {
+pub fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> (u64, u64) {
     let store =
         LINUX_CLIPBOARD_SEQ_STATE.get_or_init(|| Mutex::new(LinuxClipboardSeqState::default()));
     let mut g = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -8738,7 +9816,7 @@ fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> (u64, u64
 }
 
 #[cfg(target_os = "linux")]
-fn read_cached_linux_clip_seq() -> (u64, u64) {
+pub fn read_cached_linux_clip_seq() -> (u64, u64) {
     let Some(store) = LINUX_CLIPBOARD_SEQ_STATE.get() else {
         return (0, 0);
     };
@@ -8783,7 +9861,7 @@ fn parse_wl_paste_mime_types(raw: &[u8]) -> WlPasteOfferedMimes {
 }
 
 #[cfg(any(target_os = "linux", test))]
-enum LinuxUriProbeOutcome {
+pub enum LinuxUriProbeOutcome {
     Empty,
     Cut,
     Files {
@@ -8793,7 +9871,7 @@ enum LinuxUriProbeOutcome {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn classify_linux_uri_probe_outcome(
+pub fn classify_linux_uri_probe_outcome(
     include_files: bool,
     raw: &str,
     is_gnome: bool,
@@ -8828,6 +9906,189 @@ fn classify_linux_uri_probe_outcome(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn read_local_clipboard_bundle_unlocked(
+    include_files: bool,
+    has_wl_paste: bool,
+    has_xclip: bool,
+    has_xsel: bool,
+    use_wl_paste: bool,
+) -> Result<super::LocalClipboardBundle, String> {
+    let wl_mimes = if use_wl_paste && has_wl_paste {
+        run_command_stdout_bounded(
+            "wl-paste",
+            &["--list-types"],
+            Duration::from_millis(350),
+            64 * 1024,
+        )
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| parse_wl_paste_mime_types(&raw))
+    } else {
+        None
+    };
+    let uri_candidates: &[(&str, &[&str], bool)] = if use_wl_paste {
+        &[
+            ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
+            ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
+            ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
+        ]
+    };
+    let mut uri_probe_timed_out = false;
+    for &(bin, args, is_gnome) in uri_candidates {
+        if use_wl_paste
+            && let Some(mimes) = wl_mimes
+        {
+            let offered = if is_gnome {
+                mimes.has_gnome_copied_files
+            } else {
+                mimes.has_uri_list
+            };
+            if !offered {
+                continue;
+            }
+        }
+        let exists = match bin {
+            "wl-paste" => has_wl_paste,
+            "xclip" => has_xclip,
+            _ => command_exists(bin),
+        };
+        if !exists {
+            continue;
+        }
+        if let Some(out) =
+            run_command_stdout_bounded(bin, args, Duration::from_millis(350), 256 * 1024)
+        {
+            let raw = String::from_utf8_lossy(&out);
+            match classify_linux_uri_probe_outcome(include_files, &raw, is_gnome) {
+                LinuxUriProbeOutcome::Cut => break,
+                LinuxUriProbeOutcome::Empty => {}
+                LinuxUriProbeOutcome::Files { fingerprint, files } => {
+                    let (seq, updated_at_ms) =
+                        bump_or_read_linux_clip_seq(&fingerprint, false);
+                    let age_ms = super::clipboard_age_ms(updated_at_ms);
+                    return Ok(super::LocalClipboardBundle {
+                        kind: "files".into(),
+                        text: String::new(),
+                        files,
+                        seq,
+                        updated_at_ms,
+                        age_ms,
+                        image_png_base64: None,
+                        image_sha256: None,
+                    });
+                }
+            }
+        } else if use_wl_paste && wl_mimes.is_some() {
+            uri_probe_timed_out = true;
+        }
+    }
+
+    let should_probe_text = wl_mimes.is_none_or(|m| {
+        m.has_text || (!m.has_image_png && !m.has_gnome_copied_files && !m.has_uri_list)
+    });
+    let should_probe_image = wl_mimes.is_none_or(|m| m.has_image_png);
+    let has_tool = has_wl_paste || has_xclip || has_xsel;
+    let clip_text_res = if should_probe_text {
+        get_clipboard_unlocked()
+    } else {
+        Ok(String::new())
+    };
+    match clip_text_res {
+        Ok(text) if !text.is_empty() && !super::looks_like_binary_png_text(&text) => {
+            let fp = format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()));
+            let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
+            let age_ms = super::clipboard_age_ms(updated_at_ms);
+            Ok(super::LocalClipboardBundle {
+                kind: "text".into(),
+                text,
+                files: Vec::new(),
+                seq,
+                updated_at_ms,
+                age_ms,
+                image_png_base64: None,
+                image_sha256: None,
+            })
+        }
+        Ok(_) => {
+            if should_probe_image
+                && let Some(png_bytes) = read_linux_clipboard_image_png(wl_mimes.as_ref())
+            {
+                let sha = super::sha256_hex_bytes(&png_bytes);
+                let fp = format!("image:{sha}");
+                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
+                let age_ms = super::clipboard_age_ms(updated_at_ms);
+                return Ok(super::LocalClipboardBundle {
+                    kind: "image".into(),
+                    text: String::new(),
+                    files: Vec::new(),
+                    seq,
+                    updated_at_ms,
+                    age_ms,
+                    image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
+                    image_sha256: Some(sha),
+                });
+            }
+            let (seq, updated_at_ms) = if uri_probe_timed_out
+                && wl_mimes.is_some_and(|m| !m.has_text && !m.has_image_png)
+            {
+                read_cached_linux_clip_seq()
+            } else {
+                bump_or_read_linux_clip_seq("empty", false)
+            };
+            let age_ms = super::clipboard_age_ms(updated_at_ms);
+            Ok(super::LocalClipboardBundle {
+                kind: "empty".into(),
+                text: String::new(),
+                files: Vec::new(),
+                seq,
+                updated_at_ms,
+                age_ms,
+                image_png_base64: None,
+                image_sha256: None,
+            })
+        }
+        Err(_) if has_tool => {
+            if should_probe_image
+                && let Some(png_bytes) = read_linux_clipboard_image_png(wl_mimes.as_ref())
+            {
+                let sha = super::sha256_hex_bytes(&png_bytes);
+                let fp = format!("image:{sha}");
+                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
+                let age_ms = super::clipboard_age_ms(updated_at_ms);
+                return Ok(super::LocalClipboardBundle {
+                    kind: "image".into(),
+                    text: String::new(),
+                    files: Vec::new(),
+                    seq,
+                    updated_at_ms,
+                    age_ms,
+                    image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
+                    image_sha256: Some(sha),
+                });
+            }
+            // Transient `wl-paste`/`xclip` read failure: preserve cached `(seq, updated_at_ms)`
+            // instead of bumping `"empty"` so controller retries are never poisoned.
+            let (seq, updated_at_ms) = read_cached_linux_clip_seq();
+            let age_ms = super::clipboard_age_ms(updated_at_ms);
+            Ok(super::LocalClipboardBundle {
+                kind: "empty".into(),
+                text: String::new(),
+                files: Vec::new(),
+                seq,
+                updated_at_ms,
+                age_ms,
+                image_png_base64: None,
+                image_sha256: None,
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg_attr(test, allow(unreachable_code))]
 pub fn read_local_clipboard_bundle_ex(
     include_files: bool,
@@ -8843,184 +10104,41 @@ pub fn read_local_clipboard_bundle_ex(
         if !has_gui_session() {
             return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
         }
+        let _wl_guard = LINUX_WL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let has_wl_paste = command_exists("wl-paste");
         let has_xclip = command_exists("xclip");
         let has_xsel = command_exists("xsel");
         let wayland_env = has_wayland_env();
         let use_wl_paste = if wayland_env { has_wl_paste } else { !has_xclip };
-        let wl_mimes = if use_wl_paste && has_wl_paste {
-            run_command_stdout_bounded(
-                "wl-paste",
-                &["--list-types"],
-                Duration::from_millis(350),
-                64 * 1024,
-            )
-            .filter(|raw| !raw.is_empty())
-            .map(|raw| parse_wl_paste_mime_types(&raw))
+        let cache_gen = if use_wl_paste && has_wl_paste {
+            let now_ms = monotonic_ms();
+            let g = linux_wl_paste_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(mut cached) = g.get_if_fresh(include_files, now_ms) {
+                cached.age_ms = super::clipboard_age_ms(cached.updated_at_ms);
+                return Ok(cached);
+            }
+            Some(g.generation())
         } else {
             None
         };
-        let uri_candidates: &[(&str, &[&str], bool)] = if use_wl_paste {
-            &[
-                ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
-                ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
-            ]
-        } else {
-            &[
-                ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
-                ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
-            ]
-        };
-        let mut uri_probe_timed_out = false;
-        for &(bin, args, is_gnome) in uri_candidates {
-            if use_wl_paste
-                && let Some(mimes) = wl_mimes
-            {
-                let offered = if is_gnome {
-                    mimes.has_gnome_copied_files
-                } else {
-                    mimes.has_uri_list
-                };
-                if !offered {
-                    continue;
-                }
-            }
-            let exists = match bin {
-                "wl-paste" => has_wl_paste,
-                "xclip" => has_xclip,
-                _ => command_exists(bin),
-            };
-            if !exists {
-                continue;
-            }
-            if let Some(out) =
-                run_command_stdout_bounded(bin, args, Duration::from_millis(350), 256 * 1024)
-            {
-                let raw = String::from_utf8_lossy(&out);
-                match classify_linux_uri_probe_outcome(include_files, &raw, is_gnome) {
-                    LinuxUriProbeOutcome::Cut => break,
-                    LinuxUriProbeOutcome::Empty => {}
-                    LinuxUriProbeOutcome::Files { fingerprint, files } => {
-                        let (seq, updated_at_ms) =
-                            bump_or_read_linux_clip_seq(&fingerprint, false);
-                        let age_ms = super::clipboard_age_ms(updated_at_ms);
-                        return Ok(super::LocalClipboardBundle {
-                            kind: "files".into(),
-                            text: String::new(),
-                            files,
-                            seq,
-                            updated_at_ms,
-                            age_ms,
-                            image_png_base64: None,
-                            image_sha256: None,
-                        });
-                    }
-                }
-            } else if use_wl_paste && wl_mimes.is_some() {
-                uri_probe_timed_out = true;
-            }
+        let res = read_local_clipboard_bundle_unlocked(
+            include_files,
+            has_wl_paste,
+            has_xclip,
+            has_xsel,
+            use_wl_paste,
+        );
+        if let (Some(expected_gen), Ok(bundle)) = (cache_gen, &res) {
+            let mut g = linux_wl_paste_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.store_if_generation(expected_gen, include_files, bundle.clone(), monotonic_ms());
         }
-
-        let should_probe_text = wl_mimes.is_none_or(|m| {
-            m.has_text || (!m.has_image_png && !m.has_gnome_copied_files && !m.has_uri_list)
-        });
-        let should_probe_image = wl_mimes.is_none_or(|m| m.has_image_png);
-        let has_tool = has_wl_paste || has_xclip || has_xsel;
-        let clip_text_res = if should_probe_text {
-            get_clipboard()
-        } else {
-            Ok(String::new())
-        };
-        match clip_text_res {
-            Ok(text) if !text.is_empty() && !super::looks_like_binary_png_text(&text) => {
-                let fp = format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()));
-                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
-                let age_ms = super::clipboard_age_ms(updated_at_ms);
-                Ok(super::LocalClipboardBundle {
-                    kind: "text".into(),
-                    text,
-                    files: Vec::new(),
-                    seq,
-                    updated_at_ms,
-                    age_ms,
-                    image_png_base64: None,
-                    image_sha256: None,
-                })
-            }
-            Ok(_) => {
-                if should_probe_image
-                    && let Some(png_bytes) = read_linux_clipboard_image_png(wl_mimes.as_ref())
-                {
-                    let sha = super::sha256_hex_bytes(&png_bytes);
-                    let fp = format!("image:{sha}");
-                    let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
-                    let age_ms = super::clipboard_age_ms(updated_at_ms);
-                    return Ok(super::LocalClipboardBundle {
-                        kind: "image".into(),
-                        text: String::new(),
-                        files: Vec::new(),
-                        seq,
-                        updated_at_ms,
-                        age_ms,
-                        image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
-                        image_sha256: Some(sha),
-                    });
-                }
-                let (seq, updated_at_ms) = if uri_probe_timed_out
-                    && wl_mimes.is_some_and(|m| !m.has_text && !m.has_image_png)
-                {
-                    read_cached_linux_clip_seq()
-                } else {
-                    bump_or_read_linux_clip_seq("empty", false)
-                };
-                let age_ms = super::clipboard_age_ms(updated_at_ms);
-                Ok(super::LocalClipboardBundle {
-                    kind: "empty".into(),
-                    text: String::new(),
-                    files: Vec::new(),
-                    seq,
-                    updated_at_ms,
-                    age_ms,
-                    image_png_base64: None,
-                    image_sha256: None,
-                })
-            }
-            Err(_) if has_tool => {
-                if should_probe_image
-                    && let Some(png_bytes) = read_linux_clipboard_image_png(wl_mimes.as_ref())
-                {
-                    let sha = super::sha256_hex_bytes(&png_bytes);
-                    let fp = format!("image:{sha}");
-                    let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
-                    let age_ms = super::clipboard_age_ms(updated_at_ms);
-                    return Ok(super::LocalClipboardBundle {
-                        kind: "image".into(),
-                        text: String::new(),
-                        files: Vec::new(),
-                        seq,
-                        updated_at_ms,
-                        age_ms,
-                        image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
-                        image_sha256: Some(sha),
-                    });
-                }
-                // Transient `wl-paste`/`xclip` read failure: preserve cached `(seq, updated_at_ms)`
-                // instead of bumping `"empty"` so controller retries are never poisoned.
-                let (seq, updated_at_ms) = read_cached_linux_clip_seq();
-                let age_ms = super::clipboard_age_ms(updated_at_ms);
-                Ok(super::LocalClipboardBundle {
-                    kind: "empty".into(),
-                    text: String::new(),
-                    files: Vec::new(),
-                    seq,
-                    updated_at_ms,
-                    age_ms,
-                    image_png_base64: None,
-                    image_sha256: None,
-                })
-            }
-            Err(e) => Err(e),
-        }
+        res
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -9050,6 +10168,9 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
         if !has_gui_session() {
             return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
         }
+        let _wl_guard = LINUX_WL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let entries = super::build_clipboard_file_entries(paths, 64);
         if entries.is_empty() {
             return Err("NO_VALID_CLIPBOARD_FILES: no existing local paths to stage".into());
@@ -9095,6 +10216,7 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
                         .collect::<Vec<_>>()
                         .join("\n")
                 );
+                invalidate_linux_wl_paste_cache();
                 return Ok(bump_or_read_linux_clip_seq(&fp, true).0);
             }
         }
@@ -9185,6 +10307,9 @@ pub fn write_local_clipboard_image(png_bytes: &[u8]) -> Result<u64, String> {
         if !super::is_valid_png_bytes(png_bytes) {
             return Err("INVALID_CLIPBOARD_PNG: invalid PNG header or exceeds max size".into());
         }
+        let _wl_guard = LINUX_WL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let candidates: [(&str, &[&str]); 2] = if has_wayland_env() {
             [
                 ("wl-copy", &["--type", "image/png"]),
@@ -9207,6 +10332,7 @@ pub fn write_local_clipboard_image(png_bytes: &[u8]) -> Result<u64, String> {
                 Duration::from_millis(3000),
             ) {
                 let fp = format!("image:{}", super::sha256_hex_bytes(png_bytes));
+                invalidate_linux_wl_paste_cache();
                 return Ok(bump_or_read_linux_clip_seq(&fp, true).0);
             }
         }
@@ -11228,6 +12354,126 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
         );
     }
 
+    #[cfg(target_os = "linux")]
+    mod niri_drm {
+        use super::*;
+        use crate::desktop_host::compute_virtual_desktop_bounds;
+
+        fn mixed_scale_layout() -> (Vec<DesktopMonitorInfo>, Vec<DesktopMonitorInfo>) {
+            let logical = parse_niri_outputs_json(
+                br#"{
+                "DP-1":{"logical":{"x":0,"y":0,"width":1706,"height":1066}},
+                "DP-2":{"logical":{"x":1707,"y":0,"width":1896,"height":1066}}
+            }"#,
+            );
+            let mut drm = logical.clone();
+            for (index, output) in drm.iter_mut().enumerate() {
+                output.name = output.name.replace("[niri]", "[DRM]");
+                output.native_id = 100 + index as u64;
+                output.origin_x = 2560 * index as i32;
+                output.width = 2560;
+                output.height = [1600, 1440][index];
+            }
+            (logical, drm)
+        }
+
+        #[test]
+        fn single_output_matches_direct_uinput_after_helper_normalization() {
+            let (logical, drm) = mixed_scale_layout();
+            assert_eq!(
+                map_monitor_point_to_uinput_abs(&logical[0], &logical, 32768, 32768),
+                (15511, 32768)
+            );
+            for i in 0..2 {
+                for selected in [&logical[i], &drm[i]] {
+                    for (x, y) in [
+                        (32768, 32768),
+                        (0, 0),
+                        (0, 65535),
+                        (65535, 0),
+                        (65535, 65535),
+                    ] {
+                        let (canvas, u, v) =
+                            niri_helper_point(selected, &logical, &drm, true, x, y).unwrap();
+                        // Simulate the helper applying its unchanged DRM transform.
+                        let actual = map_monitor_point_to_uinput_abs(&canvas, &drm, u, v);
+                        let expected = map_monitor_point_to_uinput_abs(&logical[i], &logical, x, y);
+                        assert_eq!(actual, expected, "{} {x},{y}", selected.name);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn drm_mosaic_tracks_connectors_in_either_order() {
+            let (logical, mut drm) = mixed_scale_layout();
+            for reverse in [false, true] {
+                if reverse {
+                    drm[0].origin_x = 2560;
+                    drm[1].origin_x = 0;
+                }
+                let all = compute_virtual_desktop_bounds(&logical).unwrap();
+                for i in 0..2 {
+                    for (x, y) in [
+                        (1280, 720),
+                        (0, 0),
+                        (2559, 0),
+                        (0, drm[i].height - 1),
+                        (2559, drm[i].height - 1),
+                    ] {
+                        let norm = |p: u32, span: u32| {
+                            (p as f64 * 65535.0 / (span - 1) as f64).round() as i32
+                        };
+                        let nx = norm(drm[i].origin_x as u32 + x, 5120);
+                        let ny = norm(y, 1600);
+                        let (canvas, u, v) =
+                            niri_helper_point(&all, &logical, &drm, true, nx, ny).unwrap();
+                        let actual = map_monitor_point_to_uinput_abs(&canvas, &drm, u, v);
+                        let expected = map_monitor_point_to_uinput_abs(
+                            &logical[i],
+                            &logical,
+                            norm(x, 2560),
+                            norm(y, drm[i].height),
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "{} {x},{y} reverse={reverse}",
+                            drm[i].name
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn edges_and_fallbacks() {
+            let (logical, drm) = mixed_scale_layout();
+            let all = compute_virtual_desktop_bounds(&logical).unwrap();
+            let physical = compute_virtual_desktop_bounds(&drm).unwrap();
+            for selected in [&all, &physical] {
+                for (x, index, local) in [(32767, 0, 65535), (32768, 1, 0)] {
+                    let (target, dx, dy) =
+                        niri_capture_point(selected, &logical, &drm, true, x, 0).unwrap();
+                    assert_eq!((&target.name, dx, dy), (&logical[index].name, local, 0));
+                }
+                let (target, dx, dy) =
+                    niri_capture_point(selected, &logical, &drm, true, 65535, 65535).unwrap();
+                assert_eq!((&target.name, dx, dy), (&logical[1].name, 65535, 65535));
+            }
+            // A logical portal canvas has no physical seam.
+            let (_, x, y) = niri_helper_point(&all, &logical, &drm, false, 32768, 32768).unwrap();
+            assert_eq!((x, y), (32768, 32768));
+            assert!(niri_helper_point(&all, &[], &drm, true, 1, 2).is_none());
+            assert!(niri_helper_point(&all, &logical, &[], true, 1, 2).is_none());
+            let mut unknown = drm[0].clone();
+            unknown.name = "Display · DP-9 [DRM]".to_owned();
+            assert!(niri_helper_point(&unknown, &logical, &drm, true, 1, 2).is_none());
+            let (_, x, y) =
+                niri_helper_point(&logical[0], &logical[..1], &drm[..1], true, 1234, 5678).unwrap();
+            assert_eq!((x, y), (1234, 5678));
+        }
+    }
+
     #[test]
     fn niri_layout_maps_rotated_and_fractionally_scaled_outputs() {
         let raw = br#"{
@@ -11522,6 +12768,60 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
         assert!(x11_missing.contains("libXtst"));
         assert!(x11_missing.contains("Root"));
         assert!(!x11_missing.contains("usermod -aG input"));
+    }
+
+    #[test]
+    fn wayland_permission_hint_surfaces_last_portal_error_and_omits_when_granted() {
+        let pure_with_err = format_linux_permission_hint_with_error(
+            true,
+            true,
+            false,
+            false,
+            true,
+            Some("PipeWire 动态库加载失败 (libpipewire-0.3.so.0: cannot open shared object file)"),
+        )
+        .expect("missing wayland screen hint with error");
+        assert!(pure_with_err.contains("最近授权失败: PipeWire 动态库加载失败"));
+
+        // Once screen capture is granted, the screen error must not appear even if input is missing.
+        let pure_screen_ok_input_missing = format_linux_permission_hint_with_error(
+            true,
+            true,
+            false,
+            true,
+            false,
+            Some("stale error"),
+        )
+        .expect("missing wayland input hint");
+        assert!(!pure_screen_ok_input_missing.contains("最近授权失败"));
+        assert!(!pure_screen_ok_input_missing.contains("stale error"));
+
+        // And when both screen and input are granted, hint is None.
+        assert!(
+            format_linux_permission_hint_with_error(
+                true,
+                true,
+                false,
+                true,
+                true,
+                Some("stale error"),
+            )
+            .is_none()
+        );
+
+        // Verify global LAST_WAYLAND_PORTAL_ERROR integration through `format_linux_permission_hint`.
+        crate::linux::pipewire_capture::set_last_wayland_portal_error(Some(
+            "PORTAL_START_DECLINED:2".to_owned(),
+        ));
+        let global_hint = format_linux_permission_hint(true, true, false, false, true)
+            .expect("global hint with last portal error");
+        assert!(global_hint.contains("最近授权失败: PORTAL_START_DECLINED:2"));
+        assert!(format_linux_permission_hint(true, true, false, true, true).is_none());
+
+        crate::linux::pipewire_capture::set_last_wayland_portal_error(None);
+        let cleared_hint = format_linux_permission_hint(true, true, false, false, true)
+            .expect("cleared hint");
+        assert!(!cleared_hint.contains("最近授权失败"));
     }
 
     #[test]
@@ -11964,5 +13264,215 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
         assert_eq!(compute_still_capture_backoff_fps(12, 2_500), 8);
         assert_eq!(compute_still_capture_backoff_fps(3, 10_000), 3);
         assert_eq!(compute_still_capture_backoff_fps(0, 0), 1);
+    }
+
+    #[test]
+    fn linux_wake_screen_only_taps_shift_on_prelogin_or_lockscreen() {
+        assert_eq!(linux_wake_screen_shift_tap_ms(false, false, false), 0);
+        assert_eq!(linux_wake_screen_shift_tap_ms(false, false, true), 80);
+        // Root kuku-remote.service acting as helper for unlocked GUI or hosting an unlocked desktop
+        // must NEVER tap Shift unless fresh logind verification confirms greeter/lockscreen.
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, false, false), 0);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, false, true), 0);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, true, false), 80);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, true, true), 80);
+    }
+
+    #[test]
+    fn drm_dpms_off_fallback_uses_last_known_or_placeholder_only_for_drm_modes() {
+        let saved = vec![DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "DP-1".into(),
+            width: 2560,
+            height: 1440,
+            pixel_width: 2560,
+            pixel_height: 1440,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 144,
+            is_primary: true,
+            is_virtual: false,
+            native_id: 77,
+        }];
+
+        // Non-DRM unlocked user sessions (or prefer_drm without helper) do not synthesize fallback monitors.
+        assert!(resolve_drm_dpms_off_fallback_monitors(false, false, true, &saved).is_empty());
+        assert!(resolve_drm_dpms_off_fallback_monitors(false, true, false, &saved).is_empty());
+
+        // Pre-login and prefer_drm+helper restore last known DRM snapshot when available.
+        let from_prelogin = resolve_drm_dpms_off_fallback_monitors(true, false, false, &saved);
+        assert_eq!(from_prelogin.len(), 1);
+        assert_eq!(from_prelogin[0].width, 2560);
+        assert_eq!(from_prelogin[0].height, 1440);
+
+        let from_helper = resolve_drm_dpms_off_fallback_monitors(false, true, true, &saved);
+        assert_eq!(from_helper.len(), 1);
+        assert_eq!(from_helper[0].native_id, 77);
+
+        // When no prior DRM snapshot exists (e.g. cold boot with DPMS Off), synthesize 1920x1080 display-0.
+        let placeholder = resolve_drm_dpms_off_fallback_monitors(false, true, true, &[]);
+        assert_eq!(placeholder.len(), 1);
+        assert_eq!(placeholder[0].id, "display-0");
+        assert_eq!(placeholder[0].width, 1920);
+        assert_eq!(placeholder[0].height, 1080);
+        assert!(placeholder[0].is_primary);
+    }
+
+    #[test]
+    fn parse_xorg_cmdline_extracts_display_auth_vt_and_rejects_xwayland() {
+        let nul_join = |parts: &[&str]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for p in parts {
+                out.extend_from_slice(p.as_bytes());
+                out.push(0);
+            }
+            out
+        };
+
+        // Ubuntu GDM3 Xorg with explicit `:0`, `vt1`, `-auth`
+        let gdm_cmd = nul_join(&[
+            "/usr/lib/xorg/Xorg",
+            ":0",
+            "vt1",
+            "-auth",
+            "/run/user/120/gdm/Xauthority",
+            "-nolisten",
+            "tcp",
+        ]);
+        let parsed = parse_xorg_cmdline_bytes(&gdm_cmd).expect("GDM Xorg must match");
+        assert_eq!(parsed.display.as_deref(), Some(":0"));
+        assert_eq!(
+            parsed.auth_path.as_deref(),
+            Some("/run/user/120/gdm/Xauthority")
+        );
+        assert_eq!(parsed.vt, Some(1));
+        assert!(!parsed.is_wrapper);
+
+        // Ubuntu GDM3 Xorg launched via `-displayfd` without explicit `:N`
+        let gdm_dfd = nul_join(&[
+            "/usr/lib/xorg/Xorg",
+            "vt1",
+            "-displayfd",
+            "3",
+            "-auth",
+            "/run/user/120/gdm/Xauthority",
+            "-noreset",
+        ]);
+        let parsed_dfd = parse_xorg_cmdline_bytes(&gdm_dfd).expect("GDM -displayfd Xorg must match");
+        assert_eq!(parsed_dfd.display, None);
+        assert_eq!(
+            parsed_dfd.auth_path.as_deref(),
+            Some("/run/user/120/gdm/Xauthority")
+        );
+        assert_eq!(parsed_dfd.vt, Some(1));
+
+        // LightDM Xorg with `/var/run/lightdm/root/:0` and `vt7`
+        let lightdm_cmd = nul_join(&[
+            "/usr/lib/xorg/Xorg",
+            "-core",
+            ":0",
+            "-seat",
+            "seat0",
+            "-auth",
+            "/var/run/lightdm/root/:0",
+            "vt7",
+        ]);
+        let parsed_ldm = parse_xorg_cmdline_bytes(&lightdm_cmd).expect("LightDM Xorg must match");
+        assert_eq!(parsed_ldm.display.as_deref(), Some(":0"));
+        assert_eq!(
+            parsed_ldm.auth_path.as_deref(),
+            Some("/var/run/lightdm/root/:0")
+        );
+        assert_eq!(parsed_ldm.vt, Some(7));
+
+        // SDDM `/usr/bin/X` and `Xorg.wrap`
+        let sddm_cmd = nul_join(&[
+            "/usr/bin/X",
+            "-nolisten",
+            "tcp",
+            "vt2",
+            "-auth",
+            "/var/run/sddm/abc",
+            ":1.0",
+        ]);
+        let parsed_sddm = parse_xorg_cmdline_bytes(&sddm_cmd).expect("SDDM /usr/bin/X must match");
+        assert_eq!(parsed_sddm.display.as_deref(), Some(":1"));
+        assert_eq!(parsed_sddm.vt, Some(2));
+        assert!(!parsed_sddm.is_wrapper);
+
+        let wrap_cmd = nul_join(&["/usr/lib/xorg/Xorg.wrap", ":0", "vt1"]);
+        let parsed_wrap = parse_xorg_cmdline_bytes(&wrap_cmd).expect("Xorg.wrap must match");
+        assert!(parsed_wrap.is_wrapper);
+
+        // Strictly exclude Xwayland, Xvfb, Xephyr, and -rootless
+        let xwayland = nul_join(&[
+            "/usr/bin/Xwayland",
+            ":0",
+            "-rootless",
+            "-auth",
+            "/run/user/1000/.mutter-Xwaylandauth.ABC",
+        ]);
+        assert!(parse_xorg_cmdline_bytes(&xwayland).is_none());
+        let xwayland_no_flag = nul_join(&["/usr/bin/Xwayland", ":1", "-displayfd", "6"]);
+        assert!(parse_xorg_cmdline_bytes(&xwayland_no_flag).is_none());
+        let xvfb = nul_join(&["/usr/bin/Xvfb", ":99", "-screen", "0", "1920x1080x24"]);
+        assert!(parse_xorg_cmdline_bytes(&xvfb).is_none());
+        let rootless_x = nul_join(&["/usr/bin/X", ":0", "-rootless"]);
+        assert!(parse_xorg_cmdline_bytes(&rootless_x).is_none());
+    }
+
+    #[test]
+    fn active_vt_socket_path_and_prelogin_xorg_candidate_ranking() {
+        assert_eq!(parse_active_vt_number("tty1\n"), Some(1));
+        assert_eq!(parse_active_vt_number("tty7"), Some(7));
+        assert_eq!(parse_active_vt_number("tty0"), None);
+        assert_eq!(parse_active_vt_number("pts/0"), None);
+
+        assert_eq!(
+            parse_x11_display_from_unix_socket_path("@/tmp/.X11-unix/X0").as_deref(),
+            Some(":0")
+        );
+        assert_eq!(
+            parse_x11_display_from_unix_socket_path("/tmp/.X11-unix/X1").as_deref(),
+            Some(":1")
+        );
+        assert_eq!(parse_x11_display_from_unix_socket_path("/run/wayland-0"), None);
+
+        // Active VT (`tty1` -> vt1) wins over vt2 even if vt2 is :0
+        let chosen = select_best_prelogin_xorg_candidate(
+            vec![
+                PreloginXorgCandidate {
+                    display: ":0".into(),
+                    auth_path: Some("/var/run/sddm/old".into()),
+                    auth_exists: true,
+                    vt: Some(2),
+                    is_wrapper: false,
+                },
+                PreloginXorgCandidate {
+                    display: ":1".into(),
+                    auth_path: Some("/run/user/120/gdm/Xauthority".into()),
+                    auth_exists: true,
+                    vt: Some(1),
+                    is_wrapper: false,
+                },
+                PreloginXorgCandidate {
+                    display: ":1".into(),
+                    auth_path: Some("/run/user/120/gdm/Xauthority".into()),
+                    auth_exists: true,
+                    vt: Some(1),
+                    is_wrapper: true,
+                },
+            ],
+            Some(1),
+        );
+        assert_eq!(
+            chosen,
+            Some((":1".into(), Some("/run/user/120/gdm/Xauthority".into())))
+        );
+
+        assert!(!should_activate_prelogin_x11_fallback(0, 0));
+        assert!(!should_activate_prelogin_x11_fallback(1, 500));
+        assert!(should_activate_prelogin_x11_fallback(2, 33));
+        assert!(should_activate_prelogin_x11_fallback(1, 1_000));
     }
 }

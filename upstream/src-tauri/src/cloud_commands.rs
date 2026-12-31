@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[cfg(feature = "cloud")]
-use kuku_proto::{MeshNodeSummary, OfficialRelayNodeCert, TransportPathKind};
+use kuku_proto::{MeshNodeSummary, TransportPathKind};
 #[cfg(feature = "cloud")]
 use kuku_remote::{CloudClient, KrpRemoteClient};
 use tauri::{AppHandle, State};
@@ -1707,7 +1707,7 @@ async fn connect_cloud_relay_node_inner(
         &client,
         format!("relay://{}", target_device_id),
         client.is_connected(),
-        client.transport_kind,
+        client.active_transport_kind(),
         ticket.policy,
     );
     state.record_authorized_session_lease(&client, None, None, None, clean_pin.as_deref());
@@ -1736,8 +1736,8 @@ pub async fn connect_cloud_relay_node(
 #[tauri::command]
 pub async fn list_official_relay_nodes(
     state: State<'_, RemoteAppState>,
-) -> Result<Vec<OfficialRelayNodeCert>, String> {
-    Box::pin(kuku_remote_backend::ops::list_official_relay_nodes(&state)).await
+) -> Result<Vec<kuku_remote_backend::ops::OfficialRelayNodeView>, String> {
+    Box::pin(kuku_remote_backend::ops::list_official_relay_nodes_with_meta(&state)).await
 }
 
 #[cfg(not(feature = "cloud"))]

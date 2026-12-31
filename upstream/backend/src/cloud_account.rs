@@ -215,6 +215,11 @@ pub fn load_persisted_account(data_dir: &Path) -> AccountSessionView {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        #[cfg(test)]
+        if acc.lease.is_some() {
+            kuku_remote::set_active_cloud_lease(acc.lease.clone());
+        }
+        #[cfg(not(test))]
         kuku_remote::set_active_cloud_lease(acc.lease.clone());
         acc
     }
@@ -232,6 +237,11 @@ pub fn save_persisted_account(data_dir: &Path, acc: &AccountSessionView) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static LAST_ACCOUNT_JSON_HASH: AtomicU64 = AtomicU64::new(0);
         kuku_remote::init_cloud_authority_cache_dir(data_dir);
+        #[cfg(test)]
+        if acc.lease.is_some() {
+            kuku_remote::set_active_cloud_lease(acc.lease.clone());
+        }
+        #[cfg(not(test))]
         kuku_remote::set_active_cloud_lease(acc.lease.clone());
         if kuku_remote::portable::is_portable_mode() || acc.trust_mode == "piv_portable" {
             return;

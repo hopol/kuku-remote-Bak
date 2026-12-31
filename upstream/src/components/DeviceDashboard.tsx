@@ -1,7 +1,7 @@
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { ChevronDown, Ellipsis, LoaderCircle, Lock, Power, RefreshCw, Search, SearchX, SquareTerminal, Unplug, X } from "lucide-react";
+import { ChevronDown, Ellipsis, LoaderCircle, Lock, Power, RefreshCw, RotateCcw, Search, SearchX, SquareTerminal, Unplug, Webhook, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -72,8 +72,8 @@ import {
   type WakeOnLanInlineFeedback,
 } from "./BentoDeviceWorkbench";
 import { PowerWebhookModal } from "./PowerWebhookModal";
-import { usePluginEnabled, usePluginsSnapshot } from "../plugins/pluginRegistry";
-import { PluginActionQuickRow, PluginActionSlot } from "../plugins/PluginActionSlot";
+import { usePluginsSnapshot } from "../plugins/pluginRegistry";
+import { PluginActionSlot } from "../plugins/PluginActionSlot";
 import {
   isEmulatorHostEnabled,
   isKnownEmulatorHost,
@@ -106,9 +106,10 @@ import {
 } from "../utils/deviceRouteOverride";
 import { EndpointSwitchPopover, type EndpointSelectionPayload } from "./EndpointSwitchPopover";
 import { SwipeableDeviceRow } from "./SwipeableDeviceRow";
+import { AnimatedSheetStage } from "./AnimatedSheetStage";
 import {
   GroupFolderIcon,
-  KukuLogo,
+  KukuVmLogo,
   OfflineScreenArt,
   RemoteAssistPlusIcon,
   SearchIcon,
@@ -119,6 +120,7 @@ import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible }
 export type DeviceFilterKind = "all" | "vm" | "desktop" | "phone" | "history" | string;
 
 interface DeviceDashboardProps {
+  presenceRelayId?: string | null;
   t: (key: string, params?: Record<string, string | number>) => string;
   isMobile: boolean;
   cloudEnabled?: boolean;
@@ -161,8 +163,18 @@ interface DeviceDashboardProps {
     viewOnly?: boolean
   ) => void;
   onConnectCloudNode: (node: MeshNodeSummary, targetId?: string, viewOnly?: boolean) => void;
-  onConnectAddr: (label: string, addr: string, requiresPin: boolean, savedPin?: string | null) => void;
-  onConnectPeerId?: (peerCode: string, savedPin?: string | null) => void;
+  onConnectAddr: (
+    label: string,
+    addr: string,
+    requiresPin: boolean,
+    savedPin?: string | null,
+    dest?: "window" | "transfer"
+  ) => void;
+  onConnectPeerId?: (
+    peerCode: string,
+    savedPin?: string | null,
+    dest?: "window" | "transfer"
+  ) => void;
   onPromptPasswordConnect?: (params: {
     label: string;
     meshNode?: MeshNodeSummary;
@@ -347,6 +359,49 @@ function transportBadgeText(
   return `${lbl} · ${ms}ms`;
 }
 
+function useSavedHostPresence(relayId: string | null, hostIds: string[]) {
+  const [refresh, setRefresh] = useState(0);
+  const [presence, setPresence] = useState(new Map<string, boolean>());
+  const targets = JSON.stringify([...hostIds].sort());
+  useEffect(() => {
+    setPresence(new Map());
+    if (!relayId || targets === "[]") return;
+    const ids: string[] = JSON.parse(targets);
+    let generation = 0;
+    let timer: number | undefined;
+    const update = async () => {
+      const current = ++generation;
+      window.clearTimeout(timer);
+      if (document.hidden || !navigator.onLine) {
+        setPresence(new Map());
+        return;
+      }
+      const next = new Map<string, boolean>();
+      for (let i = 0; i < ids.length; i += 3) {
+        await Promise.all(ids.slice(i, i + 3).map(async (id) => {
+          const online = await remoteApi.savedHostPresence(id).catch(() => null);
+          if (typeof online === "boolean") next.set(id, online);
+        }));
+        if (generation !== current) return;
+        setPresence(new Map(next));
+      }
+      timer = window.setTimeout(update, 30_000);
+    };
+    void update();
+    document.addEventListener("visibilitychange", update);
+    window.addEventListener("online", update);
+    window.addEventListener("offline", update);
+    return () => {
+      generation++;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", update);
+      window.removeEventListener("online", update);
+      window.removeEventListener("offline", update);
+    };
+  }, [relayId, targets, refresh]);
+  return { presence, refreshPresence: () => setRefresh((n) => n + 1) };
+}
+
 export function DeviceDashboard(props: DeviceDashboardProps) {
   const {
     t,
@@ -372,7 +427,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     activeHostId,
     activeTargetId,
     onScanLan: _onScanLan,
-    onRefreshSync,
+    onRefreshSync: refreshSources,
     onOpenAddModal,
     onOpenAuthModal,
     onOpenRelaySettings,
@@ -413,7 +468,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onOpenSecuritySettings,
   } = props;
   const effectiveCloudEnabled = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
-  const powerControlEnabled = usePluginEnabled("kuku.power-control");
   const pluginSnap = usePluginsSnapshot();
   const emulatorSupportEnabled = useEmulatorSupportEnabled();
 
@@ -646,7 +700,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     | { kind: "cloud"; node: MeshNodeSummary; bucket: HostBucket };
 
   const canWakeCloudNode = (node: MeshNodeSummary): boolean => {
-    if (!powerControlEnabled) return false;
     const marker = markerForDevice({ kind: "cloud", node });
     return canShowWakeButtonForCloudNode(node, marker, {
       hasActiveWebhook: hasActiveDevicePowerWebhook(node.device_id),
@@ -865,10 +918,24 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     )
     .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
   const unconnectedDiscoveredIds = new Set(unconnectedDiscovered.map((p) => p.beacon.host_id));
+  const relayId = agentHostStatus?.lan_only_mode ? null : props.presenceRelayId ?? null;
+  const hasLanRoute = (id: string) => {
+    const peer = discoveredById.get(id);
+    return Boolean(peer && peer.beacon.krp_port > 0 && peer.addr.trim());
+  };
+  const { presence, refreshPresence } = useSavedHostPresence(
+    relayId,
+    relayId ? unconnectedBookmarks.map((bm) => bm.host_id).filter((id) => !hasLanRoute(id)) : []
+  );
+  const bookmarkOnline = (id: string) =>
+    hasLanRoute(id) || connectedIds.has(id) || (relayId ? presence.get(id) : false);
+  const onRefreshSync = () => {
+    refreshSources();
+    if (relayId) refreshPresence();
+  };
   const onlineBookmarkCount = unconnectedBookmarks.filter((bm) => {
     if (unconnectedDiscoveredIds.has(bm.host_id)) return false;
-    const p = discoveredById.get(bm.host_id);
-    return Boolean(p && p.beacon.krp_port > 0);
+    return bookmarkOnline(bm.host_id);
   }).length;
 
   const totalVms = vmHostEntries.reduce(
@@ -955,19 +1022,27 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     lanOnlyMode: agentHostStatus?.lan_only_mode,
   });
 
-  const dispatchConnectAction = (label: string, action: BookmarkConnectAction) => {
+  const dispatchConnectAction = (
+    label: string,
+    action: BookmarkConnectAction,
+    dest: "window" | "transfer"
+  ) => {
     if (action.mode === "peer") {
       if (onConnectPeerId) {
-        onConnectPeerId(action.peerId, action.pin);
+        onConnectPeerId(action.peerId, action.pin, dest);
         return;
       }
-      onConnectAddr(label, `peer:${action.peerId}`, false, action.pin);
+      onConnectAddr(label, `peer:${action.peerId}`, false, action.pin, dest);
       return;
     }
-    onConnectAddr(label, action.addr, action.requiresPin, action.pin);
+    onConnectAddr(label, action.addr, action.requiresPin, action.pin, dest);
   };
 
-  const connectSavedBookmark = (bm: SavedHostBookmark, displayBmName: string) => {
+  const connectSavedBookmark = (
+    bm: SavedHostBookmark,
+    displayBmName: string,
+    dest: "window" | "transfer" = "window"
+  ) => {
     const lanPeer = discoveredById.get(bm.host_id);
     const lanPeerAddr = lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
     const action = resolveBookmarkConnectAction({
@@ -977,11 +1052,15 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       peerCode: extractBookmarkPeerCode(bm),
       smartConnectAvailable,
     });
-    dispatchConnectAction(displayBmName, action);
+    dispatchConnectAction(displayBmName, action, dest);
   };
 
-  const connectDiscoveredPeer = (p: DiscoveredPeer, displayLanName: string) => {
-    const matchedBm = dedupedBookmarks.find((b) => b.host_id === p.beacon.host_id);
+  const connectDiscoveredPeer = (
+    p: DiscoveredPeer,
+    displayLanName: string,
+    dest: "window" | "transfer" = "window"
+  ) => {
+    const matchedBm = bookmarksById.get(p.beacon.host_id);
     const action = resolveDiscoveredPeerConnectAction({
       hostId: p.beacon.host_id,
       lanAddr: p.addr,
@@ -990,7 +1069,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       peerCode: matchedBm ? extractBookmarkPeerCode(matchedBm) : null,
       smartConnectAvailable,
     });
-    dispatchConnectAction(displayLanName, action);
+    dispatchConnectAction(displayLanName, action, dest);
   };
 
   const filteredUnconnectedBookmarks = unconnectedBookmarks.filter(
@@ -1495,7 +1574,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     onClick={() => toggleGroupCollapse(groupId, isHostOffline)}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                      <KukuLogo size={32} />
+                      <KukuVmLogo size={32} />
                       <div style={{ minWidth: 0 }}>
                         <div style={{ fontSize: 14, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {hostName}
@@ -1553,12 +1632,27 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 openKey={swipedRowKey}
                                 onOpenKeyChange={setSwipedRowKey}
                                 deleting={deletingRowKey === vmRowKey}
+                                transferLabel={t("hosts.swipeTransferAction")}
+                                transferDisabled={
+                                  entry.kind === "connected"
+                                    ? false
+                                    : !entry.node.online || connecting
+                                }
+                                transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                                onTransfer={() => {
+                                  if (entry.kind === "connected") {
+                                    onSelectConnectedTarget(entry.host, tg, "transfer");
+                                  } else if (entry.node.online) {
+                                    onEnterCloudTarget(entry.node, tg.id, "transfer");
+                                  }
+                                }}
                                 manageLabel={t("hosts.manageAction")}
                                 deleteLabel={
                                   entry.kind === "connected"
                                     ? t("hosts.disconnectBtn")
                                     : t("hosts.deleteAction")
                                 }
+                                isDisconnect={entry.kind === "connected"}
                                 onManage={() => {
                                   if (entry.kind === "connected") {
                                     openManageSheet({
@@ -1595,7 +1689,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                                   <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
                                     <span className="kr-show-mobile" style={{ flexShrink: 0 }}>
-                                      <KukuLogo size={26} />
+                                      <KukuVmLogo size={26} />
                                     </span>
                                     <div style={{ minWidth: 0 }}>
                                       <div style={{ fontSize: 13.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -1644,7 +1738,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                         justifyContent: "center",
                                       }}
                                     >
-                                      <KukuLogo size={38} />
+                                      <KukuVmLogo size={38} />
                                     </div>
                                   ) : (
                                     <div
@@ -1774,8 +1868,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       openKey={swipedRowKey}
                       onOpenKeyChange={setSwipedRowKey}
                       deleting={deletingRowKey === connRowKey}
+                      transferLabel={t("hosts.swipeTransferAction")}
+                      transferDisabled={!primaryTarget}
+                      transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                      onTransfer={
+                        primaryTarget
+                          ? () => onSelectConnectedTarget(entry.host, primaryTarget, "transfer")
+                          : undefined
+                      }
                       manageLabel={t("hosts.manageAction")}
                       deleteLabel={t("hosts.disconnectBtn")}
+                      isDisconnect
                       onManage={() => {
                         if (primaryTarget) {
                           openManageSheet({
@@ -1886,32 +1989,45 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               </Button>
                             )}
                           {primaryTarget && (
-                            <PluginActionSlot
-                              slot="device.row.desktop"
-                              variant="dashboard-row"
-                              ctx={{
-                                t,
-                                deviceId: entry.host.host_id,
-                                online: true,
-                                connected: true,
-                                isDesktop: true,
-                                supportsSecondDisplay: isDesktopTargetSecondDisplayEligible(primaryTarget),
-                                portMappingCount: portMappingActiveCountByDevice?.[entry.host.host_id] ?? 0,
-                                onOpenSecondDisplay: onOpenWirelessSecondDisplay
-                                  ? () => onOpenWirelessSecondDisplay(entry.host.host_id)
-                                  : undefined,
-                                onOpenPortMapping: onOpenPortMapping
-                                  ? () =>
-                                      onOpenPortMapping(entry.host.host_id, {
-                                        autoConnectIfOnline: true,
-                                      })
-                                  : undefined,
-                                onOpenTerminal: () =>
-                                  onSelectConnectedTarget(entry.host, primaryTarget, "terminal"),
-                                onOpenTransfer: () =>
-                                  onSelectConnectedTarget(entry.host, primaryTarget, "transfer"),
-                              }}
-                            />
+                            <>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                type="button"
+                                className="kr-btn"
+                                onClick={() =>
+                                  onSelectConnectedTarget(entry.host, primaryTarget, "transfer")
+                                }
+                              >
+                                {t("mobile.tabTools")}
+                              </Button>
+                              <PluginActionSlot
+                                slot="device.row.desktop"
+                                variant="dashboard-row"
+                                ctx={{
+                                  t,
+                                  deviceId: entry.host.host_id,
+                                  online: true,
+                                  connected: true,
+                                  isDesktop: true,
+                                  supportsSecondDisplay: isDesktopTargetSecondDisplayEligible(primaryTarget),
+                                  portMappingCount: portMappingActiveCountByDevice?.[entry.host.host_id] ?? 0,
+                                  onOpenSecondDisplay: onOpenWirelessSecondDisplay
+                                    ? () => onOpenWirelessSecondDisplay(entry.host.host_id)
+                                    : undefined,
+                                  onOpenPortMapping: onOpenPortMapping
+                                    ? () =>
+                                        onOpenPortMapping(entry.host.host_id, {
+                                          autoConnectIfOnline: true,
+                                        })
+                                    : undefined,
+                                  onOpenTerminal: () =>
+                                    onSelectConnectedTarget(entry.host, primaryTarget, "terminal"),
+                                  onOpenTransfer: () =>
+                                    onSelectConnectedTarget(entry.host, primaryTarget, "transfer"),
+                                }}
+                              />
+                            </>
                           )}
                           <Button variant="destructive" size="sm" className="kr-btn danger" onClick={() => onDisconnectHost(entry.host.host_id)}>
                             {t("hosts.disconnectBtn")}
@@ -1934,6 +2050,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     openKey={swipedRowKey}
                     onOpenKeyChange={setSwipedRowKey}
                     deleting={deletingRowKey === cloudRowKey}
+                    transferLabel={t("hosts.swipeTransferAction")}
+                    transferDisabled={!canStreamDesktop || connecting}
+                    transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                    onTransfer={
+                      canStreamDesktop
+                        ? () =>
+                            onEnterCloudTarget(
+                              n,
+                              n.targets[0]?.id ?? "display-0",
+                              "transfer"
+                            )
+                        : undefined
+                    }
                     manageLabel={t("hosts.manageAction")}
                     deleteLabel={t("hosts.deleteAction")}
                     onManage={() => openManageSheet({ kind: "cloud", node: n, isDesktop: true })}
@@ -2125,8 +2254,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         openKey={swipedRowKey}
                         onOpenKeyChange={setSwipedRowKey}
                         deleting={deletingRowKey === connPhoneRowKey}
+                        transferLabel={t("hosts.swipeTransferAction")}
+                        transferDisabled={!tg}
+                        transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                        onTransfer={
+                          tg
+                            ? () => onSelectConnectedTarget(entry.host, tg, "transfer")
+                            : undefined
+                        }
                         manageLabel={t("hosts.manageAction")}
                         deleteLabel={t("hosts.disconnectBtn")}
+                        isDisconnect
                         onManage={() => {
                           if (tg) {
                             openManageSheet({
@@ -2208,6 +2346,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 >
                                   {isActive ? t("hosts.watching") : t("hosts.watchStream")}
                                 </Button>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  type="button"
+                                  className="kr-btn"
+                                  onClick={() =>
+                                    onSelectConnectedTarget(entry.host, tg, "transfer")
+                                  }
+                                >
+                                  {t("mobile.tabTools")}
+                                </Button>
                                 <PluginActionSlot
                                   slot="device.row.mobile"
                                   variant="dashboard-row"
@@ -2250,6 +2399,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       openKey={swipedRowKey}
                       onOpenKeyChange={setSwipedRowKey}
                       deleting={deletingRowKey === cloudPhoneRowKey}
+                      transferLabel={t("hosts.swipeTransferAction")}
+                      transferDisabled={!n.online || connecting}
+                      transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                      onTransfer={
+                        n.online
+                          ? () =>
+                              onEnterCloudTarget(
+                                n,
+                                n.targets[0]?.id ?? "primary",
+                                "transfer"
+                              )
+                          : undefined
+                      }
                       manageLabel={t("hosts.manageAction")}
                       deleteLabel={t("hosts.deleteAction")}
                       onManage={() => openManageSheet({ kind: "cloud", node: n, isDesktop: false })}
@@ -2321,6 +2483,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   const lanRowKey = `lan:${p.beacon.host_id}`;
                   const isDesk = isDesktopPeerPlatform(p.beacon.platform);
                   const displayLanName = resolveDisplayName(p.beacon.host_id, p.beacon.host_name);
+                  const openTransfer = () => connectDiscoveredPeer(p, displayLanName, "transfer");
                   return (
                   <SwipeableDeviceRow
                     key={p.beacon.host_id}
@@ -2328,6 +2491,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     openKey={swipedRowKey}
                     onOpenKeyChange={setSwipedRowKey}
                     deleting={deletingRowKey === lanRowKey}
+                    transferLabel={t("hosts.swipeTransferAction")}
+                    transferDisabled={connecting || p.beacon.krp_port <= 0}
+                    transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                    onTransfer={openTransfer}
                     manageLabel={t("hosts.manageAction")}
                     deleteLabel={t("hosts.deleteAction")}
                     onManage={() => openManageSheet({ kind: "discovered", peer: p, isDesktop: isDesk })}
@@ -2375,6 +2542,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         >
                           {t("hosts.connectBtn")}
                         </Button>
+                        <Button variant="outline" size="sm" type="button"
+                          disabled={connecting || p.beacon.krp_port <= 0}
+                          onClick={openTransfer}
+                        >
+                          {t("proHome.toolFileTransfer")}
+                        </Button>
                       </div>
                     </div>
                   </div>
@@ -2413,25 +2586,26 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
 
         {/* Section 3: Recent / Saved Bookmarks (including Peer-ID connections) */}
         {showHistorySection && filteredUnconnectedBookmarks.length > 0 && (() => {
-          const { online: onlineBookmarks, offline: offlineBookmarks } = partitionOnlineOffline(
+          const { online: onlineBookmarks, offline: remainingBookmarks } = partitionOnlineOffline(
             filteredUnconnectedBookmarks,
             (bm) => {
-              const lanPeer = discoveredById.get(bm.host_id);
-              const isBmOnline = Boolean(lanPeer && lanPeer.beacon.krp_port > 0);
               return {
-                online: isBmOnline,
+                online: bookmarkOnline(bm.host_id) === true,
                 lastSeenMs: bm.updated_at_ms,
                 title: resolveDisplayName(bm.host_id, bm.host_name),
               };
             }
           );
+          const offlineBookmarks = remainingBookmarks.filter((bm) => bookmarkOnline(bm.host_id) === false);
+          const unknownBookmarks = remainingBookmarks.filter((bm) => bookmarkOnline(bm.host_id) === undefined);
           const renderBookmarkCard = (bm: SavedHostBookmark) => {
                 const bmRowKey = `bm:${bm.host_id}`;
                 const displayBmName = resolveDisplayName(bm.host_id, bm.host_name);
+                const openTransfer = () => connectSavedBookmark(bm, displayBmName, "transfer");
                 const lanPeer = discoveredById.get(bm.host_id);
                 const lanPeerAddr = lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
-                const isBmOnline = Boolean(lanPeerAddr);
-                const isBmOverlay = isBmOnline
+                const isBmOnline = bookmarkOnline(bm.host_id);
+                const isBmOverlay = lanPeerAddr
                   ? isOverlayMeshAddr(lanPeerAddr)
                   : isOverlayMeshAddr(bm.addr) ||
                     Boolean(bm.endpoints?.some((ep) => ep.scope === "overlay_mesh" || isOverlayMeshAddr(ep.addr)));
@@ -2446,6 +2620,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     openKey={swipedRowKey}
                     onOpenKeyChange={setSwipedRowKey}
                     deleting={deletingRowKey === bmRowKey}
+                    transferLabel={t("hosts.swipeTransferAction")}
+                    transferDisabled={connecting}
+                    transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                    onTransfer={openTransfer}
                     manageLabel={t("hosts.manageAction")}
                     deleteLabel={t("hosts.deleteAction")}
                     onManage={() => openManageSheet({ kind: "bookmark", bookmark: bm })}
@@ -2468,8 +2646,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           {isBmOverlay && (
                             <span className="kr-pro-transport-chip p2p">{t("hosts.badgeOverlayShort")}</span>
                           )}
-                          <span className={`kr-status-pill ${isBmOnline ? "online" : "offline"}`}>
-                            {isBmOnline ? t("hosts.onlineLabel") : t("hosts.bookmarksLabel")}
+                          <span className={`kr-status-pill ${isBmOnline ? "online" : isBmOnline === false ? "offline" : ""}`}>
+                            {isBmOnline ? t("hosts.onlineLabel") : !relayId ? t("hosts.bookmarksLabel")
+                              : isBmOnline === false ? t("hosts.nodeOffline") : t("hosts.presenceUnknown")}
                           </span>
                           <Button variant="ghost" size="sm"
                             type="button"
@@ -2494,6 +2673,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         >
                           {t("hosts.connectBtn")}
                         </Button>
+                        <Button variant="outline" size="sm" type="button"
+                          disabled={connecting}
+                          onClick={openTransfer}
+                        >
+                          {t("proHome.toolFileTransfer")}
+                        </Button>
                       </div>
                     </div>
                   </div>
@@ -2514,6 +2699,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   <span>{t("hosts.subgroupOnline", { count: onlineBookmarks.length })}</span>
                 </div>
                 <div className="kr-phone-grid">{onlineBookmarks.map(renderBookmarkCard)}</div>
+              </div>
+            )}
+            {unknownBookmarks.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-xs font-semibold text-muted-foreground">
+                  {t("hosts.presenceUnknown")} ({unknownBookmarks.length})
+                </span>
+                <div className="kr-phone-grid">{unknownBookmarks.map(renderBookmarkCard)}</div>
               </div>
             )}
             {offlineBookmarks.length > 0 && (
@@ -2622,7 +2815,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               ? Boolean(liveConnectedForCloud?.connected || liveNode?.online)
               : d.kind === "discovered"
               ? true
-              : Boolean(bookmarkLanAddr);
+              : bookmarkOnline(d.bookmark.host_id);
           const canControl =
             d.kind === "connected"
               ? true
@@ -2674,6 +2867,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   (event.target as HTMLElement).querySelector<HTMLButtonElement>("[data-sheet-close]")?.focus();
                 }}
               >
+                <div className="ku-sheet-handle" aria-hidden="true" />
                 <header className="flex min-w-0 items-center gap-3 border-b px-5 py-4">
                   <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-muted" aria-hidden="true">
                     <DeviceGlyph marker={markerForDevice(d)} size={20} />
@@ -2682,7 +2876,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     <DialogTitle className="truncate text-base" title={displayTitle}>{displayTitle}</DialogTitle>
                     <DialogDescription className="flex flex-wrap items-center gap-x-2 text-xs">
                       <span className={isOnline ? "text-emerald-700 dark:text-emerald-400" : undefined}>
-                        {isOnline ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
+                        {isOnline ? t("hosts.onlineLabel") : isOnline === false ? t("hosts.nodeOffline") : t("hosts.presenceUnknown")}
                       </span>
                       <span className="min-w-0 break-all">{subline}</span>
                       {d.kind === "connected" && (() => {
@@ -2704,6 +2898,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   </Button>
                 </header>
                 <div className="ku-device-sheet-body min-h-0 overflow-y-auto p-5">
+                  <AnimatedSheetStage
+                    pageKey={sheetDeleteConfirm ? "delete_confirm" : "main"}
+                    direction={sheetDeleteConfirm ? "push" : "pop"}
+                  >
                   {sheetDeleteConfirm ? (
                     <section role="alert" className="grid gap-4">
                       <p className="break-words text-sm leading-6">
@@ -2817,6 +3015,24 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           }}
                         >
                           {isDesktop ? t("proHome.enterDesktopBtn") : t("proHome.enterPhoneBtn")}
+                        </Button>
+                      )}
+                      {(d.kind === "discovered" || d.kind === "bookmark") && (
+                        <Button
+                          variant="outline"
+                          size="default"
+                          type="button"
+                          disabled={connecting || (d.kind === "discovered" && d.peer.beacon.krp_port <= 0)}
+                          onClick={() => {
+                            closeDetail();
+                            if (d.kind === "discovered") {
+                              connectDiscoveredPeer(d.peer, displayTitle, "transfer");
+                            } else {
+                              connectSavedBookmark(d.bookmark, displayTitle, "transfer");
+                            }
+                          }}
+                        >
+                          {t("proHome.toolFileTransfer")}
                         </Button>
                       )}
                       {(() => {
@@ -3003,11 +3219,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         return (
                           <>
                             {(d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
-                              <PluginActionQuickRow
-                                slot="device.mobile_sheet.quick"
-                                ctx={mobileSheetActionCtx}
-                                leading={
-                                  <Button variant="outline" size="default"
+                              <>
+                                <div
+                                  style={{
+                                    display: "grid",
+                                    gridTemplateColumns: mobileSheetActionCtx.onOpenTransfer
+                                      ? "1fr 1fr"
+                                      : "1fr",
+                                    gap: 8,
+                                  }}
+                                >
+                                  <Button
+                                    variant="outline"
+                                    size="default"
                                     type="button"
                                     onClick={() => {
                                       setMobileDetail(null);
@@ -3025,8 +3249,85 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                   >
                                     {t("proHome.toolViewMode")}
                                   </Button>
-                                }
-                              />
+                                  {mobileSheetActionCtx.onOpenTransfer && (
+                                    <Button
+                                      variant="outline"
+                                      size="default"
+                                      type="button"
+                                      onClick={() => mobileSheetActionCtx.onOpenTransfer?.()}
+                                    >
+                                      {t("proHome.toolFileTransfer")}
+                                    </Button>
+                                  )}
+                                </div>
+                                <PluginActionSlot
+                                  slot="device.mobile_sheet.quick"
+                                  variant="mobile-sheet-quick"
+                                  ctx={mobileSheetActionCtx}
+                                />
+                              </>
+                            )}
+                            {Boolean(
+                              mobileSheetActionCtx.online &&
+                                mobileSheetActionCtx.isDesktop &&
+                                mobileSheetActionCtx.canControl &&
+                                !mobileSheetActionCtx.isVm
+                            ) && (
+                              <div
+                                style={{
+                                  display: "grid",
+                                  gridTemplateColumns: "1fr 1fr",
+                                  gap: 8,
+                                }}
+                              >
+                                {mobileSheetActionCtx.onRequestReboot && (
+                                  <Button
+                                    variant="outline"
+                                    size="default"
+                                    type="button"
+                                    className="border-[var(--destructive-border)] text-destructive hover:bg-[var(--destructive-soft)] hover:text-destructive"
+                                    onClick={() => mobileSheetActionCtx.onRequestReboot?.()}
+                                  >
+                                    <RotateCcw aria-hidden="true" />
+                                    <span>{t("bento.toolReboot")}</span>
+                                  </Button>
+                                )}
+                                {mobileSheetActionCtx.onRequestShutdown && (
+                                  <Button
+                                    variant="outline"
+                                    size="default"
+                                    type="button"
+                                    className="border-[var(--destructive-border)] text-destructive hover:bg-[var(--destructive-soft)] hover:text-destructive"
+                                    onClick={() => mobileSheetActionCtx.onRequestShutdown?.()}
+                                  >
+                                    <Power aria-hidden="true" />
+                                    <span>{t("bento.toolShutdown")}</span>
+                                  </Button>
+                                )}
+                              </div>
+                            )}
+                            {Boolean(
+                              !mobileSheetActionCtx.isVm &&
+                                mobileSheetActionCtx.deviceId &&
+                                mobileSheetActionCtx.onOpenPowerWebhook
+                            ) && (
+                              <Button
+                                variant="outline"
+                                size="default"
+                                type="button"
+                                onClick={() => mobileSheetActionCtx.onOpenPowerWebhook?.()}
+                              >
+                                <Webhook aria-hidden="true" />
+                                <span>{t("powerWebhook.entryBtn")}</span>
+                                {mobileSheetActionCtx.hasPowerWebhook && (
+                                  <Badge
+                                    variant="secondary"
+                                    className="ml-auto px-1.5 py-0 text-[10px]"
+                                  >
+                                    {t("powerWebhook.enabledBadge")}
+                                  </Badge>
+                                )}
+                              </Button>
                             )}
                             <PluginActionSlot
                               slot="device.mobile_sheet.power"
@@ -3037,10 +3338,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               <CollapsibleTrigger asChild>
                                 <Button type="button" variant="ghost" className="group w-full justify-between px-1">
                                   {t("desk.mobileTools")}
-                                  <ChevronDown className="group-data-[state=open]:rotate-180" aria-hidden="true" />
+                                  <ChevronDown className="transition-transform duration-200 group-data-[state=open]:rotate-180" aria-hidden="true" />
                                 </Button>
                               </CollapsibleTrigger>
-                              <CollapsibleContent className="grid grid-cols-1 gap-2 py-2">
+                              <CollapsibleContent className="ku-collapsible-body grid grid-cols-1 gap-2 py-2">
                                 {canControl && d.kind !== "connected" && onPromptPasswordConnect && (
                                   <Button variant="outline" size="default"
                                     type="button"
@@ -3115,10 +3416,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           <CollapsibleTrigger asChild>
                             <Button type="button" variant="ghost" className="group w-full justify-between px-1">
                               <span>{t("hosts.endpointsTitle")} ({resolvedEndpoints.length})</span>
-                              <ChevronDown className="group-data-[state=open]:rotate-180" aria-hidden="true" />
+                              <ChevronDown className="transition-transform duration-200 group-data-[state=open]:rotate-180" aria-hidden="true" />
                             </Button>
                           </CollapsibleTrigger>
-                          <CollapsibleContent className="grid gap-2 py-2">
+                          <CollapsibleContent className="ku-collapsible-body grid gap-2 py-2">
                             {Boolean(devId) && (() => {
                               const curNode =
                                 d.kind === "cloud"
@@ -3276,10 +3577,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         <CollapsibleTrigger asChild>
                           <Button type="button" variant="ghost" className="group w-full justify-between px-1">
                             {customGroups.length ? t("desk.mobileDetails") : t("desk.mobileDetailsSingle")}
-                            <ChevronDown className="group-data-[state=open]:rotate-180" aria-hidden="true" />
+                            <ChevronDown className="transition-transform duration-200 group-data-[state=open]:rotate-180" aria-hidden="true" />
                           </Button>
                         </CollapsibleTrigger>
-                        <CollapsibleContent className="grid gap-2 py-2">
+                        <CollapsibleContent className="ku-collapsible-body grid gap-2 py-2">
                           <label className="text-xs text-muted-foreground" htmlFor="ku-device-alias">
                             {t("hosts.deviceAliasLabel")}
                           </label>
@@ -3347,6 +3648,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       </Button>
                     </div>
                   )}
+                  </AnimatedSheetStage>
                 </div>
               </DialogContent>
             </Dialog>
@@ -3365,7 +3667,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           onDeleteGroup={deleteGroup}
           onToggleDeviceInGroup={toggleDeviceInGroup}
         />
-        {powerControlEnabled && (
         <PowerWebhookModal
           open={Boolean(webhookModalTarget)}
           onOpenChange={(open) => {
@@ -3377,7 +3678,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           onSaved={() => setWebhookRefreshTick((n) => n + 1)}
           t={t}
         />
-        )}
         <AlertDialog
           open={Boolean(powerConfirmAction)}
           onOpenChange={(open) => {

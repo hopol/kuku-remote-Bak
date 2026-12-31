@@ -26,15 +26,22 @@ export function resolveDecoderHardwareAcceleration(
 }
 
 const DESKTOP_MAX_IN_FLIGHT_HW_DECODES = 2;
-const ANDROID_MAX_IN_FLIGHT_HW_DECODES = 4;
+const MOBILE_MAX_IN_FLIGHT_HW_DECODES = 4;
 
 /**
  * Resolves the hardware `VideoDecoder` in-flight depth (`2` on Desktop to shave ~33ms of queue
- * latency on Windows/macOS/Linux; `4` on Android so MediaCodec 2-frame DPB pools never starve).
+ * latency on Windows/macOS/Linux; `4` on Android & iOS/iPadOS so MediaCodec 2-frame DPB pools and
+ * Apple `VTDecoderXPCService` cross-process IPC roundtrips on iOS 16.4+ never starve or drop P-frames).
  */
 export function getMaxInFlightHwDecodes(): number {
-  if (typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent)) {
-    return ANDROID_MAX_IN_FLIGHT_HW_DECODES;
+  if (typeof navigator !== "undefined") {
+    const ua = navigator.userAgent || "";
+    const isMobile =
+      /\b(?:Android|iPhone|iPad|iPod)\b/i.test(ua) ||
+      (/Macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1);
+    if (isMobile) {
+      return MOBILE_MAX_IN_FLIGHT_HW_DECODES;
+    }
   }
   return DESKTOP_MAX_IN_FLIGHT_HW_DECODES;
 }
@@ -1460,12 +1467,58 @@ export function parseH264SpsDimensions(
   }
 }
 
+export const FOREGROUND_RAF_STALL_ESCAPE_MS = 50;
+export const BACKGROUND_RAF_STALL_ESCAPE_MS = 90;
+export const LEGACY_IOS_RAF_WATCHDOG_MS = 64;
+
+/**
+ * Decides whether a previously scheduled `requestAnimationFrame` video draw has stalled
+ * long enough to cancel the wedged rAF and flush synchronously (`fb_7b04c0e6`: iOS 16.4
+ * WKWebView can wedge foreground rAF until a pinch-zoom gesture nudges the compositor).
+ */
+export function shouldEscapeWedgedRafDraw(params: {
+  drawScheduled: boolean;
+  drawScheduledAt: number;
+  nowMs: number;
+  isBackground: boolean;
+}): "none" | "background" | "foreground" {
+  if (!params.drawScheduled || params.drawScheduledAt <= 0) {
+    return "none";
+  }
+  const elapsed = params.nowMs - params.drawScheduledAt;
+  if (params.isBackground) {
+    return elapsed >= BACKGROUND_RAF_STALL_ESCAPE_MS ? "background" : "none";
+  }
+  return elapsed >= FOREGROUND_RAF_STALL_ESCAPE_MS ? "foreground" : "none";
+}
+
+export function isLegacyIosWebKitUa(): boolean {
+  if (
+    typeof document !== "undefined" &&
+    document.documentElement?.dataset?.iosLegacyBackdrop === "1"
+  ) {
+    return true;
+  }
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  const isIosUa =
+    /\b(?:iPhone|iPad|iPod)\b/i.test(ua) ||
+    (/Macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1);
+  if (!isIosUa) return false;
+  const m =
+    ua.match(/(?:CPU (?:iPhone )?OS|iPhone OS)\s+(\d+)_/i) ??
+    ua.match(/\bVersion\/(\d+)\./i);
+  const major = m ? Number.parseInt(m[1], 10) : 0;
+  return Number.isFinite(major) && major > 0 && major < 17;
+}
+
 export function buildAvcCDecoderConfig(
   rawSps: Uint8Array,
   pps: Uint8Array,
   colorFlags?: number,
   codedW?: number,
-  codedH?: number
+  codedH?: number,
+  preserveRawSps = false
 ): { avcC: Uint8Array; codec: string } {
   let effW = codedW && codedW > 0 ? codedW : 0;
   let effH = codedH && codedH > 0 ? codedH : 0;
@@ -1479,12 +1532,17 @@ export function buildAvcCDecoderConfig(
   const rawLevelIdc = rawSps.length > 3 ? rawSps[3] : 0x28;
   const minLevelIdc =
     effW > 0 && effH > 0 ? resolveAvcCodecLevelIdc(rawLevelIdc, effW, effH) : rawLevelIdc;
-  const sps = rewriteH264SpsForZeroLatency(rawSps, false, colorFlags, minLevelIdc);
+  const sps = preserveRawSps
+    ? rawSps
+    : rewriteH264SpsForZeroLatency(rawSps, false, colorFlags, minLevelIdc);
   const profileIdc = sps.length > 1 ? sps[1] : 0x42;
   const profileCompat = sps.length > 2 ? sps[2] : 0xe0;
   const spsLevelIdc = sps.length > 3 ? sps[3] : minLevelIdc;
-  const levelIdc =
-    effW > 0 && effH > 0 ? resolveAvcCodecLevelIdc(spsLevelIdc, effW, effH) : spsLevelIdc;
+  const levelIdc = preserveRawSps
+    ? spsLevelIdc
+    : effW > 0 && effH > 0
+      ? resolveAvcCodecLevelIdc(spsLevelIdc, effW, effH)
+      : spsLevelIdc;
   const codec = `avc1.${hexByte(profileIdc)}${hexByte(profileCompat)}${hexByte(levelIdc)}`;
 
   const spsLen = sps.byteLength;
@@ -2543,6 +2601,80 @@ export function buildHvcCDecoderConfig(
 
 export type ActiveVideoCodecKind = "h264" | "hevc" | "av1" | "vp9";
 
+export interface HardwareDecodeCapExceededInfo {
+  width: number;
+  height: number;
+  codec: string;
+  streak: number;
+}
+
+export const HW_DECODE_CAP_EXCEEDED_COOLDOWN_MS = 4000;
+
+/**
+ * Steps down the dynamic hardware-decode height ceiling by one safe tier when a mobile
+ * hardware decoder stalls repeatedly at an unsupported resolution (e.g. Android 3840x2560
+ * Level 6.0 -> 1440 -> 1080 -> 720).
+ */
+export function computeNextHardwareDecodeCapHeight(
+  currentHeight: number,
+  existingCapPx?: number | null
+): number | null {
+  const baseline =
+    typeof existingCapPx === "number" &&
+    Number.isFinite(existingCapPx) &&
+    existingCapPx > 0
+      ? Math.min(currentHeight > 0 ? currentHeight : existingCapPx, existingCapPx)
+      : currentHeight;
+  if (!Number.isFinite(baseline) || baseline <= 720) {
+    return null;
+  }
+  if (baseline > 1440) return 1440;
+  if (baseline > 1080) return 1080;
+  return 720;
+}
+
+/**
+ * Decides whether a `reopen_same` silent stall indicates a hardware-decode resolution cap
+ * breach that requires requesting a host-side downscale instead of looping indefinitely.
+ */
+export function shouldTriggerHardwareDecodeCapExceeded(input: {
+  action: string;
+  streak: number;
+  width: number;
+  height: number;
+  allowSoftwareFallback: boolean;
+  isAndroid: boolean;
+  hardwareAcceleration: HardwareAcceleration;
+  lastKey: string;
+  lastEmittedAtMs: number;
+  nowMs: number;
+}): { trigger: boolean; nextKey: string } {
+  const key = `${input.width}x${input.height}`;
+  if (
+    input.action !== "reopen_same" ||
+    input.streak < 2 ||
+    input.width <= 0 ||
+    input.height <= 720
+  ) {
+    return { trigger: false, nextKey: key };
+  }
+  const highResHwStall =
+    !input.allowSoftwareFallback ||
+    (input.isAndroid &&
+      input.hardwareAcceleration !== "prefer-software" &&
+      input.height > 1080);
+  if (!highResHwStall) {
+    return { trigger: false, nextKey: key };
+  }
+  if (
+    key === input.lastKey &&
+    input.nowMs - input.lastEmittedAtMs < HW_DECODE_CAP_EXCEEDED_COOLDOWN_MS
+  ) {
+    return { trigger: false, nextKey: key };
+  }
+  return { trigger: true, nextKey: key };
+}
+
 export class HardwareH264StreamDecoder {
   private fallbackCodec: string;
   private hevcFallbackCodec: string | null;
@@ -2571,6 +2703,9 @@ export class HardwareH264StreamDecoder {
   private lastStructuralHevcSps: Uint8Array | null = null;
   private lastHevcPps: Uint8Array | null = null;
   private useAnnexBFallback = false;
+  private legacyIosWebKit = isLegacyIosWebKitUa();
+  private bypassSpsVuiRewrite = this.legacyIosWebKit;
+  private recentH264ErrorTimestamps: number[] = [];
   private waitingForKey = true;
   private lastFedSeq = 0;
   private nextChunkPts = 0;
@@ -2681,6 +2816,9 @@ export class HardwareH264StreamDecoder {
   public onYuv444StateChange?: (active: boolean) => void;
   public onActiveCodecChange?: (codec: ActiveVideoCodecKind) => void;
   public onCodecFallback?: (failedCodec: "hevc" | "av1" | "vp9") => void;
+  public onHardwareDecodeCapExceeded?: (info: HardwareDecodeCapExceededInfo) => void;
+  private lastHwCapExceededKey = "";
+  private lastHwCapExceededAt = 0;
   private onNeedKeyframe: () => void;
   private onFatalFallback: () => void;
   private onHevcFallback?: () => void;
@@ -2707,6 +2845,7 @@ export class HardwareH264StreamDecoder {
       decoderMode?: VideoDecoderMode;
       onActiveCodecChange?: (codec: ActiveVideoCodecKind) => void;
       onCodecFallback?: (failedCodec: "hevc" | "av1" | "vp9") => void;
+      onHardwareDecodeCapExceeded?: (info: HardwareDecodeCapExceededInfo) => void;
     }
   ) {
     this.fallbackCodec = codec;
@@ -2715,16 +2854,32 @@ export class HardwareH264StreamDecoder {
     this.vp9FallbackCodec = extraOptions?.vp9Codec ?? null;
     this.cachedCodec = codec;
     this.decoderMode = extraOptions?.decoderMode ?? "auto";
+    let effectiveHardwareAcceleration = hardwareAcceleration;
+    if (
+      this.legacyIosWebKit &&
+      (effectiveHardwareAcceleration === "prefer-software" || this.decoderMode === "software")
+    ) {
+      effectiveHardwareAcceleration = "prefer-hardware";
+      if (this.decoderMode === "software") {
+        this.decoderMode = "auto";
+      }
+      logDiag(
+        "warn",
+        "video.decoder",
+        `iOS < 17 coerced prefer-software to ${effectiveHardwareAcceleration} at init to prevent 1080p software decode collapse`
+      );
+    }
     this.cachedHevcCodec =
       hevcFallbackCodec || (this.decoderMode === "software" ? null : "hvc1.1.6.L120.B0");
-    this.hardwareAcceleration = hardwareAcceleration;
-    this.initialHardwareAcceleration = hardwareAcceleration;
+    this.hardwareAcceleration = effectiveHardwareAcceleration;
+    this.initialHardwareAcceleration = effectiveHardwareAcceleration;
     this.onFrame = onFrame;
     this.onNeedKeyframe = onNeedKeyframe;
     this.onFatalFallback = onFatalFallback;
     this.onHevcFallback = onHevcFallback;
     this.onActiveCodecChange = extraOptions?.onActiveCodecChange;
     this.onCodecFallback = extraOptions?.onCodecFallback;
+    this.onHardwareDecodeCapExceeded = extraOptions?.onHardwareDecodeCapExceeded;
   }
 
   public setAlternativeCodecs(
@@ -2750,24 +2905,39 @@ export class HardwareH264StreamDecoder {
     mode: VideoDecoderMode,
     probedAccel: HardwareAcceleration = "prefer-hardware"
   ): void {
-    const nextAccel = resolveDecoderHardwareAcceleration(mode, probedAccel);
+    let effectiveMode = mode;
+    let nextAccel = resolveDecoderHardwareAcceleration(mode, probedAccel);
+    if (this.legacyIosWebKit && (mode === "software" || nextAccel === "prefer-software")) {
+      const coercedAccel: HardwareAcceleration =
+        probedAccel === "prefer-software" ? "no-preference" : probedAccel || "prefer-hardware";
+      logDiag(
+        "warn",
+        "video.decoder",
+        `iOS < 17 coerced setDecoderMode(${mode}, ${probedAccel}) prefer-software to ${coercedAccel} to prevent 1080p software decode collapse`
+      );
+      effectiveMode = "auto";
+      nextAccel = coercedAccel;
+    }
     if (
-      this.decoderMode === mode &&
+      this.decoderMode === effectiveMode &&
       this.initialHardwareAcceleration === nextAccel &&
       this.hardwareAcceleration === nextAccel
     ) {
       return;
     }
-    this.decoderMode = mode;
+    this.decoderMode = effectiveMode;
     this.initialHardwareAcceleration = nextAccel;
     this.hardwareAcceleration = nextAccel;
-    if (mode === "software") {
+    if (effectiveMode === "software") {
       this.hevcFallbackCodec = null;
       this.cachedHevcCodec = null;
       this.cachedHvcC = null;
       this.av1FallbackCodec = null;
       this.vp9FallbackCodec = null;
     }
+    // Preserve `this.recentH264ErrorTimestamps`, `this.useAnnexBFallback`, and
+    // `this.bypassSpsVuiRewrite` across manual HW/SW toggles so iOS < 17 /
+    // VideoToolbox escalation history is never erased (#127).
     this.errorCount = 0;
     this.consecutiveSilentStalls = 0;
     this.swFallbackPixels = 0;
@@ -2881,7 +3051,7 @@ export class HardwareH264StreamDecoder {
       logDiag(
         "info",
         "video.decoder",
-        `external_stall ignored on freshly reopened h264 decoder (chunks=0 qSize=0); requesting keyframe`
+        `external_stall ignored on freshly reopened h264 decoder (chunks=0 qSize=0 decoded=${this.decodedFramesInCurrentDecoder} waitingKey=${this.waitingForKey}); requesting keyframe`
       );
       this.requestKeyframeThrottled();
       return false;
@@ -2891,7 +3061,7 @@ export class HardwareH264StreamDecoder {
     const isAndroid =
       typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent);
     const allowSoftwareFallback =
-      !(isAndroid && this.configuredW * this.configuredH > 1200 * 2560);
+      !this.legacyIosWebKit && !(isAndroid && this.configuredW * this.configuredH > 1200 * 2560);
     const action = decideSilentStallAction({
       activeCodec: codecKind,
       hwAccel: this.hardwareAcceleration,
@@ -2928,10 +3098,30 @@ export class HardwareH264StreamDecoder {
         this.waitingForKey = true;
         this.requestKeyframeThrottled();
         return false;
-      case "reopen_same":
+      case "reopen_same": {
+        const stalledW = this.configuredW;
+        const stalledH = this.configuredH;
+        const stallStreak = this.consecutiveSilentStalls;
+        const nowMs =
+          typeof performance !== "undefined" && typeof performance.now === "function"
+            ? performance.now()
+            : Date.now();
+        const hwCapDecision = shouldTriggerHardwareDecodeCapExceeded({
+          action,
+          streak: stallStreak,
+          width: stalledW,
+          height: stalledH,
+          allowSoftwareFallback,
+          isAndroid,
+          hardwareAcceleration: this.hardwareAcceleration,
+          lastKey: this.lastHwCapExceededKey,
+          lastEmittedAtMs: this.lastHwCapExceededAt,
+          nowMs,
+        });
         if (
           this.hasDecodedAnyFrame &&
           codecKind === "h264" &&
+          !this.legacyIosWebKit &&
           this.decoderMode !== "software" &&
           this.hardwareAcceleration === "prefer-software" &&
           this.consecutiveSilentStalls >= 3
@@ -2942,8 +3132,24 @@ export class HardwareH264StreamDecoder {
         }
         this.closeDecoder();
         this.waitingForKey = true;
+        if (hwCapDecision.trigger) {
+          this.lastHwCapExceededKey = hwCapDecision.nextKey;
+          this.lastHwCapExceededAt = nowMs;
+          logDiag(
+            "warn",
+            "video.decoder",
+            `hardware decode cap exceeded; requesting host downscale (${stalledW}x${stalledH} codec=${codecKind} streak=${stallStreak})`
+          );
+          this.onHardwareDecodeCapExceeded?.({
+            width: stalledW,
+            height: stalledH,
+            codec: codecKind,
+            streak: stallStreak,
+          });
+        }
         this.requestKeyframeThrottled();
         return false;
+      }
       case "fatal_fallback":
         this.closeDecoder();
         this.onFatalFallback();
@@ -3030,11 +3236,68 @@ export class HardwareH264StreamDecoder {
 
   private handleH264DecoderError(w: number, h: number, closeFirst: boolean): boolean {
     this.errorCount++;
+    const nowErr =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+    this.recentH264ErrorTimestamps.push(nowErr);
+    while (
+      this.recentH264ErrorTimestamps.length > 0 &&
+      nowErr - this.recentH264ErrorTimestamps[0] > 60_000
+    ) {
+      this.recentH264ErrorTimestamps.shift();
+    }
+    const windowedErrors = this.recentH264ErrorTimestamps.length;
     if (closeFirst) {
       this.closeDecoder();
     }
     this.waitingForKey = true;
-    if (this.errorCount >= 2 && this.hardwareAcceleration !== "prefer-software") {
+    // Escalate repeated mid-session `Decoder failure` crashes even when a single decoded frame
+    // reset `this.errorCount` (#127 / fb_7b04c0e6):
+    // - On iOS < 17 (`legacyIosWebKit`): WebKit VideoToolbox requires ISO-BMFF `avcC` + untouched
+    //   native SPS (`bypassSpsVuiRewrite=true`). NEVER switch to Annex-B (`useAnnexBFallback`) or
+    //   `prefer-software` (causes 1080p decode collapse); instead toggle safely between
+    //   `"prefer-hardware"` and `"no-preference"` when `windowedErrors >= 2`.
+    // - On other platforms: bypass SPS VUI mutation at 2 errors in 60s, then try Annex-B or software.
+    if (this.legacyIosWebKit) {
+      this.bypassSpsVuiRewrite = true;
+      this.useAnnexBFallback = false;
+      if (this.hardwareAcceleration === "prefer-software") {
+        this.hardwareAcceleration = "prefer-hardware";
+      }
+      if (windowedErrors >= 2) {
+        const prevAccel = this.hardwareAcceleration;
+        const nextAccel: HardwareAcceleration =
+          prevAccel === "prefer-hardware" ? "no-preference" : "prefer-hardware";
+        this.hardwareAcceleration = nextAccel;
+        logDiag(
+          "warn",
+          "video.decoder",
+          `iOS < 17 H264 error (${windowedErrors} in 60s, ${w}x${h}): keeping avcC + native SPS, toggling hwAccel ${prevAccel} -> ${nextAccel}`
+        );
+      }
+    } else if (windowedErrors >= 2 && !this.bypassSpsVuiRewrite) {
+      this.bypassSpsVuiRewrite = true;
+      this.cachedAvcC = null;
+      this.lastStructuralSps = null;
+      logDiag(
+        "warn",
+        "video.decoder",
+        `H264 bypassing SPS VUI rewrite after ${windowedErrors} errors in 60s (${w}x${h})`
+      );
+    } else if (
+      !this.useAnnexBFallback &&
+      ((this.bypassSpsVuiRewrite && windowedErrors >= 2) || windowedErrors >= 4)
+    ) {
+      this.useAnnexBFallback = true;
+      this.cachedAvcC = null;
+      this.hardwareAcceleration = "no-preference";
+      logDiag(
+        "warn",
+        "video.decoder",
+        `H264 switching to Annex-B fallback after ${windowedErrors} errors in 60s (${w}x${h})`
+      );
+    } else if (this.errorCount >= 2 && this.hardwareAcceleration !== "prefer-software") {
       const prevAccel = this.hardwareAcceleration;
       this.hardwareAcceleration = "prefer-software";
       this.swFallbackPixels = Math.max(this.swFallbackPixels, Math.max(1, w) * Math.max(1, h));
@@ -3045,7 +3308,7 @@ export class HardwareH264StreamDecoder {
       );
     }
     if (!this.hasDecodedAnyFrame) {
-      if (!this.useAnnexBFallback && this.errorCount === 4) {
+      if (!this.legacyIosWebKit && !this.useAnnexBFallback && this.errorCount === 4) {
         this.useAnnexBFallback = true;
       } else if (this.errorCount >= 10) {
         this.onFatalFallback();
@@ -3360,7 +3623,12 @@ export class HardwareH264StreamDecoder {
               codedWidth: w,
               codedHeight: h,
               hardwareAcceleration: accel,
-              optimizeForLatency: true,
+              optimizeForLatency: !(
+                codecKind === "h264" &&
+                !this.legacyIosWebKit &&
+                this.bypassSpsVuiRewrite &&
+                this.recentH264ErrorTimestamps.length >= 3
+              ),
             };
             if (description) {
               cfg.description = description;
@@ -3544,7 +3812,11 @@ export class HardwareH264StreamDecoder {
               codedWidth: w,
               codedHeight: h,
               hardwareAcceleration: accel,
-              optimizeForLatency: true,
+              optimizeForLatency: !(
+                !this.legacyIosWebKit &&
+                this.bypassSpsVuiRewrite &&
+                this.recentH264ErrorTimestamps.length >= 3
+              ),
             };
             if (description) {
               cfg.description = description;
@@ -3880,19 +4152,24 @@ export class HardwareH264StreamDecoder {
       chunkBytes = parsed.hvccPayload;
     } else if (!this.useAnnexBFallback) {
       const parsed = parseAnnexBToAvc(rawAnnexB);
-      const frameIsKey = headerKey || parsed.hasIdr;
+      const frameIsKey = parsed.hasIdr;
       let paramsChanged = false;
-      const colorFlagsChanged = this.lastHybridColorFlags !== this.lastAppliedColorFlags;
+      const colorFlagsChanged =
+        !this.bypassSpsVuiRewrite && this.lastHybridColorFlags !== this.lastAppliedColorFlags;
       const dimsChanged =
         this.configuredW > 0 &&
         this.configuredH > 0 &&
         (this.configuredW !== w || this.configuredH !== h);
       if (parsed.sps && parsed.sps.byteLength >= 4 && !arraysEqual(this.lastSps, parsed.sps)) {
         const minLevelIdc = resolveAvcCodecLevelIdc(parsed.sps[3] ?? 0x28, w, h);
+        // Normalize HRD bitrates (`zeroHrdBitrates = true`) for structural equality even when
+        // `bypassSpsVuiRewrite === true` so dynamic host QoS HRD bitrate updates do not trigger
+        // spurious mid-stream `VideoDecoder` close+reconfigure cycles on iOS < 17 while `avcC`
+        // still embeds the exact unmodified raw `this.lastSps`.
         const nextStructuralSps = rewriteH264SpsForZeroLatency(
           parsed.sps,
           true,
-          this.lastHybridColorFlags,
+          this.bypassSpsVuiRewrite ? undefined : this.lastHybridColorFlags,
           minLevelIdc
         );
         const structuralChanged = !arraysEqual(this.lastStructuralSps, nextStructuralSps);
@@ -3913,7 +4190,7 @@ export class HardwareH264StreamDecoder {
         this.lastStructuralSps = rewriteH264SpsForZeroLatency(
           this.lastSps,
           true,
-          this.lastHybridColorFlags,
+          this.bypassSpsVuiRewrite ? undefined : this.lastHybridColorFlags,
           minLevelIdc
         );
         paramsChanged = true;
@@ -3924,6 +4201,15 @@ export class HardwareH264StreamDecoder {
       }
       if (parsed.hasIdr) {
         isKey = true;
+      } else if (parsed.avccPayload && isKey) {
+        // Strict H.264 IDR (NAL 5) verification: never pass a non-IDR slice (e.g. NAL 1 mislabeled
+        // `headerKey=1` by an older host) as `EncodedVideoChunk({ type: "key" })`.
+        logDiag(
+          "warn",
+          "video.decoder",
+          `H264 packet seq=${seq} has headerKey=1 without IDR NAL 5; downgrading to delta`
+        );
+        isKey = false;
       }
       if (!parsed.avccPayload || !this.lastSps || !this.lastPps) {
         if (!this.lastSps || !this.lastPps) {
@@ -3938,7 +4224,8 @@ export class HardwareH264StreamDecoder {
           this.lastPps,
           this.lastAppliedColorFlags,
           w,
-          h
+          h,
+          this.bypassSpsVuiRewrite
         );
         this.cachedAvcC = built.avcC;
         this.cachedCodec = built.codec;
@@ -3946,6 +4233,18 @@ export class HardwareH264StreamDecoder {
       targetCodec = this.cachedCodec;
       targetDesc = this.cachedAvcC;
       chunkBytes = parsed.avccPayload;
+    } else if (this.bypassSpsVuiRewrite) {
+      const parsed = parseAnnexBToAvc(rawAnnexB);
+      chunkBytes = rawAnnexB;
+      if (parsed.hasIdr) {
+        isKey = true;
+      }
+      if (parsed.sps && parsed.sps.byteLength >= 4) {
+        this.cachedCodec = `avc1.${hexByte(parsed.sps[1])}${hexByte(parsed.sps[2])}${hexByte(parsed.sps[3])}`;
+      }
+      if (this.cachedCodec) {
+        targetCodec = this.cachedCodec;
+      }
     } else {
       const rewrittenAnnexB = rewriteAnnexBH264StreamSps(
         rawAnnexB,
@@ -4052,6 +4351,20 @@ export class HardwareH264StreamDecoder {
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
       return true;
+    }
+
+    const keyframeResetThreshold = Math.max(effectiveMaxInFlight, 6);
+    if (isKey && qSize >= keyframeResetThreshold) {
+      logDiag(
+        "warn",
+        "video.decoder",
+        `keyframe arrived while decodeQueueSize=${qSize} >= ${keyframeResetThreshold}; resetting decoder before IDR`
+      );
+      this.closeDecoder(true);
+      if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc, codecKind) || !this.decoder) {
+        return true;
+      }
+      this.waitingForKey = false;
     }
 
     let preparedAux: { isKey: boolean; chunkBytes: Uint8Array } | null = null;

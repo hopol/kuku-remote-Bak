@@ -160,9 +160,9 @@ plist_set MinimumOSVersion string "$MIN_IOS_VERSION"
 plist_set DTPlatformName string "iphoneos"
 plist_set UIFileSharingEnabled bool true
 plist_set LSSupportsOpeningDocumentsInPlace bool true
-plist_set UIViewControllerBasedStatusBarAppearance bool false
-plist_set UIStatusBarStyle string "UIStatusBarStyleLightContent"
-plist_set UIUserInterfaceStyle string "Dark"
+plist_set UIViewControllerBasedStatusBarAppearance bool true
+/usr/libexec/PlistBuddy -c "Delete :UIStatusBarStyle" "$APP_DIR/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Delete :UIUserInterfaceStyle" "$APP_DIR/Info.plist" 2>/dev/null || true
 plist_set NSCameraUsageDescription string "KuKu Remote uses the camera to scan QR login and device pairing codes."
 plist_set NSFaceIDUsageDescription string "KuKu Remote uses Face ID to unlock your security lock."
 plist_set NSPhotoLibraryUsageDescription string "KuKu Remote reads QR images when you choose a QR screenshot from Photos to sign in or pair devices."

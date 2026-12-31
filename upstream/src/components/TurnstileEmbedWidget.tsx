@@ -1,4 +1,5 @@
 import { Button } from "@/components/ui/button";
+import { ExternalLink, RefreshCw } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { normalizeLocaleCode } from "../i18n/localeUtils";
 
@@ -30,6 +31,8 @@ interface TurnstileEmbedWidgetProps {
   disabled?: boolean;
   t: (key: string, params?: Record<string, string | number>) => string;
   onTokenChange: (token: string) => void;
+  onFallbackBrowserLogin?: () => void;
+  fallbackBrowserLoginLabel?: string;
 }
 
 function parseSafeEmbedOrigin(rawUrl: string): string | null {
@@ -57,7 +60,18 @@ export const TurnstileEmbedWidget = forwardRef<
   TurnstileEmbedWidgetHandle,
   TurnstileEmbedWidgetProps
 >(function TurnstileEmbedWidget(
-  { embedUrl, action, theme, language, token, disabled = false, t, onTokenChange },
+  {
+    embedUrl,
+    action,
+    theme,
+    language,
+    token,
+    disabled = false,
+    t,
+    onTokenChange,
+    onFallbackBrowserLogin,
+    fallbackBrowserLoginLabel,
+  },
   ref
 ) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -70,6 +84,7 @@ export const TurnstileEmbedWidget = forwardRef<
   const [frameHeight, setFrameHeight] = useState(72);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState("");
+  const [hintKind, setHintKind] = useState<"" | "stalled" | "expired">("");
   const [iframeReady, setIframeReady] = useState(false);
 
   const instanceId = useMemo(
@@ -89,15 +104,17 @@ export const TurnstileEmbedWidget = forwardRef<
       url.searchParams.set("theme", theme);
       url.searchParams.set("lang", turnstileLang);
       url.searchParams.set("instance", instanceId);
+      url.searchParams.set("_r", String(mountNonce));
       return url.toString();
     } catch {
       return "";
     }
-  }, [embedUrl, expectedOrigin, action, theme, turnstileLang, instanceId]);
+  }, [embedUrl, expectedOrigin, action, theme, turnstileLang, instanceId, mountNonce]);
 
   const remount = () => {
     onTokenChangeRef.current("");
     setErrorMsg("");
+    setHintKind("");
     setLoading(true);
     setIframeReady(false);
     setFrameHeight(72);
@@ -112,6 +129,7 @@ export const TurnstileEmbedWidget = forwardRef<
         return;
       }
       setErrorMsg("");
+      setHintKind("");
       try {
         iframeRef.current.contentWindow.postMessage(
           { type: "kuku-turnstile-cmd", instance: instanceId, cmd: "reset" },
@@ -126,6 +144,7 @@ export const TurnstileEmbedWidget = forwardRef<
   useEffect(() => {
     onTokenChangeRef.current("");
     setErrorMsg("");
+    setHintKind("");
     setLoading(Boolean(iframeSrc));
     setIframeReady(false);
     setFrameHeight(72);
@@ -141,12 +160,20 @@ export const TurnstileEmbedWidget = forwardRef<
     }
 
     let settled = false;
+    let verified = false;
+    let stallTimerId: number | null = null;
+    const clearStallTimer = () => {
+      if (stallTimerId !== null) {
+        window.clearTimeout(stallTimerId);
+        stallTimerId = null;
+      }
+    };
     const timeoutId = window.setTimeout(() => {
       if (!settled) {
         setLoading(false);
         setErrorMsg(tRef.current("app.turnstileLoadFailed"));
       }
-    }, 25_000);
+    }, 15_000);
 
     const onMessage = (ev: MessageEvent) => {
       if (ev.origin !== expectedOrigin) return;
@@ -168,6 +195,14 @@ export const TurnstileEmbedWidget = forwardRef<
           setLoading(false);
           setErrorMsg("");
           setIframeReady(true);
+          if (!verified) {
+            clearStallTimer();
+            stallTimerId = window.setTimeout(() => {
+              if (!verified) {
+                setHintKind((prev) => (prev === "expired" ? prev : "stalled"));
+              }
+            }, 10_000);
+          }
           break;
         case "resize":
           if (typeof data.height === "number" && Number.isFinite(data.height)) {
@@ -176,19 +211,28 @@ export const TurnstileEmbedWidget = forwardRef<
           break;
         case "verified":
           settled = true;
+          verified = true;
           window.clearTimeout(timeoutId);
+          clearStallTimer();
           setLoading(false);
           setErrorMsg("");
+          setHintKind("");
           setIframeReady(true);
           onTokenChangeRef.current(typeof data.token === "string" ? data.token.trim() : "");
           break;
         case "expired":
+          verified = false;
+          clearStallTimer();
           onTokenChangeRef.current("");
+          setHintKind("expired");
           break;
         case "error": {
           settled = true;
+          verified = false;
           window.clearTimeout(timeoutId);
+          clearStallTimer();
           setLoading(false);
+          setHintKind("");
           onTokenChangeRef.current("");
           const errCode = typeof data.code === "string" && data.code.trim() ? data.code.trim() : "turnstile_error";
           setErrorMsg(
@@ -206,6 +250,7 @@ export const TurnstileEmbedWidget = forwardRef<
     window.addEventListener("message", onMessage);
     return () => {
       window.clearTimeout(timeoutId);
+      clearStallTimer();
       window.removeEventListener("message", onMessage);
     };
   }, [iframeSrc, expectedOrigin, instanceId, embedUrl]);
@@ -229,19 +274,84 @@ export const TurnstileEmbedWidget = forwardRef<
           justifyContent: "space-between",
           gap: 8,
           marginBottom: 6,
+          flexWrap: "wrap",
         }}
       >
         <span style={{ fontSize: 13, fontWeight: 500 }}>{t("app.turnstileLabel")}</span>
-        {token ? (
-          <span style={{ fontSize: 12, fontWeight: 600, color: "#10b981" }}>
-            {t("app.turnstileVerified")}
-          </span>
-        ) : loading ? (
-          <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
-            {t("app.turnstileLoading")}
-          </span>
-        ) : null}
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, marginLeft: "auto" }}>
+          {token ? (
+            <span style={{ fontSize: 12, fontWeight: 600, color: "#10b981" }}>
+              {t("app.turnstileVerified")}
+            </span>
+          ) : loading ? (
+            <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
+              {t("app.turnstileLoading")}
+            </span>
+          ) : null}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 px-2 text-xs gap-1"
+            disabled={disabled}
+            onClick={remount}
+            aria-label={t("app.turnstileRefresh")}
+          >
+            <RefreshCw className="size-3" />
+            <span>{t("app.turnstileRefresh")}</span>
+          </Button>
+        </div>
       </div>
+
+      {!errorMsg && !token && hintKind && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 8,
+            marginBottom: 8,
+            padding: "8px 10px",
+            borderRadius: 8,
+            border: "1px solid color-mix(in srgb, #f59e0b 35%, var(--border))",
+            background: "color-mix(in srgb, #f59e0b 8%, var(--background))",
+            fontSize: 12,
+            color: "var(--muted-foreground)",
+          }}
+        >
+          <span style={{ flex: "1 1 180px", lineHeight: 1.45 }}>
+            {hintKind === "expired"
+              ? t("app.turnstileExpiredHint")
+              : t("app.turnstileStalledHint")}
+          </span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0, flexWrap: "wrap" }}>
+            {onFallbackBrowserLogin && (
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 px-2.5 text-xs gap-1.5"
+                disabled={disabled}
+                onClick={onFallbackBrowserLogin}
+              >
+                <ExternalLink className="size-3.5" aria-hidden="true" />
+                <span>{fallbackBrowserLoginLabel || t("app.turnstileFallbackBrowserLoginBtn")}</span>
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="h-auto px-0 text-xs shrink-0"
+              disabled={disabled}
+              onClick={remount}
+            >
+              {t("app.turnstileRefresh")}
+            </Button>
+          </div>
+        </div>
+      )}
 
       {errorMsg && (
         <div
@@ -250,9 +360,10 @@ export const TurnstileEmbedWidget = forwardRef<
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
+            flexWrap: "wrap",
             gap: 8,
             marginBottom: 8,
-            padding: "6px 10px",
+            padding: "8px 10px",
             borderRadius: 8,
             border: "1px solid color-mix(in srgb, #ef4444 35%, var(--border))",
             background: "color-mix(in srgb, #ef4444 8%, var(--background))",
@@ -260,10 +371,24 @@ export const TurnstileEmbedWidget = forwardRef<
             color: "#ef4444",
           }}
         >
-          <span>{errorMsg}</span>
-          <Button type="button" variant="link" size="sm" className="h-auto px-0 text-xs" onClick={remount}>
-            {t("app.turnstileRetry")}
-          </Button>
+          <span style={{ flex: "1 1 180px", lineHeight: 1.45 }}>{errorMsg}</span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0, flexWrap: "wrap" }}>
+            {onFallbackBrowserLogin && (
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 px-2.5 text-xs gap-1.5"
+                disabled={disabled}
+                onClick={onFallbackBrowserLogin}
+              >
+                <ExternalLink className="size-3.5" aria-hidden="true" />
+                <span>{fallbackBrowserLoginLabel || t("app.turnstileFallbackBrowserLoginBtn")}</span>
+              </Button>
+            )}
+            <Button type="button" variant="link" size="sm" className="h-auto px-0 text-xs" onClick={remount}>
+              {t("app.turnstileRetry")}
+            </Button>
+          </div>
         </div>
       )}
 
@@ -274,6 +399,11 @@ export const TurnstileEmbedWidget = forwardRef<
           src={iframeSrc}
           title={t("app.turnstileLabel")}
           referrerPolicy="strict-origin-when-cross-origin"
+          onError={() => {
+            setLoading(false);
+            setHintKind("");
+            setErrorMsg(tRef.current("app.turnstileLoadFailed"));
+          }}
           style={{
             width: "100%",
             height: `${frameHeight}px`,

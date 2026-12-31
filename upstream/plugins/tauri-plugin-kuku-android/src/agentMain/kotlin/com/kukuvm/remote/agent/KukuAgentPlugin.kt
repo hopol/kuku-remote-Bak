@@ -190,6 +190,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         KukuAccessibilityService.registerEmergencyDisconnectListener(staticDisconnectListener)
         KukuAccessibilityService.registerApprovalDecisionListener(staticApprovalDecisionListener)
         LanMulticastLockManager.registerActivity(activity)
+        com.kukuvm.remote.KukuNetworkTopologyMonitor.attach(activity)
         KukuKeyAttestationBridge.attach(activity)
         inspectReauthIntent(activity.intent)
     }

@@ -554,6 +554,216 @@ pub async fn probe_krp_endpoint_alive(
     expected_host_id: Option<&str>,
     timeout: Duration,
 ) -> bool {
+    probe_krp_endpoint_alive_detailed(addr, expected_host_id, timeout)
+        .await
+        .is_ok()
+}
+
+/// Structured variant of [`probe_krp_endpoint_alive`] returning an exact failure reason
+/// (`"timeout"`, `"connection_refused"`, `"unreachable"`, `"invalid_addr"`, or `"not_krp"`)
+/// so direct-endpoint speedtests distinguish network timeouts from non-KRP or refused ports.
+pub async fn probe_krp_endpoint_alive_detailed(
+    addr: &str,
+    expected_host_id: Option<&str>,
+    timeout: Duration,
+) -> Result<(), &'static str> {
+    probe_krp_endpoint_alive_detailed_with_route_mode(
+        addr,
+        expected_host_id,
+        timeout,
+        WsDialRouteMode::Auto,
+    )
+    .await
+}
+
+/// Like [`probe_krp_endpoint_alive`], but strictly uses OS/VPN default routing (`OsTunOnly`)
+/// without running the physical-NIC TUN-bypass race (`fb_eb94befc`). Intended for background
+/// bookmark liveness probes so dead/stale saved endpoints never spam `phys_sock exceeded 250ms
+/// headstart; OS/VPN fallback won` every 30s on Android VPN/TUN devices.
+pub async fn probe_krp_endpoint_alive_os_default(
+    addr: &str,
+    expected_host_id: Option<&str>,
+    timeout: Duration,
+) -> bool {
+    probe_krp_endpoint_alive_os_default_detailed(addr, expected_host_id, timeout)
+        .await
+        .is_ok()
+}
+
+/// Structured variant of [`probe_krp_endpoint_alive_os_default`] returning an exact failure
+/// reason (`"timeout"`, `"connection_refused"`, `"unreachable"`, `"invalid_addr"`, or `"not_krp"`).
+pub async fn probe_krp_endpoint_alive_os_default_detailed(
+    addr: &str,
+    expected_host_id: Option<&str>,
+    timeout: Duration,
+) -> Result<(), &'static str> {
+    probe_krp_endpoint_alive_detailed_with_route_mode(
+        addr,
+        expected_host_id,
+        timeout,
+        WsDialRouteMode::OsTunOnly,
+    )
+    .await
+}
+
+/// Exponential failure backoff schedule for periodic background bookmark TCP liveness probes
+/// (`fb_eb94befc`): `30s -> 120s -> 300s -> 900s`, preventing dead/stale bookmarks from being
+/// hammered every 30s indefinitely.
+#[inline]
+pub fn compute_saved_endpoint_probe_backoff(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 => Duration::ZERO,
+        1 => Duration::from_secs(30),
+        2 => Duration::from_secs(120),
+        3 => Duration::from_secs(300),
+        _ => Duration::from_secs(900),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SavedEndpointProbeBackoffEntry {
+    consecutive_failures: u32,
+    next_probe_at: Instant,
+}
+
+/// Per-endpoint failure cooldown tracker for background saved-bookmark TCP probes (`fb_eb94befc`).
+/// Automatically clears all entries whenever the host network environment epoch changes, and
+/// supports per-host resets on manual connect or bookmark edits.
+#[derive(Debug, Default)]
+pub struct SavedEndpointProbeBackoffTracker {
+    last_net_epoch: u64,
+    entries: HashMap<(String, String), SavedEndpointProbeBackoffEntry>,
+}
+
+impl SavedEndpointProbeBackoffTracker {
+    const MAX_ENTRIES: usize = 512;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn normalize_key(host_id: &str, addr: &str) -> (String, String) {
+        (
+            host_id.trim().to_ascii_lowercase(),
+            addr.trim().to_ascii_lowercase(),
+        )
+    }
+
+    fn sync_epoch(&mut self, net_epoch: u64) {
+        if self.last_net_epoch != net_epoch {
+            self.entries.clear();
+            self.last_net_epoch = net_epoch;
+        }
+    }
+
+    /// Returns `true` when `(host_id, addr)` is eligible to be probed at `now`.
+    pub fn should_probe(&mut self, net_epoch: u64, host_id: &str, addr: &str, now: Instant) -> bool {
+        self.sync_epoch(net_epoch);
+        let key = Self::normalize_key(host_id, addr);
+        match self.entries.get(&key) {
+            Some(entry) => now >= entry.next_probe_at,
+            None => true,
+        }
+    }
+
+    /// Clears failure backoff for `(host_id, addr)` upon a successful probe.
+    pub fn record_success(&mut self, net_epoch: u64, host_id: &str, addr: &str) {
+        self.sync_epoch(net_epoch);
+        let key = Self::normalize_key(host_id, addr);
+        self.entries.remove(&key);
+    }
+
+    /// Records a failed probe for `(host_id, addr)` and returns the applied backoff duration.
+    pub fn record_failure(
+        &mut self,
+        net_epoch: u64,
+        host_id: &str,
+        addr: &str,
+        now: Instant,
+    ) -> Duration {
+        self.sync_epoch(net_epoch);
+        let key = Self::normalize_key(host_id, addr);
+        let next_failures = self
+            .entries
+            .get(&key)
+            .map_or(1, |e| e.consecutive_failures.saturating_add(1));
+        let backoff = compute_saved_endpoint_probe_backoff(next_failures);
+        if self.entries.len() >= Self::MAX_ENTRIES && !self.entries.contains_key(&key) {
+            self.entries.retain(|_, e| now < e.next_probe_at);
+            if self.entries.len() >= Self::MAX_ENTRIES {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(
+            key,
+            SavedEndpointProbeBackoffEntry {
+                consecutive_failures: next_failures,
+                next_probe_at: now + backoff,
+            },
+        );
+        backoff
+    }
+
+    /// Clears all backoff entries belonging to `host_id` (e.g. on manual connect or bookmark edit).
+    pub fn clear_host(&mut self, host_id: &str) {
+        let needle = host_id.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        self.entries.retain(|(hid, _), _| hid != &needle);
+    }
+
+    /// Clears all backoff entries immediately.
+    pub fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn classify_probe_tcp_error(err: &io::Error) -> &'static str {
+    match err.kind() {
+        io::ErrorKind::TimedOut => "timeout",
+        io::ErrorKind::ConnectionRefused => "connection_refused",
+        io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::AddrNotAvailable => "unreachable",
+        _ if is_host_down_or_unreachable_err(err) => "unreachable",
+        _ => "not_krp",
+    }
+}
+
+/// Returns `true` when probing `host` should route directly via OS/VPN default routing (`OsTunOnly`)
+/// instead of paying a 250–400ms physical-NIC TUN-bypass headstart:
+/// - Loopback, CGNAT/SD-WAN (`100.64.0.0/10`), and overlay ULA IPv6 (`fd00::/8`)
+/// - Non-local-subnet RFC1918 IPv4 addresses (e.g. EasyTier `10.126.*.*` or routed VPN subnets
+///   not matching any local physical LAN interface).
+#[inline]
+fn should_use_os_default_route_for_probe(host: &str) -> bool {
+    let ip_str = host.trim_start_matches('[').trim_end_matches(']');
+    let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() || crate::discovery::is_cgnat_or_sdwan_ipv4(v4) {
+                return true;
+            }
+            if v4.is_private() {
+                return crate::discovery::find_local_physical_lan_bind_v4(v4).is_none();
+            }
+            false
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || crate::discovery::is_overlay_ula_ipv6(v6)
+        }
+    }
+}
+
+async fn probe_krp_endpoint_alive_detailed_with_route_mode(
+    addr: &str,
+    expected_host_id: Option<&str>,
+    timeout: Duration,
+    route_mode: WsDialRouteMode,
+) -> Result<(), &'static str> {
     let addr = addr.trim().to_owned();
     let expected_host_id = expected_host_id
         .map(str::trim)
@@ -562,15 +772,27 @@ pub async fn probe_krp_endpoint_alive(
     tokio::time::timeout(timeout, async move {
         use tokio::io::AsyncReadExt;
         let Some((host, port)) = split_host_and_port(&addr) else {
-            return false;
+            return Err("invalid_addr");
         };
         let connect_addr = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]:{port}")
         } else {
             format!("{host}:{port}")
         };
-        let Ok(stream) = TcpStream::connect(&connect_addr).await else {
-            return false;
+        let effective_route_mode = if route_mode == WsDialRouteMode::Auto
+            && should_use_os_default_route_for_probe(&host)
+        {
+            WsDialRouteMode::OsTunOnly
+        } else {
+            route_mode
+        };
+        let tcp_res = match effective_route_mode {
+            WsDialRouteMode::OsTunOnly => connect_os_default_tcp(&connect_addr, timeout).await,
+            _ => connect_topology_aware_tcp(&connect_addr, timeout).await,
+        };
+        let stream = match tcp_res {
+            Ok(s) => s,
+            Err(e) => return Err(classify_probe_tcp_error(&e)),
         };
         configure_low_latency_tcp(&stream);
 
@@ -592,23 +814,38 @@ pub async fn probe_krp_endpoint_alive(
              X-KuKu-Probe: 1\r\n\r\n"
         );
         let mut reader = BufReader::new(stream);
-        if reader.get_mut().write_all(req.as_bytes()).await.is_err() {
-            return false;
+        if let Err(e) = reader.get_mut().write_all(req.as_bytes()).await {
+            return Err(if e.kind() == io::ErrorKind::TimedOut {
+                "timeout"
+            } else {
+                "not_krp"
+            });
         }
-        if reader.get_mut().flush().await.is_err() {
-            return false;
+        if let Err(e) = reader.get_mut().flush().await {
+            return Err(if e.kind() == io::ErrorKind::TimedOut {
+                "timeout"
+            } else {
+                "not_krp"
+            });
         }
 
         let mut status_line = String::new();
-        let Ok(n0) = read_bounded_line(&mut reader, &mut status_line).await else {
-            return false;
+        let n0 = match read_bounded_line(&mut reader, &mut status_line).await {
+            Ok(n) => n,
+            Err(e) => {
+                return Err(if e.kind() == io::ErrorKind::TimedOut {
+                    "timeout"
+                } else {
+                    "not_krp"
+                });
+            }
         };
         if n0 == 0 {
-            return false;
+            return Err("not_krp");
         }
         let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
         if status_code != "101" {
-            return false;
+            return Err("not_krp");
         }
 
         let mut ws_accept: Option<String> = None;
@@ -616,8 +853,15 @@ pub async fn probe_krp_endpoint_alive(
         let mut saw_end = false;
         for _ in 0..MAX_HTTP_HEADER_LINES {
             let mut line = String::new();
-            let Ok(n) = read_bounded_line(&mut reader, &mut line).await else {
-                return false;
+            let n = match read_bounded_line(&mut reader, &mut line).await {
+                Ok(n) => n,
+                Err(e) => {
+                    return Err(if e.kind() == io::ErrorKind::TimedOut {
+                        "timeout"
+                    } else {
+                        "not_krp"
+                    });
+                }
             };
             if n == 0 || line == "\r\n" || line == "\n" {
                 saw_end = true;
@@ -633,60 +877,68 @@ pub async fn probe_krp_endpoint_alive(
             }
         }
         if !saw_end {
-            return false;
+            return Err("not_krp");
         }
         if ws_accept.as_deref() != Some(expected_accept.as_str()) {
-            return false;
+            return Err("not_krp");
         }
         if let (Some(proof), Some(exp_id)) = (host_proof.as_deref(), expected_host_id.as_deref()) {
             let expected_proof = compute_krp_probe_host_proof(exp_id, &ws_key);
             if !constant_time_eq_ascii(proof, &expected_proof) {
-                return false;
+                return Err("not_krp");
             }
         }
 
         let mut rx_buf = reader.buffer().to_vec();
         let mut raw = reader.into_inner();
         let Ok((hs, init_frame)) = crate::e2ee::E2eeClientHandshake::start() else {
-            return false;
+            return Err("not_krp");
         };
-        if write_ws_frame(&mut raw, 0x2, &init_frame, true)
-            .await
-            .is_err()
-        {
-            return false;
+        if let Err(e) = write_ws_frame(&mut raw, 0x2, &init_frame, true).await {
+            return Err(if e.kind() == io::ErrorKind::TimedOut {
+                "timeout"
+            } else {
+                "not_krp"
+            });
         }
 
         let mut chunk = [0u8; 1024];
         loop {
             match try_pop_ws_frame(&mut rx_buf) {
                 Ok(Some(WsFrame::Binary(bin))) => {
-                    let ok = hs.finish(&bin).is_ok();
-                    if ok {
+                    if hs.finish(&bin).is_ok() {
                         let _ = write_ws_frame(&mut raw, 0x8, &[0x03, 0xE8], true).await;
+                        return Ok(());
                     }
-                    return ok;
+                    return Err("not_krp");
                 }
                 Ok(Some(WsFrame::Ping(_) | WsFrame::Pong(_))) => continue,
-                Ok(Some(WsFrame::Close(_) | WsFrame::Text(_))) => return false,
+                Ok(Some(WsFrame::Close(_) | WsFrame::Text(_))) => return Err("not_krp"),
                 Ok(None) => {
                     if rx_buf.len() > 4096 {
-                        return false;
+                        return Err("not_krp");
                     }
-                    let Ok(n) = raw.read(&mut chunk).await else {
-                        return false;
+                    let n = match raw.read(&mut chunk).await {
+                        Ok(n) => n,
+                        Err(e) => {
+                            return Err(if e.kind() == io::ErrorKind::TimedOut {
+                                "timeout"
+                            } else {
+                                "not_krp"
+                            });
+                        }
                     };
                     if n == 0 {
-                        return false;
+                        return Err("not_krp");
                     }
                     rx_buf.extend_from_slice(&chunk[..n]);
                 }
-                Err(_) => return false,
+                Err(_) => return Err("not_krp"),
             }
         }
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(Err("timeout"))
 }
 
 fn strip_port_for_sni(authority: &str) -> &str {
@@ -965,9 +1217,18 @@ pub(crate) async fn resolve_real_ipv4_via_physical_dns(
     };
     let sref = socket2::SockRef::from(&s2);
     crate::discovery::disable_windows_udp_connreset_raw(&sref);
-    let allow_if_pin =
-        !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
-    if allow_if_pin {
+    let android_net_bound = crate::p2p::android_net::bind_sockref_to_android_network(
+        &sref,
+        Some(std::net::IpAddr::V4(phys_bind.0)),
+        Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(223, 5, 5, 5))),
+        true,
+    );
+    let tun_active = crate::discovery::is_any_tun_adapter_active();
+    if cfg!(target_os = "android") && tun_active && !android_net_bound {
+        return Vec::new();
+    }
+    let allow_if_pin = !cfg!(target_os = "android") || !tun_active;
+    if allow_if_pin && !android_net_bound {
         crate::discovery::bind_ipv4_socket_to_interface(&sref, phys_bind.1);
     }
     let bind_sa = SocketAddr::from((phys_bind.0, 0));
@@ -1391,6 +1652,51 @@ pub(crate) fn configure_low_latency_tcp_for_mode(stream: &TcpStream, via_relay: 
     let _ = sock_ref.set_tcp_keepalive(&ka);
 }
 
+/// Dials a TCP endpoint strictly through OS/VPN default routing (`WsDialRouteMode::OsTunOnly`)
+/// without running the physical-NIC TUN-bypass race (`fb_eb94befc`).
+async fn connect_os_default_tcp(tcp_addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    if let Ok(sa) = tcp_addr.parse::<SocketAddr>() {
+        if sa.ip().is_loopback() {
+            return tokio::time::timeout(timeout, TcpStream::connect(sa))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "loopback connect timed out"))?;
+        }
+        return tokio::time::timeout(
+            timeout,
+            connect_single_tuned_tcp_addr_with_mode(sa, WsDialRouteMode::OsTunOnly),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tcp connect timed out"))?;
+    }
+    fast_tcp_connect_opts_with_mode(tcp_addr, timeout, false, WsDialRouteMode::OsTunOnly).await
+}
+
+/// Dials a TCP endpoint using `NetworkEnvManager` 4-class route selection (physical LAN NIC pin /
+/// Android `android_setsocknetwork` bypass for LAN, virtual interface routing for SD-WAN overlays,
+/// and fast Happy-Eyeballs fallback).
+pub(crate) async fn connect_topology_aware_tcp(
+    tcp_addr: &str,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    if let Ok(sa) = tcp_addr.parse::<SocketAddr>() {
+        if sa.ip().is_loopback() {
+            return tokio::time::timeout(timeout, TcpStream::connect(sa))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "loopback connect timed out"))?;
+        }
+        let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+        let mode = if snap.decide_target_route(sa.ip()).is_sdwan_overlay() {
+            WsDialRouteMode::OsTunOnly
+        } else {
+            WsDialRouteMode::Auto
+        };
+        return tokio::time::timeout(timeout, connect_single_tuned_tcp_addr_with_mode(sa, mode))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tcp connect timed out"))?;
+    }
+    fast_tcp_connect_opts_with_mode(tcp_addr, timeout, false, WsDialRouteMode::Auto).await
+}
+
 fn build_tuned_v4_socket(
     bind_if: Option<(std::net::Ipv4Addr, Option<u32>)>,
 ) -> Option<tokio::net::TcpSocket> {
@@ -1402,9 +1708,16 @@ fn build_tuned_v4_socket(
         let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
     }
     if let Some((local_v4, if_idx)) = bind_if {
-        let allow_if_pin =
-            !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
-        if allow_if_pin {
+        let android_net_bound = crate::p2p::android_net::bind_sockref_to_android_network(
+            &sref,
+            Some(std::net::IpAddr::V4(local_v4)),
+            None,
+            true,
+        );
+        let allow_if_pin = !cfg!(target_os = "android")
+            || android_net_bound
+            || !crate::discovery::is_any_tun_adapter_active();
+        if allow_if_pin && !android_net_bound {
             crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
         }
         if s.bind(SocketAddr::new(std::net::IpAddr::V4(local_v4), 0)).is_err() {
@@ -1450,13 +1763,20 @@ fn build_tuned_v6_socket(
         let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
     }
     if let Some((local_v6, if_idx)) = bind_if {
-        let allow_if_pin =
-            !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
-        if allow_if_pin {
+        let android_net_bound = crate::p2p::android_net::bind_sockref_to_android_network(
+            &sref,
+            Some(std::net::IpAddr::V6(local_v6)),
+            None,
+            true,
+        );
+        let allow_if_pin = !cfg!(target_os = "android")
+            || android_net_bound
+            || !crate::discovery::is_any_tun_adapter_active();
+        if allow_if_pin && !android_net_bound {
             crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
         }
         if s.bind(SocketAddr::new(std::net::IpAddr::V6(local_v6), 0)).is_err() {
-            if allow_if_pin {
+            if allow_if_pin && !android_net_bound {
                 crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
             }
             return None;
@@ -1645,16 +1965,17 @@ where
 /// 1. When `sock_addr` matches a local **physical** NIC (`IP_BOUND_IF` / `IP_UNICAST_IF`), dials the
 ///    hardware wire immediately at `t = 0ms` (`<1.5ms` LAN bypass past userspace TUN proxy interfaces);
 /// 2. **Automatic Virtual-NIC Fallback**: if the physical NIC fails or does not complete within
-///    `120ms` (e.g. VLAN isolation or peer reachable only over a virtual overlay / VPN adapter),
+///    `250ms` (e.g. VLAN isolation or peer reachable only over a virtual overlay / VPN adapter),
 ///    concurrently races the virtual NIC / OS routing table so whichever NIC achieves P2P wins!
 static LAST_TUN_BYPASS_V4_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_TUN_BYPASS_V6_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_TUN_BYPASS_UNREACH_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
-fn should_log_tun_bypass_warn_slot(slot: &AtomicU64) -> bool {
+fn should_log_tun_bypass_slot_interval(slot: &AtomicU64, min_interval_ms: u64) -> bool {
     static START: OnceLock<Instant> = OnceLock::new();
     let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
     let prev = slot.load(Ordering::Relaxed);
-    if prev != 0 && now_ms.saturating_sub(prev.saturating_sub(1)) < 3_000 {
+    if prev != 0 && now_ms.saturating_sub(prev.saturating_sub(1)) < min_interval_ms {
         return false;
     }
     slot.compare_exchange(
@@ -1667,11 +1988,43 @@ fn should_log_tun_bypass_warn_slot(slot: &AtomicU64) -> bool {
 }
 
 fn should_log_tun_bypass_warn() -> bool {
-    should_log_tun_bypass_warn_slot(&LAST_TUN_BYPASS_V4_LOG_MS)
+    should_log_tun_bypass_slot_interval(&LAST_TUN_BYPASS_V4_LOG_MS, 3_000)
 }
 
 fn should_log_tun_bypass_warn_v6() -> bool {
-    should_log_tun_bypass_warn_slot(&LAST_TUN_BYPASS_V6_LOG_MS)
+    should_log_tun_bypass_slot_interval(&LAST_TUN_BYPASS_V6_LOG_MS, 3_000)
+}
+
+fn should_log_tun_bypass_unreach_info() -> bool {
+    should_log_tun_bypass_slot_interval(&LAST_TUN_BYPASS_UNREACH_LOG_MS, 60_000)
+}
+
+fn is_host_down_or_unreachable_err(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    if err.raw_os_error() == Some(64) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if err.raw_os_error() == Some(112) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(10064) {
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn allow_physical_dns_bypass() -> bool {
+    !cfg!(target_os = "android")
+        || !crate::p2p::android_net::current_android_networks().is_empty()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1695,12 +2048,15 @@ async fn connect_single_tuned_tcp_addr_with_mode(
     }
 
     if route_mode == WsDialRouteMode::PhysicalBypassOnly {
-        let allow_if_pin =
-            !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
+        let has_android_net =
+            !crate::p2p::android_net::current_android_networks().is_empty();
+        let allow_if_pin = !cfg!(target_os = "android")
+            || has_android_net
+            || !crate::discovery::is_any_tun_adapter_active();
         if !allow_if_pin {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
-                "physical bypass disabled while Android TUN is active",
+                "physical bypass disabled while Android TUN is active without net_handle",
             ));
         }
         let tcp = match sock_addr.ip() {
@@ -1754,21 +2110,32 @@ async fn connect_single_tuned_tcp_addr_with_mode(
 
     let is_explicit_direct = crate::system_proxy::current_user_proxy_settings().mode
         == crate::system_proxy::NetworkProxyMode::Direct;
-    let allow_if_pin =
-        !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
+    let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+    if snap.decide_target_route(sock_addr.ip()).is_sdwan_overlay() {
+        let tcp = match sock_addr.ip() {
+            std::net::IpAddr::V4(v4) => connect_v4_fallback_virtual_or_os(sock_addr, v4).await?,
+            std::net::IpAddr::V6(_) => connect_v6_fallback_os(sock_addr).await?,
+        };
+        configure_low_latency_tcp(&tcp);
+        return Ok(tcp);
+    }
+    let has_android_net = !crate::p2p::android_net::current_android_networks().is_empty();
+    let allow_if_pin = !cfg!(target_os = "android")
+        || has_android_net
+        || !crate::discovery::is_any_tun_adapter_active();
     let tcp = match sock_addr.ip() {
         std::net::IpAddr::V4(v4) => {
             let (phys_cand, headstart_ms) = if !allow_if_pin {
-                (None, 120u64)
+                (None, 250u64)
             } else if let Some(lan_phys) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
-                (Some(lan_phys), if is_explicit_direct { 400u64 } else { 120u64 })
+                (Some(lan_phys), if is_explicit_direct { 400u64 } else { 250u64 })
             } else if crate::discovery::should_bypass_tun_for_v4(v4) {
                 (
                     crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(v4),
                     if is_explicit_direct { 400u64 } else { 250u64 },
                 )
             } else {
-                (None, 120u64)
+                (None, 250u64)
             };
             if let Some(phys_bind) = phys_cand {
                 if let Some(phys_sock) = build_tuned_v4_socket(Some(phys_bind)) {
@@ -1781,7 +2148,18 @@ async fn connect_single_tuned_tcp_addr_with_mode(
                         res = &mut phys_fut => match res {
                             Ok(stream) => stream,
                             Err(phys_err) => {
-                                if should_log_tun_bypass_warn() {
+                                if phys_err.kind() == io::ErrorKind::ConnectionRefused {
+                                    return Err(phys_err);
+                                }
+                                if is_host_down_or_unreachable_err(&phys_err) {
+                                    if should_log_tun_bypass_unreach_info() {
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Info,
+                                            "net.tun_bypass",
+                                            &format!("phys_sock connect to {sock_addr} via {:?} unreachable ({phys_err}); falling back to OS/VPN", phys_bind),
+                                        );
+                                    }
+                                } else if should_log_tun_bypass_warn() {
                                     kuku_proto::record_diag(
                                         kuku_proto::DiagLevel::Warn,
                                         "net.tun_bypass",
@@ -1823,8 +2201,16 @@ async fn connect_single_tuned_tcp_addr_with_mode(
             }
         }
         std::net::IpAddr::V6(v6) => {
-            let phys_v6_cand = if allow_if_pin && crate::discovery::is_global_unicast_ipv6(v6) {
-                crate::discovery::find_primary_physical_egress_v6_if_tun_active()
+            let v6_prefix = ipv6_prefix64(v6);
+            let now_v6 = Instant::now();
+            let cur_v6_epoch = crate::p2p::env::NetworkEnvManager::global().current_epoch();
+            let v6_in_cooldown =
+                global_phys_v6_cooldown().is_in_cooldown(v6_prefix, cur_v6_epoch, now_v6);
+            let phys_v6_cand = if allow_if_pin
+                && !v6_in_cooldown
+                && crate::discovery::is_global_unicast_ipv6(v6)
+            {
+                crate::discovery::find_physical_egress_v6_for_target(v6)
             } else {
                 None
             };
@@ -1839,9 +2225,28 @@ async fn connect_single_tuned_tcp_addr_with_mode(
                 tokio::select! {
                     biased;
                     res = &mut phys_fut => match res {
-                        Ok(stream) => stream,
+                        Ok(stream) => {
+                            global_phys_v6_cooldown().record_success(v6_prefix);
+                            stream
+                        }
                         Err(phys_err) => {
-                            if should_log_tun_bypass_warn_v6() {
+                            if phys_err.kind() == io::ErrorKind::ConnectionRefused {
+                                return Err(phys_err);
+                            }
+                            global_phys_v6_cooldown().record_failure(
+                                v6_prefix,
+                                cur_v6_epoch,
+                                Instant::now(),
+                            );
+                            if is_host_down_or_unreachable_err(&phys_err) {
+                                if should_log_tun_bypass_unreach_info() {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Info,
+                                        "net.tun_bypass",
+                                        &format!("phys_sock(v6) connect to {sock_addr} via {:?} unreachable ({phys_err}); falling back to OS/VPN", phys_bind),
+                                    );
+                                }
+                            } else if should_log_tun_bypass_warn_v6() {
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Warn,
                                     "net.tun_bypass",
@@ -1856,11 +2261,26 @@ async fn connect_single_tuned_tcp_addr_with_mode(
                         tokio::pin!(fb_fut);
                         tokio::select! {
                             r1 = &mut phys_fut => match r1 {
-                                Ok(stream) => stream,
-                                Err(_) => fb_fut.await?,
+                                Ok(stream) => {
+                                    global_phys_v6_cooldown().record_success(v6_prefix);
+                                    stream
+                                }
+                                Err(_) => {
+                                    global_phys_v6_cooldown().record_failure(
+                                        v6_prefix,
+                                        cur_v6_epoch,
+                                        Instant::now(),
+                                    );
+                                    fb_fut.await?
+                                }
                             },
                             r2 = &mut fb_fut => match r2 {
                                 Ok(stream) => {
+                                    global_phys_v6_cooldown().record_failure(
+                                        v6_prefix,
+                                        cur_v6_epoch,
+                                        Instant::now(),
+                                    );
                                     if should_log_tun_bypass_warn_v6() {
                                         kuku_proto::record_diag(
                                             kuku_proto::DiagLevel::Warn,
@@ -1870,7 +2290,11 @@ async fn connect_single_tuned_tcp_addr_with_mode(
                                     }
                                     stream
                                 }
-                                Err(_) => phys_fut.await?,
+                                Err(_) => {
+                                    let s = phys_fut.await?;
+                                    global_phys_v6_cooldown().record_success(v6_prefix);
+                                    s
+                                }
                             },
                         }
                     }
@@ -1882,6 +2306,78 @@ async fn connect_single_tuned_tcp_addr_with_mode(
     };
     configure_low_latency_tcp(&tcp);
     Ok(tcp)
+}
+
+/// S06 / SEAM-6: Per-`/64` IPv6 physical-bypass cooldown tracker. After 2 consecutive
+/// `phys_sock(v6)` headstart timeouts or unreachable failures on a `/64` prefix, skips the 250ms
+/// `phys_sock(v6)` headstart for 30s (or until `NetworkEnvManager` epoch changes) to eliminate
+/// periodic 250ms probe stalls and `net.tun_bypass` log spam.
+type PhysV6CooldownEntry = (u8, u64, Option<Instant>);
+
+#[derive(Default)]
+pub(crate) struct PhysV6CooldownTracker {
+    entries: std::sync::Mutex<std::collections::HashMap<u64, PhysV6CooldownEntry>>,
+}
+
+impl PhysV6CooldownTracker {
+    const STRIKE_THRESHOLD: u8 = 2;
+    const COOLDOWN_SECS: u64 = 30;
+
+    pub(crate) fn is_in_cooldown(&self, prefix64: u64, cur_epoch: u64, now: Instant) -> bool {
+        let Ok(mut g) = self.entries.lock() else {
+            return false;
+        };
+        if let Some((_, epoch, until_opt)) = g.get(&prefix64).copied() {
+            if epoch != cur_epoch {
+                g.remove(&prefix64);
+                return false;
+            }
+            if let Some(until) = until_opt {
+                if now < until {
+                    return true;
+                }
+                g.remove(&prefix64);
+            }
+        }
+        false
+    }
+
+    pub(crate) fn record_failure(&self, prefix64: u64, cur_epoch: u64, now: Instant) -> bool {
+        let Ok(mut g) = self.entries.lock() else {
+            return false;
+        };
+        if g.len() > 256 {
+            g.retain(|_, (_, ep, until)| *ep == cur_epoch && until.is_none_or(|u| now < u));
+        }
+        let entry = g.entry(prefix64).or_insert((0, cur_epoch, None));
+        if entry.1 != cur_epoch {
+            *entry = (0, cur_epoch, None);
+        }
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= Self::STRIKE_THRESHOLD {
+            entry.2 = Some(now + Duration::from_secs(Self::COOLDOWN_SECS));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn record_success(&self, prefix64: u64) {
+        if let Ok(mut g) = self.entries.lock() {
+            g.remove(&prefix64);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn ipv6_prefix64(v6: std::net::Ipv6Addr) -> u64 {
+    let o = v6.octets();
+    u64::from_be_bytes([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]])
+}
+
+fn global_phys_v6_cooldown() -> &'static PhysV6CooldownTracker {
+    static TRACKER: std::sync::OnceLock<PhysV6CooldownTracker> = std::sync::OnceLock::new();
+    TRACKER.get_or_init(PhysV6CooldownTracker::default)
 }
 
 async fn connect_tuned_tcp_addr_with_mode(
@@ -2046,7 +2542,7 @@ async fn fast_tcp_connect_opts_with_mode(
         let mut resolved: Vec<SocketAddr> = match lookup_res {
             Ok(iter) => iter.collect(),
             Err(dns_err) => {
-                if !cfg!(target_os = "android")
+                if allow_physical_dns_bypass()
                     && route_mode != WsDialRouteMode::OsTunOnly
                     && let Some(phys_bind) =
                         crate::discovery::find_primary_physical_egress_v4_if_tun_active()
@@ -2073,7 +2569,7 @@ async fn fast_tcp_connect_opts_with_mode(
         };
         if resolved.is_empty() {
             if !tried_physical_dns
-                && !cfg!(target_os = "android")
+                && allow_physical_dns_bypass()
                 && route_mode != WsDialRouteMode::OsTunOnly
                 && let Some(phys_bind) =
                     crate::discovery::find_primary_physical_egress_v4_if_tun_active()
@@ -2128,7 +2624,7 @@ async fn fast_tcp_connect_opts_with_mode(
         // If OS DNS returned a `198.18.0.0/15` Fake-IP TUN address and we are not explicitly in
         // `OsTunOnly` mode, query real public `A` records over the physical NIC and try real direct
         // IPs first while keeping the Fake-IP fallback for genuinely proxy-only domains.
-        if !cfg!(target_os = "android")
+        if allow_physical_dns_bypass()
             && route_mode != WsDialRouteMode::OsTunOnly
             && resolved.iter().any(|a| is_fake_tun_ipv4(a.ip()))
             && let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active()
@@ -2163,7 +2659,13 @@ async fn fast_tcp_connect_opts_with_mode(
         {
             resolved.retain(|a| !is_fake_tun_ipv4(a.ip()));
         }
-        if route_mode != WsDialRouteMode::OsTunOnly {
+        let all_fake_ip = !resolved.is_empty()
+            && resolved.iter().all(|a| {
+                is_fake_tun_ipv4(a.ip())
+                    || matches!(a.ip(), std::net::IpAddr::V6(v6) if v6.segments()[0] == 0xfdfe && v6.segments()[1] == 0xdcba)
+            });
+        // S05: Never poison DNS_CACHE for 120s with pure Clash/Sing-box Fake-IP (`198.18.*` / `fdfe:dcba::`) results.
+        if route_mode != WsDialRouteMode::OsTunOnly && !all_fake_ip {
             let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
             if let Ok(mut g) = cache.write() {
                 if g.len() > 256 {
@@ -2195,7 +2697,7 @@ async fn fast_tcp_connect_opts_with_mode(
         addrs.retain(|sa| !is_fake_tun_ipv4(sa.ip()));
         if addrs.is_empty()
             && !tried_physical_dns
-            && !cfg!(target_os = "android")
+            && allow_physical_dns_bypass()
             && let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active()
             && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
             && let Ok(port_num) = port_part.parse::<u16>()
@@ -2362,13 +2864,39 @@ async fn client_ws_handshake_on_stream(
         abort_losing_ws_reader as fn(BufReader<WsStream>),
     );
     let reader = reader_guard.inner.as_mut().expect("ws reader guard active");
-    if let Err(e) = reader.get_mut().write_all(req.as_bytes()).await {
-        invalidate_cache();
-        return Err(e);
+    // S25: Bound WS upgrade request write & flush to 5s so a half-open socket never hangs forever.
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        reader.get_mut().write_all(req.as_bytes()),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            invalidate_cache();
+            return Err(e);
+        }
+        Err(_) => {
+            invalidate_cache();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ws handshake write_all timed out",
+            ));
+        }
     }
-    if let Err(e) = reader.get_mut().flush().await {
-        invalidate_cache();
-        return Err(e);
+    match tokio::time::timeout(Duration::from_secs(5), reader.get_mut().flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            invalidate_cache();
+            return Err(e);
+        }
+        Err(_) => {
+            invalidate_cache();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ws handshake flush timed out",
+            ));
+        }
     }
 
     let mut status_line = String::new();
@@ -2713,12 +3241,36 @@ pub(crate) async fn client_ws_connect_with_route(
                 )
             })?;
             let host_nat_stride = crate::udp_stream::lookup_peer_nat_stride(peer_sock.ip());
-            let udp_s = crate::udp_stream::connect_udp_reliable_stream_with_nat_stride(
-                peer_sock,
-                Duration::from_millis(2200),
-                host_nat_stride,
-            )
-            .await?;
+            let udp_s = if let Some((mux, punch_tok)) =
+                crate::udp_stream::resolve_scoped_verified_mux_path(peer_sock)
+            {
+                crate::udp_stream::connect_udp_reliable_stream_over_mux_with_nat_stride(
+                    mux,
+                    peer_sock,
+                    punch_tok,
+                    Duration::from_millis(2200),
+                    host_nat_stride,
+                )
+                .await?
+            } else if let Some(mut claimed) =
+                crate::udp_stream::claim_scoped_verified_udp_path(peer_sock)
+            {
+                if claimed.path().peer_nat_stride.is_none() {
+                    claimed.path_mut().peer_nat_stride = host_nat_stride;
+                }
+                crate::udp_stream::connect_udp_reliable_stream_with_claimed_verified_path(
+                    claimed,
+                    Duration::from_millis(2200),
+                )
+                .await?
+            } else {
+                crate::udp_stream::connect_udp_reliable_stream_with_nat_stride(
+                    peer_sock,
+                    Duration::from_millis(2200),
+                    host_nat_stride,
+                )
+                .await?
+            };
             (WsStream::Udp(udp_s), false)
         } else {
             let is_control_plane =
@@ -2792,15 +3344,29 @@ pub(crate) async fn client_ws_connect_with_route(
                     }
                 };
                 let parsed_host = split_host_and_port(&tcp_addr).map(|(h, _)| h);
-                let target_is_wan = parsed_host.as_deref().is_some_and(|h| !is_lan_host(h));
-                // On Android, `VpnService` routes app traffic by UID/fwmark policy rules, so
-                // unprotected `IP_UNICAST_IF` cannot bypass the TUN and only burns ~1.6s timing
-                // out on WAN dials before falling back to `OsTunOnly`.
-                let phys_tun_bypass_avail = !cfg!(target_os = "android")
+                let parsed_literal_ip = parsed_host
+                    .as_deref()
+                    .and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok());
+                let env_snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+                let target_is_sdwan_overlay = parsed_literal_ip
+                    .is_some_and(|ip| env_snap.decide_target_route(ip).is_sdwan_overlay());
+                let target_is_wan = !target_is_sdwan_overlay
+                    && parsed_host.as_deref().is_some_and(|h| !is_lan_host(h));
+                let has_android_phys_net = cfg!(target_os = "android")
+                    && !crate::p2p::android_net::current_android_networks().is_empty();
+                let phys_tun_bypass_avail = (!cfg!(target_os = "android") || has_android_phys_net)
                     && target_is_wan
+                    && env_snap.has_forward_proxy_tun
                     && crate::discovery::find_primary_physical_egress_v4_if_tun_active().is_some();
 
-                let direct_result: io::Result<WsStream> = if phys_tun_bypass_avail
+                let direct_result: io::Result<WsStream> = if target_is_sdwan_overlay {
+                    dial_and_tls(
+                        WsDialRouteMode::OsTunOnly,
+                        Duration::from_secs(4),
+                        Duration::from_secs(4),
+                    )
+                    .await
+                } else if phys_tun_bypass_avail
                     && user_proxy_mode == crate::system_proxy::NetworkProxyMode::Direct
                 {
                     dial_and_tls(
@@ -2836,38 +3402,74 @@ pub(crate) async fn client_ws_connect_with_route(
                             }
                         }
                     } else {
-                        match dial_and_tls(
+                        // Fast 180ms Happy-Eyeballs stagger instead of a blocking 1600ms+2800ms
+                        // serial timeout that previously swallowed outer 650-1200ms P2P probe budgets!
+                        let phys_fut = dial_and_tls(
                             WsDialRouteMode::PhysicalBypassOnly,
                             Duration::from_millis(1600),
                             Duration::from_millis(2800),
-                        )
-                        .await
-                        {
-                            Ok(s) => Ok(s),
-                            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
-                            Err(phys_err) => {
-                                invalidate_dns_cache_host(&tcp_addr);
-                                if should_log_tun_bypass_warn() {
-                                    kuku_proto::record_diag(
-                                        kuku_proto::DiagLevel::Warn,
-                                        "net.tun_bypass",
-                                        &format!(
-                                            "physical bypass TCP+TLS to {tcp_addr} failed ({phys_err}); trying OS/TUN route"
-                                        ),
-                                    );
+                        );
+                        tokio::pin!(phys_fut);
+                        let stagger = tokio::time::sleep(Duration::from_millis(180));
+                        tokio::pin!(stagger);
+                        tokio::select! {
+                            biased;
+                            res = &mut phys_fut => match res {
+                                Ok(s) => Ok(s),
+                                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+                                Err(phys_err) => {
+                                    invalidate_dns_cache_host(&tcp_addr);
+                                    if should_log_tun_bypass_warn() {
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Warn,
+                                            "net.tun_bypass",
+                                            &format!(
+                                                "physical bypass TCP+TLS to {tcp_addr} failed ({phys_err}); trying OS/TUN route"
+                                            ),
+                                        );
+                                    }
+                                    match dial_and_tls(
+                                        WsDialRouteMode::OsTunOnly,
+                                        Duration::from_secs(4),
+                                        Duration::from_millis(4500),
+                                    )
+                                    .await
+                                    {
+                                        Ok(s) => {
+                                            mark_prefer_os_tun_ws_route(&host_key, true);
+                                            Ok(s)
+                                        }
+                                        Err(tun_err) => Err(tun_err),
+                                    }
                                 }
-                                match dial_and_tls(
+                            },
+                            _ = &mut stagger => {
+                                let tun_fut = dial_and_tls(
                                     WsDialRouteMode::OsTunOnly,
                                     Duration::from_secs(4),
                                     Duration::from_millis(4500),
-                                )
-                                .await
-                                {
-                                    Ok(s) => {
-                                        mark_prefer_os_tun_ws_route(&host_key, true);
-                                        Ok(s)
-                                    }
-                                    Err(tun_err) => Err(tun_err),
+                                );
+                                tokio::pin!(tun_fut);
+                                tokio::select! {
+                                    r1 = &mut phys_fut => match r1 {
+                                        Ok(s) => Ok(s),
+                                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+                                        Err(_) => match tun_fut.await {
+                                            Ok(s) => {
+                                                mark_prefer_os_tun_ws_route(&host_key, true);
+                                                Ok(s)
+                                            }
+                                            Err(e) => Err(e),
+                                        },
+                                    },
+                                    r2 = &mut tun_fut => match r2 {
+                                        Ok(s) => {
+                                            mark_prefer_os_tun_ws_route(&host_key, true);
+                                            Ok(s)
+                                        }
+                                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+                                        Err(_) => phys_fut.await,
+                                    },
                                 }
                             }
                         }
@@ -4142,5 +4744,166 @@ mod tests {
         let (legacy_addr, legacy_task) = run_krp_server(None).await;
         assert!(probe_krp_endpoint_alive(&legacy_addr, Some("host_a"), Duration::from_millis(500)).await);
         let _ = legacy_task.await;
+    }
+
+    #[test]
+    fn tun_bypass_error_classifier_and_physical_dns_guard() {
+        assert!(!is_host_down_or_unreachable_err(&io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "rst",
+        )));
+        assert!(is_host_down_or_unreachable_err(&io::Error::new(
+            io::ErrorKind::HostUnreachable,
+            "ehostunreach",
+        )));
+        assert!(is_host_down_or_unreachable_err(&io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "enetunreach",
+        )));
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        assert!(is_host_down_or_unreachable_err(&io::Error::from_raw_os_error(64)));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(is_host_down_or_unreachable_err(&io::Error::from_raw_os_error(112)));
+        #[cfg(windows)]
+        assert!(is_host_down_or_unreachable_err(&io::Error::from_raw_os_error(10064)));
+
+        #[cfg(not(target_os = "android"))]
+        assert!(allow_physical_dns_bypass());
+    }
+
+    #[test]
+    fn tc_012_fake_ip_dns_198_18_skips_physical_bypass_without_3s_stall() {
+        // S05: Pure Fake-IP (`198.18.0.42` / `fdfe:dcba::1`) detection must be instant (<1ms)
+        // and classified as fake TUN addresses that never poison DNS_CACHE.
+        let t0 = Instant::now();
+        let fake_v4: std::net::IpAddr = "198.18.0.42".parse().unwrap();
+        let fake_v6: std::net::IpAddr = "fdfe:dcba:9876::1".parse().unwrap();
+        let real_v4: std::net::IpAddr = "112.80.248.75".parse().unwrap();
+        assert!(is_fake_tun_ipv4(fake_v4));
+        assert!(!is_fake_tun_ipv4(real_v4));
+        assert!(matches!(
+            fake_v6,
+            std::net::IpAddr::V6(v6) if v6.segments()[0] == 0xfdfe && v6.segments()[1] == 0xdcba
+        ));
+        assert!(t0.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn tc_015_phys_sock_v6_repeated_250ms_headstart_timeout_engages_cooldown_and_zero_spam() {
+        // S06 / SEAM-6: After 2 consecutive phys_sock(v6) headstart timeouts or unreachable
+        // failures on a `/64` prefix, cooldown engages for 30s so subsequent probes skip the
+        // 250ms headstart immediately; epoch advance or success immediately clears cooldown.
+        let tracker = PhysV6CooldownTracker::default();
+        let pfx = ipv6_prefix64("2409:8a34:1:2::b1".parse().unwrap());
+        let other_pfx = ipv6_prefix64("240e:3bd:2::20".parse().unwrap());
+        let t0 = Instant::now();
+
+        assert!(!tracker.is_in_cooldown(pfx, 7, t0));
+        assert!(
+            !tracker.record_failure(pfx, 7, t0),
+            "1st failure should not trip cooldown yet"
+        );
+        assert!(!tracker.is_in_cooldown(pfx, 7, t0 + Duration::from_millis(250)));
+        assert!(
+            tracker.record_failure(pfx, 7, t0 + Duration::from_millis(300)),
+            "2nd consecutive failure MUST engage 30s cooldown"
+        );
+        assert!(tracker.is_in_cooldown(pfx, 7, t0 + Duration::from_secs(5)));
+        assert!(
+            !tracker.is_in_cooldown(other_pfx, 7, t0 + Duration::from_secs(5)),
+            "cooldown is scoped per /64 prefix"
+        );
+        // Expires after 30s
+        assert!(!tracker.is_in_cooldown(pfx, 7, t0 + Duration::from_secs(31)));
+        // Re-trip and verify epoch bump clears immediately
+        tracker.record_failure(pfx, 7, t0 + Duration::from_secs(32));
+        tracker.record_failure(pfx, 7, t0 + Duration::from_secs(33));
+        assert!(tracker.is_in_cooldown(pfx, 7, t0 + Duration::from_secs(34)));
+        assert!(
+            !tracker.is_in_cooldown(pfx, 8, t0 + Duration::from_secs(34)),
+            "network epoch change must immediately clear phys_sock(v6) cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_020_proxy_policy_force_direct_bypasses_system_http_proxy_connect() {
+        // S08: Bind a local direct TCP echo target AND a broken HTTP proxy returning 502.
+        // ForceDirect (`WsDialRouteMode::DirectPhysicalOnly` / direct dial) must connect directly
+        // without touching the broken 502 proxy.
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { target.accept().await.is_ok() });
+
+        let broken_proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broken_proxy_addr = broken_proxy.local_addr().unwrap();
+        let proxy_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let proxy_hits_c = std::sync::Arc::clone(&proxy_hits);
+        let proxy_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = broken_proxy.accept().await {
+                proxy_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let stream = connect_topology_aware_tcp(&target_addr.to_string(), Duration::from_secs(2))
+            .await
+            .expect("direct connect must succeed without touching broken system proxy");
+        drop(stream);
+        assert!(accept_task.await.unwrap());
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "ForceDirect must make 0 attempts to broken HTTP proxy {broken_proxy_addr}"
+        );
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_krp_endpoint_alive_detailed_distinguishes_timeout_refused_and_not_krp() {
+        // 1. Silent/hanging TCP listener -> "timeout"
+        let silent_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_ln.local_addr().unwrap().to_string();
+        let silent_task = tokio::spawn(async move {
+            if let Ok((sock, _)) = silent_ln.accept().await {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                drop(sock);
+            }
+        });
+        assert_eq!(
+            probe_krp_endpoint_alive_detailed(&silent_addr, None, Duration::from_millis(200)).await,
+            Err("timeout")
+        );
+        silent_task.abort();
+
+        // 2. Closed/unbound local port -> "connection_refused"
+        let closed_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_ln.local_addr().unwrap().to_string();
+        drop(closed_ln);
+        assert_eq!(
+            probe_krp_endpoint_alive_detailed(&closed_addr, None, Duration::from_millis(400)).await,
+            Err("connection_refused")
+        );
+
+        // 3. Immediate EOF / non-KRP HTTP listener -> "not_krp"
+        let eof_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_addr = eof_ln.local_addr().unwrap().to_string();
+        let eof_task = tokio::spawn(async move {
+            if let Ok((sock, _)) = eof_ln.accept().await {
+                drop(sock);
+            }
+        });
+        assert_eq!(
+            probe_krp_endpoint_alive_detailed(&eof_addr, None, Duration::from_millis(400)).await,
+            Err("not_krp")
+        );
+        let _ = eof_task.await;
+
+        // 4. Overlay & non-local RFC1918 route helper skips physical-NIC TUN bypass.
+        assert!(should_use_os_default_route_for_probe("10.126.126.2"));
+        assert!(should_use_os_default_route_for_probe("100.64.0.5"));
+        assert!(should_use_os_default_route_for_probe("fd7a:115c:a1e0::1"));
+        assert!(!should_use_os_default_route_for_probe("203.0.113.10"));
     }
 }

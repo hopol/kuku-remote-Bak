@@ -229,7 +229,8 @@ export interface PluginIframeSandboxHostContext {
     label?: string;
     platform?: string;
     savedAddr?: string | null;
-  }) => Promise<void> | void;
+    transferOnly?: boolean;
+  }) => Promise<{ ok?: boolean; hostId?: string; targetId?: string } | void> | void;
   onOpenDeviceSession?: (req: {
     hostId: string;
     targetId: string;
@@ -752,7 +753,10 @@ function PluginIframeSandboxInner({
   );
   const inventoryFingerprint = useMemo(() => {
     const hSig = (hostContext?.hosts ?? [])
-      .map((h) => `${h.host_id}:${h.connected ? 1 : 0}:${h.transport_kind}:${Math.round(h.rtt_ms ?? 0)}:${(h.targets ?? []).map((t) => `${t.id}=${t.status}:${t.battery_percent ?? ""}`).join(",")}`)
+      .map(
+        (h) =>
+          `${h.host_id}:${h.connected ? 1 : 0}:${h.host_name ?? ""}:${h.host_platform ?? ""}:${h.transport_kind}:${(h.targets ?? []).map((t) => `${t.id}=${t.status}:${t.battery_percent ?? ""}`).join(",")}`
+      )
       .join("|");
     const cSig = (hostContext?.cloudNodes ?? [])
       .map((n) => `${n.device_id}:${n.online ? 1 : 0}:${n.display_name}:${n.requires_pin ? 1 : 0}`)
@@ -2086,9 +2090,12 @@ function PluginIframeSandboxInner({
         }
 
         if (method === "devices.connect") {
-          if (!permSet.has("device.list:read") || !permSet.has("ui.workspace")) {
+          const allowConnect =
+            permSet.has("device.list:read") &&
+            (permSet.has("ui.workspace") || hasAnyFsScope(permSet));
+          if (!allowConnect) {
             reply(msg.id, {
-              error: { code: -32001, message: "missing device.list:read or ui.workspace permission" },
+              error: { code: -32001, message: "missing device.list:read or ui.workspace/fs.scoped permission" },
             });
             return;
           }
@@ -2108,9 +2115,17 @@ function PluginIframeSandboxInner({
               label: typeof params.label === "string" ? params.label.slice(0, 120) : undefined,
               platform: typeof params.platform === "string" ? params.platform.slice(0, 32) : undefined,
               savedAddr: typeof params.savedAddr === "string" ? params.savedAddr.slice(0, 256) : null,
+              transferOnly: Boolean(params.transferOnly),
             })
           )
-            .then(() => reply(msg.id, { result: { ok: true } }))
+            .then((res) =>
+              reply(msg.id, {
+                result:
+                  res && typeof res === "object"
+                    ? { ok: true, ...res }
+                    : { ok: true },
+              })
+            )
             .catch((err: unknown) =>
               reply(msg.id, { error: { code: -32005, message: String(err) } })
             );
@@ -2724,83 +2739,6 @@ function PluginIframeSandboxInner({
               .then((ok) => reply(msg.id, { result: { ok } }))
               .catch((err: unknown) => reply(msg.id, { error: { code: -32005, message: String(err) } }));
             return;
-          }
-          if (pluginId === "kuku.hotkeys") {
-            if (method === "hostControl.getBossKey") {
-              void remoteApi
-                .getBossKeyStatus()
-                .then((st) =>
-                  reply(msg.id, {
-                    result: {
-                      supported: true,
-                      platform: ctx?.platform ?? "desktop",
-                      ...st,
-                    },
-                  })
-                )
-                .catch(() =>
-                  reply(msg.id, {
-                    result: {
-                      supported: false,
-                      platform: ctx?.platform ?? "desktop",
-                      enabled: false,
-                      shortcut: "Ctrl+Alt+B",
-                      registered: false,
-                      hidden: false,
-                      muteAudio: true,
-                      hideTray: false,
-                      errorCode: null,
-                      backend: "web",
-                    },
-                  })
-                );
-              return;
-            }
-            if (method === "hostControl.setBossKeyRecording") {
-              void remoteApi
-                .setBossKeyRecording(Boolean(params.recording))
-                .then(() => reply(msg.id, { result: { ok: true } }))
-                .catch(() => reply(msg.id, { result: { ok: false } }));
-              return;
-            }
-            if (method === "hostControl.triggerBossKey") {
-              void remoteApi
-                .triggerBossKey()
-                .then((ok) => reply(msg.id, { result: { ok } }))
-                .catch((err: unknown) =>
-                  reply(msg.id, { error: { code: -32005, message: String(err) } })
-                );
-              return;
-            }
-            if (method === "hostControl.setBossKey") {
-              void (async () => {
-                await remoteApi.syncUiPreferences({
-                  ...(typeof params.enabled === "boolean"
-                    ? { bossKeyEnabled: params.enabled }
-                    : {}),
-                  ...(typeof params.shortcut === "string" && params.shortcut.trim()
-                    ? { bossKeyShortcut: params.shortcut.trim().slice(0, 64) }
-                    : {}),
-                  ...(typeof params.muteAudio === "boolean"
-                    ? { bossKeyMuteAudio: params.muteAudio }
-                    : {}),
-                  ...(typeof params.hideTray === "boolean"
-                    ? { bossKeyHideTray: params.hideTray }
-                    : {}),
-                });
-                const st = await remoteApi.getBossKeyStatus();
-                return {
-                  supported: true,
-                  platform: ctx?.platform ?? "desktop",
-                  ...st,
-                };
-              })()
-                .then((res) => reply(msg.id, { result: res }))
-                .catch((err: unknown) =>
-                  reply(msg.id, { error: { code: -32005, message: String(err) } })
-                );
-              return;
-            }
           }
           if (pluginId === "kuku.mcp-gateway") {
             const readMcpSnapshot = async () => {

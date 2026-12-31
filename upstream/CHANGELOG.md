@@ -2,6 +2,328 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [v0.1.9.061] - 2026-12-31
+
+> **Fix iOS 16.4 rAF freeze, Haswell QSV/LAN signal & speedtest, Ubuntu deb hang (#135), Android zombie VD (#136) & merge PR #134** · 修复 iOS 16.4 渲染挂起、Haswell QSV/局域网信号测速、Ubuntu deb 升级卡死（#135）、Android 僵尸屏（#136）并合入 PR #134
+
+### 🐛 Bug Fixes
+- **`ios-haswell-android-linux`**: 1) Fix iOS 16.4 rAF/2D canvas stall (fb_7b04c0e6) via foreground >=50ms rAF escape, 64ms legacy iOS watchdog, and zero-reflow GPU compositor nudge; 2) Fix Haswell HD 4600 macroblocks & LAN UX (fb_df9c2f06): deprioritize Gen 7/7.5 Intel QSV below Microsoft H264 MFT in Auto mode, cap legacy Intel at <=60fps, extend clarity floor to 1366x768, decouple RTT color & healthy <40ms LAN signal bars, and add structured endpoint speedtest errors + live RTT fallback; 3) Merge PR #134 (@yixing233) forwarding Android external mouse wheel events to remote desktop; 4) Fix Ubuntu 24 .deb upgrade hang (#135) via non-blocking timed postinst systemctl, TimeoutStopSec=10 + 2s runtime shutdown, and synced --reinstall --allow-downgrades noninteractive install.sh; 5) Fix Android 13/MIUI 14 zombie VirtualDisplay (#136) with 3.5s RGBA 0-frame watchdog, 1x API<=33 VirtualDisplay recreate, automatic reauth notification, and localized controller disconnect toast.
+
+### 📋 中文更新说明
+- **[修复 · `ios-haswell-android-linux`]** 1) iOS 16.4 渲染唤醒（fb_7b04c0e6）：前台 scheduleDrawLatest 新增 >=50ms rAF 卡死逃生直绘与 iOS < 17 64ms 单帧看门狗，2D Canvas 提升 GPU 层并在 drawImage 后触发零回流合成 nudge，彻底消除需双指缩放才刷帧与速率归零；2) Haswell QSV 与局域网体验（fb_df9c2f06）：Auto 模式下 Gen 7/7.5 老 Intel 核显（HD 2500/4000..5200）默认退让 Microsoft H264 MFT 彻底根治首行以下 QP=51 巨型宏块（保留手动强选 QSV），老 Intel 封顶 <=60fps，清晰度底线覆盖 1366x768，修复 3ms 局域网误显红字/1 红格及测速细分超时/拒绝并回显活跃 RTT；3) 合入社区 PR #134（@yixing233）：支持 Android 外接鼠标滚轮事件精准转发至远端桌面；4) Ubuntu 24 .deb 升级卡死（#135）：postinst 改非阻塞超时 systemctl --no-block </dev/null，linux_service.rs 加 TimeoutStopSec=10 与 2s 停机超时，双份 install.sh 补 --reinstall --allow-downgrades 与非交互参数并修正 ku-ku-remote 包名；5) Android 13/MIUI 14 僵尸屏（#136）：KukuMediaProjectionService 补齐 RGBA 0 帧看门狗与 API <= 33 单次安全重建 VirtualDisplay，确认录屏被抢占后即时发重授权通知并在主控端弹窗提示。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@yixing233](https://github.com/yixing233)** ([#134](https://github.com/kukuvm/kuku-remote/pull/134)): Fix Android external mouse wheel forwarding to remote desktop · 修复 Android 外接鼠标滚轮事件向远端桌面转发
+
+## [v0.1.9.060] - 2026-12-30
+
+> **Unlock Direct LAN H.264 clarity bitrate, fix Haswell Intel QSV macroblocks & Windows OTA boot-guard race** · 解锁直连局域网与低延迟 H.264 清晰度码率，根治老 Intel QSV 宏块涂抹与 Windows OTA 启动守卫误杀
+
+### 🐛 Bug Fixes
+- **`win-qsv-lan-qos-ota`**: 1) Fix Direct LAN cold-start, Wi-Fi (srtt<=15ms), and clean TCP sessions being throttled to 4.88 Mbps by is_abundant_network, and upgrade low-RTT direct/overlay H.264 clarity floor with FPS scaling (1080p >= 5.0 Mbps @ 30fps / >= 6.5 Mbps @ 60fps) while preserving OfficialRelay/data_saver caps; 2) Fix Haswell Intel HD 4600 QSV mid-frame macroblock smearing & static-refinement freeze via crisp desktop-text init bounds (Quality>=82, MinQP<=15, MaxQP<=30), 1.8x peak / 250ms VBV headroom, honoring <=35fps OutputType, and safe bitrate-only static refinement (zero MEError); 3) Fix Windows OTA 15s Boot Guardian kill race & false abnormal_exit(exit_code=1) reports on slow elevated WebView2 laptops by spawning the 6s health confirm before synchronous window build, widening Windows grace to 30s, and clearing active_<pid>.json before guard termination.
+
+### 📋 中文更新说明
+- **[修复 · `win-qsv-lan-qos-ota`]** 1) 修复直连局域网在冷启动未探测、Wi-Fi（srtt<=15ms）与干净 TCP 下被 is_abundant_network 误限速至 4.88 Mbps 的问题，并按帧率提升低延迟直连/虚拟组网 H.264 清晰度底线（1080p 30fps >= 5.0 Mbps / 60fps >= 6.5 Mbps），同时保持官方中继与省流模式窄带保护不变；2) 根治 Haswell Intel HD 4600 QSV 编码白底 PDF 出现帧内巨型 16x16 宏块且停滚不回锐的问题：初始化锁定文字高清晰度下界（Quality>=82, MinQP<=15, MaxQP<=30）、峰均比扩至 1.8x 与 250ms VBV 缓冲、<=35fps 时遵循原生帧率不再强锁 60fps，并改为纯码率静态精修冲刺（零 MEError）；3) 修复 Windows 老本 OTA 升级后因提权 WebView2 冷启超 15s 被启动守卫误杀并上报假 abnormal_exit(exit_code=1) 的竞态：提前启动 6s 核心健康确认、Windows 守卫宽限扩至 30s 并在超时强杀前清理 active_<pid>.json。
+
+## [v0.1.9.059] - 2026-12-30
+
+> **Fix Linux GNOME Wayland smart clipboard wl-paste focus/blur loop and Dock ghost icons (#133) & Fix iOS 16.4 WebCodecs freeze, Windows H.264 bitstream stability & UDP demotion sync** · 根治 Linux GNOME Wayland 智能剪贴板 wl-paste 抢焦点死循环与 Dock 刷屏（#133）、根治 iOS 16.4 点击卡死与 Windows H.264 码流/UDP 降级同步问题
+
+### 🐛 Bug Fixes
+- **`linux-wayland`**: 1) Switched Linux Tauri clipboard read/write to in-process non-blocking GTK3 async APIs (request_contents/request_text/set_text), eliminating wl-paste/wl-copy temporary xdg_toplevel windows, focus theft, and GNOME Dock ghost icons on Wayland; 2) Guarded frontend Smart Clipboard against Linux blur reads for non-Linux targets and added in-flight I/O tracking with 1200ms/1500ms focus/blur oscillation cooldowns; 3) Serialized Lite/headless wl-paste/wl-copy behind a global mutex with a 600ms TTL read cache.
+- **`ios-decoder-win-h264-udp`**: 1) Restore optimizeForLatency=true on iOS < 17 WebCodecs, block/auto-heal prefer-software and descriptionless Annex-B fallback, normalize HRD bitrates in structural SPS comparison, reset wedged decoders before feeding keyframes when decodeQueueSize >= 6, enforce strict NAL 5 IDR keyframe gating, and persist WKWebView WebContent process terminations into kuku-diag.log; 2) Pin Windows NVENC H.264 level monotonically to prevent 0x33/0x2a/0x28 churn, force IDR + SPS/PPS on FPS reconfigure, and require genuine NAL 5 IDR for is_keyframe on both NVENC and Media Foundation; 3) Align Host/Client Strike-1 UDP demotion cooldown to 30s with mandatory reset_rx_confirmed_on_demote() across all host demotion paths and add client transport-level OP_VIDEO_ACK fallback during transient >=1200ms decoder stalls.
+
+### 📋 中文更新说明
+- **[修复 · `linux-wayland`]** 1) Linux Tauri 桌面端改用进程内原生 GTK3 非阻塞异步剪贴板 API（request_contents/request_text/set_text），Wayland 会话下不再拉起 wl-paste/wl-copy 临时窗口抢占焦点或刷出 Dock 幽灵图标；2) 前端智能剪贴板在 Linux 桌面连接非 Linux 主机时不再于 blur 阶段读本地剪贴板，并为剪贴板 I/O 增加在途互斥与 1200ms/1500ms 焦点冷却防自激；3) Lite/无头后端为 wl-paste/wl-copy 增加全局串行锁与 600ms TTL 读缓存。
+- **[修复 · `ios-decoder-win-h264-udp`]** 1) iOS < 17 WebCodecs 解码器恢复 optimizeForLatency=true，自动纠偏并禁用 1080p 软解与无 avcC 的 Annex-B 回退，修复动态 HRD 码率误重建与关键帧绕过队深上限问题，严格仅凭 NAL 5 (IDR) 标记关键帧，并将 WKWebView WebContent 崩溃重载接入诊断日志；2) Windows NVENC 单调锁定 H.264 level 消除 0x33/0x2a/0x28 跳变、FPS 重配强插 FORCE_IDR + SPS/PPS，NVENC 与 Media Foundation 统一仅以真实 NAL 5 标记关键帧；3) 主客 UDP 自降级冷却统一为 30s 且主机 7 处降级路径必调 reset_rx_confirmed_on_demote()，客户端新增前端解码暂歇 >=1200ms 时的传输层 OP_VIDEO_ACK 兜底避免误杀局域网 UDP。
+
+## [v0.1.9.058] - 2026-12-30
+
+> **Fix dual-stack P2P prflx/socket contention, smooth silent upgrade & in-band migration, and widen macOS cold-start guard & Merge PR #130, fix relay disconnects & E2EE TCP RTT, fix iOS 16/Intel QSV/Win11 VDD/Linux tray & add view-only cursor display** · 修复双栈 P2P 打洞互扰与并发抢包、优化静默升级/带内迁移与 macOS 首帧冷启动、合入 PR #130、根治中继断连与双跳 RTT、修复 iOS 16/老核显 QSV/Win11 虚拟屏/Linux 托盘并新增仅观看光标显示
+
+### 🐛 Bug Fixes
+- **`p2p`**: 1) Split IPv4/IPv6 prflx latches so IPv6 prflx arrival never aborts IPv4 punching or birthday probes; 2) Enforced exclusive RAII socket leasing in VerifiedUdpPathStore to eliminate concurrent recv_from SYN_ACK stealing across sibling probes; 3) Replaced 300ms silent-upgrade PLI bursts with RTT-aware pacing, capped initial WAN cloned FPS <=60, parallelized in-band migration dialing with diagnostics and per-leg stat resets, and synced host slow-start caps before post-switch IDR; 4) Moved background saved-endpoint TCP liveness probes off physical TUN bypass with exponential failure backoff and widened headless macOS cold-start UDP blackhole guard to ~6s.
+- **`multi-platform`**: 1) Merged @taogl88 PR #130 (self-hosted presence, Android reconnect auto-unlock & Windows worker DACL verification); 2) Fixed 2-3m relay disconnects (10s/10s keepalive in official & open-source kuku-relay) and added E2EE KeepalivePing/Pong for true end-to-end relay TCP RTT with relaxed 18s/22s cross-border heartbeat timeouts; 3) Fixed iOS 16.4.1 false static-screen UDP drought/ping-pong, faster Annex-B fallback & Dynamic Island left safe-area occlusion; 4) Fixed legacy Intel HD 4600 QSV MEError/blur regression, Win11 MttVDD 26.12.3 XML/ACL + auto-fallback to bundled 24.12.24, and Linux taskbar-minimize keep-alive when tray host is absent; 5) Enabled embedded remote cursor in View-Only mode with multi-session OR aggregation.
+
+### 📋 中文更新说明
+- **[修复 · `p2p`]** 1) 拆分 IPv4/IPv6 独立 prflx 锁存槽位，彻底解决双栈环境下 IPv6 到达提前打断 IPv4 打洞与生日探测的问题；2) 为 VerifiedUdpPathStore 引入独占租约，杜绝多候选共享同一 UDP Socket 并发 recv_from 互抢 SYN_ACK；3) 静默升级首帧等待改为 RTT 感知节流且 WAN 升级前限幅 <=60fps，带内迁移改并发竞速、补充诊断日志、清零旧链统计并在被控端切链慢启动后立即同步编码器；4) 后台书签 TCP 探活改走系统默认路由并增加失败指数退避，同时将无头 macOS 虚拟屏冷启动首帧黑洞窗口放宽至约 6s。
+- **[修复 · `multi-platform`]** 1) 合入 @taogl88 PR #130（自建节点在线态、Android 切网重连自动解锁与 Windows worker 权限校验）；2) 修复中继 2–3 分钟断连（官方与开源自建中继 pump_one_way 保活改 10s/10s）与中继 TCP 端到端双跳 RTT（E2EE KeepalivePing/Pong，跨国中继超时放宽至 18s/22s）；3) 修复 iOS 16.4.1 静屏误降级与 UDP-TCP 乒乓、提前切 Annex-B 并彻底修复左侧灵动岛安全区遮挡；4) 修复老旧 Intel HD 4600 QSV MEError 与起播模糊卡顿、Win11 MttVDD 26.12.3 零输出自动回退 24.12.24 及 LOCAL SERVICE 权限、Linux 无托盘环境关闭主窗口改最小化保活；5) 仅观看模式自动开启远端鼠标内嵌（多控会话 OR 聚合防误关）。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@taogl88](https://github.com/taogl88)** (`PR #130`): Restore self-hosted peer presence and Windows auto-unlock on Android reconnect · 自建节点在线态查询与 Android 切网重连 Windows 自动解锁恢复
+
+## [v0.1.9.057] - 2026-12-30
+
+> **Fix Windows NVENC connect crash (0xC0000005) and iOS tao AppState panic** · 根治 Windows NVENC 连接闪退与 iOS tao 状态机崩溃
+
+### 🐛 Bug Fixes
+- **`crash-resilience`**: Added isolated out-of-process Windows NVENC probe (--probe-nvenc) and driver-fingerprint persistent crash circuit breaker (auto-fallback to MFT/CPU with zero host crashes and auto-recovery on driver update), fixed shared D3D11 synchronization, TDR pre-checks, Frame-0 reconfigure and dynamic resize state machine; blocked iOS ExitRequested/exit calls to work around upstream tao AppState bug, eliminated synchronous UIKit/PiP/biometric re-entrancy, and preserved the first panic record in crash guard.
+
+### 📋 中文更新说明
+- **[修复 · `crash-resilience`]** Windows 端新增子进程 NVENC 隔离预检（--probe-nvenc）与基于驱动 DLL 指纹的持久化熔断器（故障驱动零主进程闪退自动降级 MFT/CPU，升级驱动后自动恢复），并修复 D3D11 共享上下文并发锁、TDR 前置检查、第 0 帧误重配及动态分辨率重建；iOS 端拦截 RunEvent::ExitRequested 与退出调用避开上游 tao 状态机缺陷，清除安全区/布局/PiP/生物识别同步重入并在崩溃守卫中保留首个 panic 现场。
+
+## [v0.1.9.056] - 2026-12-30
+
+> **Support headless file transfer & plugin silent sync without desktop session (PR #129), and fix iOS 16.4 H.264 Decoder failure & mobile UI regressions (#127)** · 支持免连桌面直接传文件与插件静默直连同步（PR #129）、修复 iOS 16.4 H.264 解码崩溃与横竖屏 UI 异常（#127）
+
+### 🐛 Bug Fixes
+- **`ios`**: Fix iOS 16.4.1 real-device regressions (#127): (1) preserve native encoder SPS on iOS < 17 and add a 60s sliding-window VideoDecoder error escalation (raw SPS -> Annex-B) to eliminate repeated mid-session H.264 Decoder failure loops; (2) hook viewSafeAreaInsetsDidChange, viewWillTransitionToSize, and orientation notifications in ios_bridge.m plus landscape left-edge safe offset to clear Dynamic Island; (3) restore Light Theme background on .kr-kuku-sheet, strip inline blur on the signal popup, and lock landscape right-rail button SVG size against click shrinking.
+
+### ✨ Improvements & Architecture
+- **`transfer`**: Merge PR #129 (thanks @CyrilPeng): decouple file transfer from remote desktop sessions, merging connected/cloud/LAN/recent devices with direct IP/peer-code headless file connect and preserving KRP connections when closing desktop while file browsing or active/queued transfers exist; also fix start_native_file_drag async Future stack size (1912B->16B).
+- **`plugins`**: Enable headless plugin file transfer without opening remote desktop: PluginIframeSandbox devices.connect now supports transferOnly silent KRP sessions (zero desktop/video stream), and official kuku.folder-mapping 1.1.1 lists online/LAN/saved devices and auto-connects silently for preview & sync.
+
+### 📋 中文更新说明
+- **[优化 · `transfer`]** 合入 PR #129（感谢 @CyrilPeng）：将文件传输与远程桌面会话彻底解耦，文件页合并已连接/云端/局域网/最近连接设备并支持直输 IP 或设备码发起纯文件会话，关闭远程桌面窗口时若仍在浏览文件或存在排队/传输中/重连任务将自动保留连接不中断；同步修复 start_native_file_drag 异步命令 Future 栈大小（1912B→16B）。
+- **[优化 · `plugins`]** 打通插件无桌面文件传输能力：沙箱 devices.connect 支持 transferOnly 静默纯传输建连（零桌面窗口、零视频流），官方「文件夹映射与同步」插件升级至 1.1.1 支持直接选择在线/局域网/已保存未连接设备一键静默建连预览与同步。
+- **[修复 · `ios`]** 基于实机日志与截图修复 iOS 16.4.1（#127）：① 针对 iOS < 17 默认保留编码器原生 SPS 不改写 VUI，并为 H.264 VideoDecoder 增加 60 秒滑动窗错误升级（反复 Decoder failure 自动切原生 SPS / Annex-B），解决局域网低帧率卡顿与反复解码崩溃；② ios_bridge.m 监听物理旋转与安全区变更钩子并在横屏小高断点补齐左边缘安全边距，彻底解决灵动岛遮挡；③ 修复浅色主题下控制抽屉底色误变黑、移除连接信息弹层内联模糊并锁定横屏右侧按钮图标尺寸防止点击缩小。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@CyrilPeng](https://github.com/CyrilPeng)** ([#129](https://github.com/kukuvm/kuku-remote/pull/129)): Decouple file transfer from remote desktop sessions, enabling direct file transfer without desktop connection and preserving active transfers on desktop close · 解耦文件传输与远程桌面会话管理，支持直接发起文件传输并在关闭远程桌面时保留传输任务
+
+## [v0.1.9.055] - 2026-12-29
+
+> **Merge Windows Default-desktop LockApp curtain probe (PR #128) and fix iOS 16 WebKit GPUProcess blur stall & white-screen crash (#127)** · 合入 Windows 锁屏 Default 桌面 LockApp 退幕探测（PR #128）并深度修复 iOS 16 WebKit GPUProcess 毛玻璃蒙版卡顿与白屏（#127）
+
+### 🐛 Bug Fixes
+- **`windows`**: Merge PR #128 (thanks @taogl88, Fixes #111): handle system LockApp.exe on the Default desktop during locked Windows sessions via a credential-free probe with 18s coalescing (still requiring a fresh Winlogon LogonUI verification before submission); also fix German 'neues ' password-change label exclusion and Windows path normalization in i18n:check.
+- **`ios`**: Fix iOS 16.4.x (#127) LAN frame-rate drop, network-info sheet blur bleed, and 'Idle Zero-Data' white-screen Jetsam crash: detect iOS < 17 natively and via UA to switch live-stage overlays and sheets to crisp opaque dark surfaces without real-time backdrop-filter (keeping frosted glass on iOS 17+), cap iOS < 17 2D Canvas backing to 2560x1440, and raise iOS/iPadOS WebCodecs in-flight decode depth from 2 to 4.
+
+### 📋 中文更新说明
+- **[修复 · `windows`]** 合入 PR #128（感谢 @taogl88，Fixes #111）：修复部分 Windows 主机锁屏时钟位于 Default 桌面由系统 LockApp.exe 持有时自动解锁探针被提前拒绝的问题，仅在锁屏无密码探针下安全退幕并做 18 秒防抖（仍须由 Winlogon 焦点密码框校验授权）；同步修复德语密码修改排除词（neues ）单测及 Windows 下 i18n 校验路径反斜杠兼容。
+- **[修复 · `ios`]** 深度修复 iOS 16.4.x（#127）局域网控制掉帧、网络信息抽屉液态蒙版溢出与「静止免流」后白屏退首页问题：针对 iOS < 17 注入原生+UA 双重降级标记，在实时画面舞台悬浮条与底部抽屉切换高不透明深底禁用实时 backdrop-filter 模糊（iOS 17+ 保持毛玻璃）、将 iOS < 17 2D 画布上限收敛至 2560×1440 防 GPUProcess 显存溢出，并将 iOS/iPadOS WebCodecs 并发解码深度由 2 提升至 4 消除 XPC 往返掉帧。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@taogl88](https://github.com/taogl88)** ([#128](https://github.com/kukuvm/kuku-remote/pull/128)): Handle LockApp on the Default desktop before probing Winlogon for Windows lockscreen unlock (#111) · 修复 Windows 锁屏时钟位于 Default 桌面时 LockApp 退幕探测（#111）
+
+## [v0.1.9.054] - 2026-12-29
+
+> **Add clickable 64px collapsed Vega icon rail, full-height mobile swipe quick-jump tray, adaptive odd/even bottom bar & page transitions, Tune WAN P2P RTX cache & RTT-aware PLI pacing, fix Android passive screen wake, legacy WebView feedback modal & topbar HUD toggle, Fix birthday-punched NAT UDP RTX/probe reply socket mismatch and frame_ws WAN PLI storms & 2 More Updates** · 优化桌面 64px 可点击收缩图标轨、移动端内嵌满高左滑快跳、奇偶自适应底栏与页面转场动效、优化广域网 P2P NACK 重传与 PLI 节流、修复 Android 被控锁屏后反复亮屏及旧版 WebView 反馈弹窗与顶栏指标开关、修复 5G 对称 NAT 生日打洞下 UDP RTX/探针回包走错端口与 frame_ws 广域网 PLI 风暴等 5 项更新
+
+### 🐛 Bug Fixes
+- **`remote-ui`**: Fix KuKuVM virtual devices rendering the blue-lightning KuKu Remote logo by restoring the official green-chevron-dot KukuVmLogo across collapsed/expanded rails, flyouts, Bento device illustration, mobile cards, and stage boot card
+- **`kuku-remote`**: 1) WAN P2P: expand host UDP RTX cache to 64 frames / 1200ms with dedicated large-IDR pinning (>=48 frags) and scale client PLI / in-flight NACK wait by measured RTT to eliminate WAN PLI storms; 2) Android agent: stop waking sleeping screens on passive IDR/sync-frame requests and immediately release session screen wakelocks on ACTION_SCREEN_OFF; 3) UI & compat: add vh fallbacks before dvh on feedback and core modals for legacy Android WebViews, make desktop topbar HUD toggle control both FPS and speed, and lock metric widths with tabular-nums to prevent floating bar jitter.
+- **`kuku-remote`**: 1) Route HostUdpMux UDP_PKT_VIDEO_RTX and UDP_PKT_PROBE_ACK replies through birthday_peer_sockets first so symmetric-NAT birthday-punched sessions receive retransmits on the punched pinhole port, and raise large-frame NACK retry limit to 3; 2) Make frame_ws and LatestRemoteFrameStore gap grace & PLI throttling RTT-aware on WAN, attach UDP_LOSS_HINT on live UDP gap PLIs, and keep WAN FEC active on fec_recovered ACKs.
+- **`kuku-remote`**: 1) Idle self-hosted relay fix: poll ws.recv() with 25s Ping keepalive on waiting host slots in kuku-relay to evict closed hosts immediately instead of 55s CLOSE_WAIT; exempt unpaired standby relay sockets from 35s host silence self-close (105s); skip 12.5s LAN fallback under force_relay_only and fast-retry immediate pre-E2EE EOF against unpatched relays; 2) Linux niri DRM capture (PR #126, thanks @YozoraTempest): fix single-output and multi-monitor mosaic absolute pointer mapping; 3) iOS 16 (#127): inject UIWindow safeAreaInsets into --kuku-safe-* on rotate to clear Dynamic Island, deduplicate & coalesce (150ms) display-setting RPCs, remove nested sheet backdrop-filter blur, and handle WKWebView WebContent process termination gracefully.
+
+### ✨ Improvements & Architecture
+- **`remote-ui`**: Keep a clickable 64px Vega icon rail when collapsed on desktop (Cmd/Ctrl+B shortcut & tooltip badge, vertical sliding pill, instant right tooltips, Top 4 favorite-starred device quick-switch stack & zero-reflow search flyout); rebuild mobile SwipeableDeviceRow into a full-height recessed WCAG-AA+ 3-tile tray (1-tap contextual File Transfer jump, Manage, Disconnect/Delete with offline disabled state); add 1.75px multi-part animated icons, sliding mobile tab capsule with odd/even adaptive Remote Assist button styling, directional tab slides, zero-remount single-root two-layer parallax Push/Pop in Me settings, and smooth height-interpolated sheet submenus
+- **`kuku-remote`**: 1) Use record_initial_relay_fallback_backoff (1.5s/2.2s) across all initial relay fallback paths and tighten frontend silent-upgrade schedule to [3s,6s,15s,45s,120s] so initial 3s P2P upgrade probes are never skipped; 2) Bound WanP2pDirect cold-start to <=4 frames / <=512 KiB / <=30fps for first 4 ACKs with gentler 1.35x/400ms ramp paused on UDP loss or FEC recovery.
+
+### 📋 中文更新说明
+- **[优化 · `remote-ui`]** 桌面端侧栏收起改为保留 64px 可点击 Vega 图标导航轨（支持 Cmd/Ctrl+B 快捷键与提示、纵向滑动胶囊、右侧即时提示、Top 4 常用设备星标快切与零重排全部设备检索浮层）；重构移动端设备卡片为 100% 满高内嵌三联快捷左滑槽（高对比度传文件一键带上下文跨页直达、管理、断开/删除及离线禁用态）；补齐 1.75px 多部件几何图标微动效、底部导航栏滑动胶囊与奇偶栏数自适应（四栏/偶数栏远程协助自动对齐同级图标样式，奇数居中栏保留突出按钮）、页面方向感知左右滑移、「我的」一二级稳定单根零重挂双层视差 Push/Pop 及底部抽屉子菜单推拉与高度平滑插值
+- **[修复 · `remote-ui`]** 修复虚拟设备（KuKuVM）误用 KuKu 远程蓝色闪电图标的问题，统一替换为官方 KuKuVM 绿色尖括号圆点品牌图标（覆盖 64px 收缩轨、侧边栏、设备检索浮层、工作台插画徽章、移动端卡片与启动舞台）
+- **[修复 · `kuku-remote`]** 1) 广域网 P2P：主控端 UDP RTX 缓存扩容至 64 帧 / 1200ms 并固定保留最近大关键帧（>=48 分片），被控/主控双端按实测 RTT 动态调整 PLI 间隔与在途 NACK 等待窗口，避免 5G/跨网丢包下反复触发整帧重传风暴；2) Android 被控端：移除被动关键帧/同步帧请求中的自动亮屏并在收到 ACTION_SCREEN_OFF 时立即释放屏幕唤醒锁，解决锁屏后反复自动亮屏；3) 界面与兼容性：为反馈/登录/节点等弹窗补齐 vh 回退以修复旧版 Android WebView（如小米 8）界面错位，修复桌面端顶栏 FPS 开关同时控制帧率与网速并采用等宽固定槽位消除悬浮栏抖动。
+- **[修复 · `kuku-remote`]** 1) 修复 HostUdpMux 回复 UDP_PKT_VIDEO_RTX 与 UDP_PKT_PROBE_ACK 漏查 birthday_peer_sockets 导致对称 NAT 生日打洞会话 NACK 重传被运营商 NAT 丢弃的问题，并将大帧 NACK 重试上限提升至 3 次；2) 为 frame_ws 与 LatestRemoteFrameStore 补齐基于实测 RTT 的广域网重组等待窗口与 PLI 节流，并在 UDP 缺帧触发 PLI 时携带 UDP_LOSS_HINT 联动 QoS 降码率与保活 FEC。
+- **[优化 · `kuku-remote`]** 1) 修复首次中继降级路径误用 8s 失败退避导致前端 3s 首轮 P2P 静默升级探针被拒并白等 14s 的问题，统一使用 1.5s/2.2s 宽限并收紧前端退避节奏；2) 为 WanP2pDirect 冷启动首 4 ACK 增加 <=4 帧 / <=512 KiB / <=30fps 渐进爬坡及丢包/FEC 恢复阻断慢启动冲高，消除切入 P2P 后前 30s 抖动。
+- **[修复 · `kuku-remote`]** 1) 自建中继空闲首连修复：kuku-relay 新增 host 等待队列实时 ws.recv() 剔除断连与 25s Ping 保活，消除死连接滞留 CLOSE_WAIT 55s 堵队；被控端未配对中继待命通道超时放宽至 105s 不再每 35s 自断；主控端 force_relay_only 下跳过 12.5s 局域网回退并对旧版中继 pre-E2EE EOF 自动秒级重拨；2) Linux niri 宿主（PR #126，感谢 @YozoraTempest）：修复启用 DRM 采集时单屏与多屏拼接画面的绝对指针坐标映射；3) iOS 16 专项修复（#127）：横竖屏切换主动向 WebView 注入安全区变量避免灵动岛遮挡边缘工具栏，画质/帧率切换去重并 150ms 合并防抖、移除抽屉内层嵌套模糊防 GPU 进程卡死，并补充 WKWebView WebContent 异常终止后的优雅恢复。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@YozoraTempest](https://github.com/YozoraTempest)** ([#126](https://github.com/kukuvm/kuku-remote/pull/126)): Fix single-output and multi-monitor mosaic absolute pointer mapping under Linux niri DRM capture · 修复 Linux niri 宿主启用 DRM 采集时单屏与多屏拼接画面的绝对指针坐标映射
+
+## [v0.1.9.053] - 2026-12-29
+
+> **Fix public 5G WAN UDP P2P 52x IDR congestion death spiral, 220ms large-IDR eviction, leg-switch slow-start & high-RTT relay stall, Add behavioral regression suites for PIV crypto/APDU, App SSO PKCE, Safe MCP loopback gates, relay dual-signature rollback & untrusted parsers & Optimize single-subscriber window-drag encode pacing, Windows lockscreen auto-unlock races & port-mapping/screen-wall/Android touch fixes** · 修复公网 5G UDP P2P 52×IDR 拥塞死循环、大 IDR 220ms 误杀、切路慢启动与高 RTT 中继卡顿、补齐 PIV 密钥/APDU、App SSO PKCE、Safe MCP 环回门禁、中继双签回滚与不可信解析行为回归测试与优化单订阅者拖拽窗口编码排空、Windows 锁屏自动解锁竞态与端口转发/屏幕墙/Android 触控修复
+
+### 🐛 Bug Fixes
+- **`p2p`**: Fix host pure udp:// WAN P2P missing allow_reliable_udp_demote gate in main select loop that caused 52x fake udp_loss_pli demotions in 21s, blinded QoS loss backoff/FEC via tcp_demoted=true, and flooded unthrottled 2K IDRs (now enforced at compile time via function signature); fix client UdpVideoReassembler 220ms OOO grace evicting in-flight 160-frag 2K IDRs when trailing 1-frag P-frames arrive (scaled to 750–1200ms with matching TLP age); exponentially throttle udp:// drought PLIs (1.2s->2s->3s) and restore migrated UDP loss telemetry; reset per-leg demote state and arm WanP2pDirect slow-start on SwitchLeg; require >=800ms sustained full before 2-KF relay __media abort and back off silent_upgrade after short-lived WAN P2P collapse; add 6 unit/integration/static anti-regression tests and update docs/42 ledger
+- **`core`**: Add 60+ deterministic zero-sleep behavioral regression tests covering software/hardware PIV key wrapping (KKV1 AAD tamper & 8 MiB zlib-bomb rejection, ISO 7816-4 APDU chaining/PIN anti-lockout/corporate slot fallback), App SSO PKCE S256 handshake & concurrent poll deduplication, mobile anti-clone package policy, live loopback Safe MCP view-mode & human-pause structured error enforcement, KRP SessionKicked immediate disconnect & pinned-pubkey MITM rejection, KRP-HTTP relay reorder/20 MiB backpressure/dual-signature 5-gate updater & 2-strike crash rollback, CLI parser guards, and frontend VT/session-prefs sanitization engines
+- **`windows`**: Merge community PR #124 (@taogl88, #111): introduce explicit Rejected/Complete/Waiting desktop unlock status and Curtain/Logon surface detection, defer first-frame unlock until host pair identity resolves, and retry only verified waiting probes within 18s without ever replaying credentials
+- **`android`**: Fix Android-to-Android single tap firing 2+ clicks and press-and-hold rapid-clicking: raise TAP_COALESCE_MS to 110ms and HOLD_STATIONARY_SLICE_MS to 100ms, stop firing synthetic rescue taps from onCancelled, and suppress cancelled holds until pointer UP
+- **`plugins`**: Fix port-mapping plugin (kuku.port-mapping 1.1.1) missing auto_start error and r.id vs rule_id mismatch (with backend serde default + id alias fallback); fix screen-wall plugin (kuku.screen-wall 1.1.1) jumping back to top on auto-refresh by preserving body/folder/dialog scroll positions and search focus
+
+### ✨ Improvements & Architecture
+- **`video`**: Merge community PR #123 (@Azincc): defer new hardware encodes when single-subscriber drag backlog reaches >=2 unconsumed frames within a 150ms window so queued P-frames drain cleanly without 12-frame drag lag; add drag-backpressure and UDP-only feedback unit tests
+
+### 📋 中文更新说明
+- **[修复 · `p2p`]** 修复被控端纯 udp:// 公网 P2P 在主接收循环遗漏 allow_reliable_udp_demote 门禁导致的 21 秒 52 次伪降级狂轰大 IDR、qos.tcp_demoted 误置令丢包降码与 FEC 失明的致命循环（将门禁参数固化入函数签名编译期强制）；修复客户端 UdpVideoReassembler 在 30ms RTT 下被 1 片小 P 帧按 220ms 固定宽限误杀在途 160 片 2K IDR 的问题（扩展大 IDR 的 OOO 存活宽限与 TLP 窗口至 750–1200ms）；为 udp:// 断流 PLI 增加 1.2s→2s→3s 指数退避并补齐带内迁移后 UDP 丢包遥测；带内切路 SwitchLeg 清零降级计数并武装 WanP2pDirect 慢启动；将高 RTT 中继 __media 双关键帧中止阈值加固至需持续满载 >=800ms，并为 45s 内崩盘公网 P2P 计入静默升级退避防止反复重连；同步补充 6 项单元/集成/静态防复发回归测试与 docs/42 台账
+- **[修复 · `core`]** 补充 60+ 项零 sleep 确定性行为回归测试：覆盖软件/硬件 PIV 密钥包裹（KKV1 AAD 防篡改、8 MiB Zlib 炸弹拦截与 ISO 7816-4 APDU 分片/防锁卡/企业槽位回退）、App SSO PKCE S256 握手与并发轮询去重、移动端官方包体防克隆策略、Safe MCP 真实环回会话 view 模式与人工暂停精确错误码拦截、KRP SessionKicked 即时断连与固定公钥防中间人、KRP-HTTP 中继重排/20 MiB 背压/双签自动更新 5 道安全门禁与 2-strike 崩溃回滚、CLI 参数边界以及前端 VT/会话偏好云同步净化引擎
+- **[优化 · `video`]** 合并社区 PR #123（@Azincc）：单订阅者左键拖拽窗口期间在 150ms 活跃窗内当共享编码环未消费积压 >=2 帧时提前暂停新帧编码，让在途 P 帧有序排空并始终采样最新桌面，消除 12 帧积压导致的拖拽滞后；同步补充拖拽背压与纯 UDP 永不触发 TCP 降级单测
+- **[修复 · `windows`]** 合并社区 PR #124（@taogl88，#111）：重构 Windows 锁屏自动解锁三态响应（Rejected/Complete/Waiting）与幕布/登录态检测，等待主机配对身份就绪后再消费解锁探针，仅对已验证 waiting 状态在 18s 窗口内重试且永不重放凭据提交
+- **[修复 · `android`]** 修复 Android 控 Android 时单击触发两次及以上点击、按住不放反复连点问题：将无障碍触控单击合并窗口提升至 110ms、静止长按续片提升至 100ms，禁止 onCancelled 盲目补发 rescueTap 且取消后的按住槽位抑制至抬指释放，杜绝无限循环派发 ACTION_DOWN
+- **[修复 · `plugins`]** 修复端口转发插件（kuku.port-mapping 1.1.1）保存规则缺少 auto_start 字段报错及编辑/启停/删除误读 r.id 问题（后端补齐 serde 默认值与 alias = id 双重兜底）；修复屏幕墙插件（kuku.screen-wall 1.1.1）自动刷新重绘时页面自动置顶问题，完整保留正文/分组栏/弹窗滚动位置与搜索焦点
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@Azincc](https://github.com/Azincc)** ([#123](https://github.com/kukuvm/kuku-remote/pull/123)): Optimize single-subscriber drag encode backlog draining and UDP-only feedback regression test · 优化单订阅者拖拽窗口编码积压排空与纯 UDP 反馈回归测试
+- **[@taogl88](https://github.com/taogl88)** ([#124](https://github.com/kukuvm/kuku-remote/pull/124)): Refine Windows lockscreen auto-unlock tri-state status and pairing race handling (#111) · 完善 Windows 锁屏自动解锁三态响应与配对竞态修复（#111）
+
+## [v0.1.9.052] - 2026-12-28
+
+> **Harden Windows virtual display driver downloader pure-Rust TLS & solidify 111 anti-regression guards & Fix Win10 MttVDD 24.12.24 zero-mode recovery, legacy Intel QSV blur, WinService RDP bridge & auth error frame, add macOS AC-only keep-awake (#122) & real GitHub README contributors** · 加固 Windows 虚拟屏驱动下载纯 Rust TLS 链路并固化 111 项防复发回归门禁、修复 Win10 虚拟屏 24.12.24 零模式恢复、老 Intel QSV 画质模糊、Win 服务 RDP 桥接与错误帧，新增 Mac 仅接电源防休眠 (#122) 及重构真实开源 README 贡献墙
+
+### 🐛 Bug Fixes
+- **`windows`**: Configure preconfigured pure-Rust webpki-roots TLS (tls_backend_preconfigured) on the Windows MttVDD driver archive HTTP downloader to eliminate bare reqwest TLS drift, backed by workspace-wide static invariants and 111 anti-regression test guards
+- **`windows`**: Fix Win10 MttVDD 24.12.24 zombie enum_modes=0 output and skipped recovery: emit clean deduplicated 5-block 24.12.24 XML with default GPU, track usable_mtt_adapters (attached or enum_modes>0) to trigger safe-XML + PnP recovery, log reboot_required, and add regression tests
+- **`windows`**: Fix KuKuRemoteService closing auth-rejected pipe clients without writing a structured error frame (causing os error 233 and breaking UAC fallback), support spawning/preserving --uac-helper in active logged-in RDP sessions when console is inactive, guard pipe self-heal by active session state, and add regression tests
+
+### ✨ Improvements & Architecture
+- **`video`**: Fix legacy Intel QSV (e.g. HD 4600) blur caused by disabled static refinement, MaxQP=42 clamp, and QualityVsSpeed=20/0: unlock static QP/quality convergence without rate-reset pulses, tune QSV quality balance (45–50), preserve Aperture on sRGB fallback, eliminate 1D NV12 double copy, smooth Overlay cold-start pacing to prevent 2.5s UDP stalls, and add regression tests
+- **`macos`**: Add macOS Keep-Awake 'Only when plugged in (AC power)' option (#122): monitor AC power via IOKit (IOPSCopyPowerSourcesInfo) to pause keep-awake & release assertions on battery and auto-resume on AC power with zero IPC ABI break, 10-locale i18n, and unit tests
+
+### 🔧 Build, Signing & Release Pipeline
+- **`oss`**: Refactor all 10 OSS README contributor sections and sync script: remove hardcoded seed points and pixel placeholder PNGs, and render real clickable GitHub avatars from merged OSS PRs & acknowledgements (excluding maintainer accounts and closed-source cloud changes)
+
+### 📋 中文更新说明
+- **[修复 · `windows`]** 为 Windows MttVDD 虚拟屏驱动归档下载 HTTP 客户端补齐纯 Rust webpki-roots TLS 预配置（tls_backend_preconfigured），消除绕过统一 TLS 工厂的隐患，并全仓静态门禁锁死 111 项历史云端缺陷防复发回归测试
+- **[修复 · `windows`]** 修复 Windows 10 降级 MttVDD 24.12.24 后因 XML 含 26.12.3 残留块与重复 60Hz 刷新率导致虚拟输出处于 enum_modes=0 僵尸态及跳过恢复的问题：为 24.12.24 生成纯净无重复 5 块 XML（默认 GPU default），新增 usable_mtt_adapters（已附着或 enum_modes>0）检测触发自动安全 XML + PnP 恢复并记录 reboot_required，同步补齐回归测试
+- **[优化 · `video`]** 修复老款 Intel 核显（HD 4600 等）启用 Quick Sync 硬编后因禁用静态锐化、MaxQP 锁死 42 及 QualityVsSpeed=20/0 导致画面比软编更糊的问题：静态细化允许降 MaxQP 与提升 Quality（不触发重置码率脉冲）、调优 QSV 画质平衡档（45–50）、sRGB 降级保留 Aperture 裁剪属性并消除 1D NV12 整帧二次拷贝；优化 EasyTier/Overlay 冷启动温和慢启动与在途窗口抑爆，缓解 2.5s UDP stall，同步纳入回归测试
+- **[修复 · `windows`]** 修复 KuKuRemoteService 管道鉴权拒接非提权调用时未回写错误帧即断管导致客户端收到 os error 233 无法回退 UAC 的问题；修复服务主循环在 RDP 会话下不拉起并主动杀掉 --uac-helper 导致 RDP 持续 uac_pipe_avail=false 及无效自愈重启的问题，补齐会话态校验与回归测试
+- **[优化 · `macos`]** 新增 Mac 端防止休眠「仅在连接电源时开启」选项（#122）：通过 IOKit（IOPSCopyPowerSourcesInfo）实时监测交流电源状态，拔电自动暂停防休眠并释放合盖/唤醒断言避免耗干电量，插回电源自动恢复，零 IPC ABI 变更并补齐 10 语言文案与单元测试
+- **[构建 · `oss`]** 重构 10 份多语言开源 README 贡献者墙与同步脚本：彻底移除硬编码假种子积分与像素占位图，改从 8 个开源仓真实已合并 PR 与社区致谢生成高清可点击 GitHub 头像墙（排除维护者本人，且不混入闭源云端改动）
+
+## [v0.1.9.051] - 2026-12-28
+
+> **Fix drag coalescing regression, EasyTier/QSV quality & latency, Win10 dual-VDD, Ubuntu Xorg pre-login capture, fit-window/screen-wall/Turnstile & Relay 443 proxy & Merge PR #121 IME fixes, fix Windows lockscreen curtain auto-unlock (#111), Win10 pre-login black screen, UAC pipe OTA self-heal & Android >4K decode downscale** · 修复拖窗合帧回归、EasyTier/QSV画质延迟、Win10双驱动虚拟屏、Ubuntu Xorg登录前出图、适应窗口/电视墙/Turnstile及Relay反代443与合入 PR #121 输入法修复、修复 Win 锁屏推罩自动解锁 (#111)、Win10 登录前黑屏、UAC 管道热更自愈及 Android 超 4K 硬解降分辨率
+
+### 🐛 Bug Fixes
+- **`net`**: Fix v0.1.9.050 FrameScheduler regression that bypassed pointer-drag and wheel coalescing, and prevent legacy host UdpReliableStream video fallback from locking out UDP recovery
+- **`windows`**: Bundle and auto-select signed MttVDD v24.12.24 for Windows 10 (build < 22000) with forced downgrade from 26.12.3 (keeping 26.12.3 on Win11) plus localized guidance; forward custom proxy & disable Tracking Prevention on isolated Windows WebView2 profile; add one-click System Browser SSO fallback on Turnstile stall/error (#118)
+- **`linux`**: Add read-only X11 MIT-SHM capture fallback to Linux pre-login service when NVIDIA Xorg GDM bypasses DRM KMS (0 active CRTCs), switch systemd PrivateTmp to no with upgrade self-healing, and log active VT/Xorg diagnostics
+- **`macos`**: Cherry-pick community fix (@r0n9, PR #119 Commit 1): serialize macOS VideoToolbox bitrate/quality property updates onto _encodeQueue under _vtFlushMutex with no-op deduplication to prevent flush races and Tokio worker stalls
+- **`ui`**: Fix multi-host switching breaking Fit-to-Window via stale streamStats and transient adaptive overwrite (#116); stop paused Screen Wall from refreshing on rtt_ms jitter; add persistent bidirectional Controlling / View-Only toggle in desktop stage top bar
+- **`relay`**: Fix self-hosted kuku-relay appending :17690 when RELAY_PROXY_TLS=true behind 443 reverse proxies (Traefik/Nginx/Caddy), and align docker-compose.yml, docker-start.sh, startup logs, and client deploy wizard
+- **`input`**: Merge community PR #121 (closes #120, thanks @Ryan119911): require fresh logind greeter/lock verification before Linux root helper wake_screen Shift taps; swallow bare Shift & Shift chords on focused Windows remote sessions (preserving Shift boss keys, macOS companion keys, and frontend native modifier state) so bare Shift no longer toggles local IME
+- **`windows`**: Fix Windows lockscreen curtain auto-dismiss short-circuiting on offscreen PasswordBox focus (#111) with 30ms VK_SPACE hold, retry, and frontend follow-up probe; fix Win10 pre-login WinSta0\Winlogon black frames by enabling DWM anchor, DXGI WARP fallback, and GDI CAPTUREBLT for system worker capture; add non-blocking debounced self-heal when KuKuRemoteService named pipe stays unavailable after core_silent OTA restart
+- **`android`**: Fix Android hardware decode stall loop (reopen_same) on >4K Level 6.0 hosts (e.g. 3840x2560): cap mobile streams within Level 5.2 hardware decode bounds and auto-step down host resolution on repeated hardware decode timeouts
+
+### ✨ Improvements & Architecture
+- **`video`**: Fix 1:1 resolutions wider than 16:9 (e.g. 1920x1020) being mis-scaled to 1814x964 over non-LAN/EasyTier; preserve legacy Intel QSV hardware encoding via mod-16 padding + H.264 SPS crop patching; raise low-RTT Overlay QoS clarity floor
+
+### 📋 中文更新说明
+- **[修复 · `net`]** 修复 v0.1.9.050 FrameScheduler 掏空高优输入通道导致按住拖窗/缩放与滚轮合帧失效的延迟回归，并兼容旧版被控端向 UdpReliableStream 回退视频帧时不锁死 UDP 恢复
+- **[优化 · `video`]** 修复非局域网/EasyTier 下 1920×1020 等宽于 16:9 的原生分辨率被误缩为 1814×964 变糊的问题；老款 Intel 核显（HD 4600 等）遇到非 16 对齐分辨率自动 mod-16 填充并写入 H.264 SPS 裁剪偏移保住 QSV 硬编；放宽低延迟虚拟组网（Overlay）的 QoS 清晰度码率底线
+- **[修复 · `windows`]** Windows 10（Build < 22000）内置并自动分流安装 SignPath 签名的 MttVDD v24.12.24 兼容驱动（支持强制降级替换不兼容的 26.12.3，Win11 保持 26.12.3）并补充前端引导；Windows WebView2 启动同步应用内自定义代理并关闭隔离 Profile 跟踪防护；登录页 Turnstile 卡死/失败缩短超时并新增一键「改用系统浏览器登录」兜底按钮（#118）
+- **[修复 · `linux`]** 修复 Ubuntu + NVIDIA 专有驱动下 GDM Xorg 绕过 DRM KMS 导致登录前键鼠可控但无画面的问题：登录前服务在 DRM 零 CRTC 且检测到独立 Xorg 时自动启用只读 X11 MIT-SHM 抓屏回退，同步将 systemd PrivateTmp 改为 no 并在升级脚本自动自愈
+- **[修复 · `macos`]** 合入社区贡献（@r0n9，PR #119 Commit 1）：将 macOS VideoToolbox 码率与画质属性更新序列化至 _encodeQueue 并在 _vtFlushMutex 保护下执行，附带同值短路去重与锁保护优化，消除与 CompleteFrames/Invalidate 竞态及 Tokio 工作线程阻塞
+- **[修复 · `ui`]** 修复多主机切换导致「适应窗口」因残留 streamStats 误熔断或 transient 缩放模式被覆盖而失效的问题（#116）；修复电视墙设为「暂停」后仍因 rtt_ms 抖动高频刷新的问题；桌面端远控顶栏新增「操控中 / 仅观看」常驻双向一键切换按钮
+- **[修复 · `relay`]** 修复自建 kuku-relay 开启 RELAY_PROXY_TLS=true 配合 Traefik/Nginx/Caddy 443 反代时仍强行拼接 :17690 导致 Import Code 导入验证失败的问题，同步完善 docker-compose.yml、docker-start.sh、反代日志展示及客户端部署向导
+- **[修复 · `input`]** 合入社区 PR #121（修复 #120，感谢 @Ryan119911）：Linux root helper 执行 wake_screen 时实时通过 logind 校验是否处于 greeter/锁屏才点按 Shift，彻底消除已解锁会话静置切换输入法；Windows 远控聚焦时默认拦截单键 Shift 与 Shift 组合键（同步修复含 Shift 老板键及 macOS 伴随键与前端原生修饰键保护），避免单按 Shift 同时切换本机与远端输入法
+- **[修复 · `windows`]** 修复 Windows 锁屏停留在时钟壁纸遮罩页时因离屏密码框焦点短路跳过 VK_SPACE 导致无法自动推开解锁的问题（#111），改为 30ms 按键时长与二次推罩重试及前端首帧延迟补检；修复 Windows 10 安装重启后停在 WinSta0\Winlogon 登录前态时因缺少 DWM 锚点/DXGI WARP 与 GDI CAPTUREBLT 导致持续发送黑屏帧的问题；修复 core_silent 热更重启后 KuKuRemoteService 管道未就绪（uac_pipe_avail=false）时跳过自愈的问题，新增防抖后台自动重启恢复
+- **[修复 · `android`]** 修复 Android 端连接 3840×2560（H.264 Level 6.0）等超高分辨率主机时硬解持续超时且陷入 reopen_same 死循环的问题：移动端自动将超出 Level 5.2（3840×2160）的源分辨率封顶至安全硬解高度，并在连续硬解超时时自动阶梯请求主机降分辨率恢复 60fps 流畅播放
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@r0n9](https://github.com/r0n9)** ([#119](https://github.com/kukuvm/kuku-remote/pull/119)): Serialize macOS VideoToolbox bitrate/quality updates onto encode queue to avoid flush race and worker stalls (PR #119 Commit 1) · 修复 macOS VideoToolbox 码率/画质更新序列化防死锁与阻塞（PR #119 Commit 1）
+- **[@Ryan119911](https://github.com/Ryan119911)** ([#121](https://github.com/kukuvm/kuku-remote/pull/121)): Guard Linux root helper wake_screen Shift taps and isolate Windows Shift IME toggles (#120 / #121) · 修复 Linux root helper 静置唤醒误发 Shift 及 Windows 远控 Shift 输入法双端同切（#120 / #121）
+
+## [v0.1.9.050] - 2026-12-28
+
+> **Comprehensive P2P & LAN direct stability fixes and automated regression suite & Merge PR #115 IME fixes, fix NVENC zero-copy 0x80070057 (#113), Win10 MttVDD recovery, Linux pre-login self-healing, and macOS SCStream zero-frame stall** · P2P 与局域网直连全链路稳定性修复与自动化回归、合入 PR #115 输入法修复、修复 RTX 4090 D NVENC 零拷贝 (#113)、Win10 虚拟屏零输出恢复、Ubuntu 登录前服务自愈与 macOS SCStream 零帧假活
+
+### 🐛 Bug Fixes
+- **`net`**: Fix pre-frame0 UDP demote burst triggering 1h breaker lockout, ephemeral UDP port leakage into TCP probe pools, and healthy LAN zero-frame teardown to relay
+- **`net`**: Fix host list_targets blocking on session runtime, macOS disconnect capture lock contention, EMFILE listener spin, Fake-IP/VPN/cross-subnet/wakeup/OTA reconnect resilience
+- **`input`**: Merge community PR #115 (fixes #114, thanks @Ryan119911): remove cross-process WM_IME_CONTROL(IMC_SETOPENSTATUS) and 25ms reassert thread with blur IME restore; only emit KEYEVENTF_KEYUP for tracked/OS-down modifiers in Windows ReleaseAll; restrict Linux wake_screen KEY_LEFTSHIFT tap to pre-login/lockscreen sessions
+- **`windows`**: Fix Windows NVENC GPU zero-copy CreateVideoProcessorInputView E_INVALIDARG (0x80070057) (#113) by adding D3D11_BIND_RENDER_TARGET (with BindFlags=0 fallback), nominal 60/1 rates, CheckVideoProcessorFormat, and disabling auto-processing; fix MttVDD pipe-alive 0-output cmd=none lockout with RELOAD_DRIVER/safe-XML/PnP bounce recovery, accurate host status, Zako adapter classification, and Win10 os_build telemetry
+- **`linux`**: Harden Ubuntu Linux pre-login kuku-remote.service upgrades and reboot recovery: add StartLimitIntervalSec=0 and strip (deleted) ExecStart paths, heal units with reset-failed + restart in postinst/install-linux.sh, avoid blocking boot bind on cloud profile refresh, add DHCP NIC-change LAN beacon re-broadcast, show Desktop pre-login service state in kuku-remote-agent status, and add DPMS-off DRM monitor fallback for wake recovery
+- **`macos`**: Fix macOS stalled zero-frame SCStream (_active=YES, _lastPixelBuf=NULL) with rate-limited single-shot Frame-0 fallback and 1.5s stalled auto-restart; fix pause_capture_on_disconnect killing active reconnected sessions at 2.5s; offload remaining 5 sync backend.list_targets() calls on kuku-krp-session; send single VIDEO_ACK_FLAG_DEMOTE_UDP on is_pre_frame0_cold; fix 3 TS errors in App.tsx and parallel test cloud-lease isolation
+
+### ✨ Improvements & Architecture
+- **`net`**: Tune 4K IDR UDP reassembly window, pseudo-LAN detection hysteresis, and symmetric NAT prflx tiebreak; add 62-case deterministic P2P regression suite
+
+### 📋 中文更新说明
+- **[修复 · `net`]** 修复局域网直连首帧前 UDP 降级连发误触 1 小时熔断、随机 UDP 端口 59664 混入 TCP 探活池及健康局域网 0 帧误拆连切中继问题
+- **[修复 · `net`]** 修复被控端 list_targets 同步阻塞、macOS 断连捕获锁竞争、listener EMFILE 静默空转与 Fake-IP/VPN/跨网段/休眠唤醒/OTA 续连重连稳定性问题
+- **[优化 · `net`]** 优化 4K 大 IDR UDP 重组窗口、伪局域网判定防抖与对称 NAT prflx 竞速窗口，新增 62 项确定性全场景 P2P 自动化回归测试套件
+- **[修复 · `input`]** 合入社区 PR #115（修复 #114，感谢 @Ryan119911）：移除 Windows 跨进程 WM_IME_CONTROL(IMC_SETOPENSTATUS) 与 25ms 重抑延迟线程、失焦自动恢复本机窗口 IME；Windows 被控端 ReleaseAll 仅释放实际按下或记录的修饰键；Linux 已解锁会话下 wake_screen 不再误点按 KEY_LEFTSHIFT 导致 fcitx/搜狗输入法循环切换
+- **[修复 · `windows`]** 修复 Windows NVENC GPU 零拷贝在 RTX 4090 D 等全系显卡上因 SharedD3d11BgraTexture 仅设 D3D11_BIND_SHADER_RESOURCE 导致 CreateVideoProcessorInputView 返回 0x80070057 回退 CPU 拷贝的问题（#113），并补齐 60/1 帧率描述、CheckVideoProcessorFormat 校验与关闭驱动自动后处理；修复 Windows 虚拟屏在 MttVDD 管道可达但 0 输出时 fast_path_pipe 误走 cmd=none 死锁、跳过二轮 PnP/安全 XML 恢复、状态误报就绪及漏识别 Zako 适配器的问题，补齐 os_build 与 Win10 兼容诊断
+- **[修复 · `linux`]** 修复 Ubuntu Linux 桌面版更新重启后登录前服务离线与诊断混淆：为 kuku-remote.service 补齐 StartLimitIntervalSec=0 与 (deleted) 路径清洗，postinst 与 install-linux.sh 升级时执行单元自愈、reset-failed 与 enabled 服务 restart（不再误用 try-restart）；登录前服务启动不再阻塞在云端探测，新增开机 DHCP 网卡变更检测与周期局域网发现广播；kuku-remote-agent status 支持识别并展示桌面登录前服务状态；补齐 NVIDIA DPMS 息屏下 prefer_drm 的 monitor_count=0 占位唤醒恢复
+- **[修复 · `macos`]** 修复 macOS SCStream 在静止/锁屏状态下 _active=YES 但 0 帧假活（_lastPixelBuf=NULL, _h264Seq=0）永不自愈且 requestRemoteKeyframe 为空操作的问题（新增限频单次抓屏首帧回退与 1.5s 零帧自动重启）；修复断连 2.5s 清理线程在快速重连热复用后误杀活跃捕获会话的竞态；异步化 server.rs 剩余 5 处同步 list_targets() 调用、补齐首帧前单包 VIDEO_ACK_FLAG_DEMOTE_UDP、修复 App.tsx 3 处 TypeScript 类型错误及并行单测全局云租约隔离
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@Ryan119911](https://github.com/Ryan119911)** ([#115](https://github.com/kukuvm/kuku-remote/pull/115)): Fix Windows global IME switch to English during remote sessions and nested remote (Win->Win->Ubuntu) IME oscillation (#114 / #115) · 修复 Windows 远控强切本机全局英文输入法与嵌套远控（Win→Win→Ubuntu）静置输入法中英文循环切换（#114 / #115）
+
+## [v0.1.9.049] - 2026-12-27
+
+> **Fix 80s stale-IPv6 direct-dial hang, unabortable connect cancel lockup, cross-window duplicate reconnect race, and 0-frame stage UX** · 修复直连书签旧 IPv6 拖慢 80s、取消连接未中止后端直连锁与跨窗口重复重连及 0 帧等待体验
+
+### 🐛 Bug Fixes
+- **`connect`**: Stop appending TCP-failed stale tier2_other IPv6 endpoints when pre-probe already found reachable targets; stop retrying alternate IPs on post-E2EE REMOTE_RPC_TIMED_OUT while preserving highest-progress error priority; enforce total direct-dial wall budget (40s manual / 15s auto-reconnect)
+- **`connect`**: Add watch-based abortable pending direct-connect registry and cancel_pending_direct_connect IPC so cancelling, disconnecting, or starting a new manual connect immediately aborts in-flight dials and releases connect_lock_for without 2-4m pileup or ghost disconnects; deduplicate cloud-mesh connects
+- **`ui`**: Prevent main window from running duplicate 6s auto-reconnects for hosts owned by an open standalone stage window; cap consecutive 0-frame reconnects at 3 before surfacing exhausted diagnostics; add 3.2s slow-connect timer & route-switch button to DesktopSplitHome connecting card, guard no-op switch button without hostId, and add clear pre-first-frame title, Switch IP, Disconnect & Back buttons, and relay-unavailable toast to the 0-frame stage card
+
+### 📋 中文更新说明
+- **[修复 · `connect`]** 修复书签直连在 TCP 预检已命中可达地址后仍盲目追加不可达旧 IPv6 候选、同一已连通主机 Hello→Welcome 超时（REMOTE_RPC_TIMED_OUT）仍重复尝试备用 IP 并用末尾旧 IPv6 超时覆盖真实错误导致单次连接卡满 80.2 秒的问题，并补齐直连总耗时预算（手动 40s / 自动重连 15s）
+- **[修复 · `connect`]** 新增可中断的后端直连取消注册表与 cancel_pending_direct_connect 命令：取消连接、断开主机或发起新的手动直连时立即中止在途直连并释放连接锁，根治连接锁 FIFO 排队 2~4 分钟及恢复瞬间幽灵断连；同时补齐云节点直连防重复点击去重
+- **[修复 · `ui`]** 修复桌面主窗口与独立远控窗口同时对同一离线主机触发 6 秒自动重连竞态的问题；新增连续 3 次 0 帧重连上限防止无限重置循环，为桌面主窗口连接中浮卡补齐 3.2 秒慢连接计时与换线入口，并为 0 帧等待卡片补充明确首帧等待标题、切换线路与断开返回按钮及中继不可用提示
+
+## [v0.1.9.048] - 2026-12-27
+
+> **Add core 1-to-N multi-device batch file distribution and per-host concurrent transfer queue & Fix 96-frame long-GOP false PLI demotion storm, Android Fake-IP DNS bypass, macOS virtual display 4K jump, and mobile KuKu-GFX overflow** · 新增核心 1→N 多设备批量文件分发与跨主机并发传输队列、修复 96 帧长 GOP 假丢包 PLI 降级风暴、Android Fake-IP DNS 绕过、macOS 虚拟屏跳 4K 与移动端 KuKu-GFX 误熔断
+
+### 🐛 Bug Fixes
+- **`p2p`**: Fix P0 ring-eviction bug where LatestRemoteFrameStore::has_decodable_initial_frame() flipped false once the initial IDR aged out of the 96-frame queue on long-GOP streams, causing healthy P-frames after frame #96 to trigger false no_prog/orphan/udp_loss_pli storms and demote healthy 7ms LAN UDP to TCP within 5-9s
+- **`net`**: Fix 4 stale Android guards in ws.rs blocking physical DNS bypass under Clash/Mihomo Fake-IP; align client UdpStateSyncFrame demotion cooldown (30s) and udp_demote_round with host without redundant IDR requests; widen Auto same-LAN physical headstart to 250ms and stop useless OS/VPN fallback & WARN spam on LAN ECONNREFUSED/EHOSTDOWN
+- **`macos`**: Ensure macOS headless virtual display explicitly applies the requested 1920x1080 mode on online instead of inheriting persisted 4K (3840x2160) after reboot; harden mobile KuKu-GFX pending tile queue with 64/96 two-tier moveRect-safe coalescing/trimming to prevent transient GC pauses from tripping permanent tile_ring_overflow
+
+### ✨ Improvements & Architecture
+- **`transfer`**: Upgrade core file transfer queue to serial-per-host, bounded-parallel across hosts (up to 3 concurrent hosts) so slow relays never block LAN transfers; add 1-to-N Multi-Device Batch File Push modal and grouped batch queue cards with device-group quick select, cross-OS logical destination presets, overwrite/auto-rename/skip conflict policies (preserving SHA-256 instant dedup), single-stage upload reuse, safe auth-skip without PIN/TOTP dialog storms, relay N-x traffic warning, ephemeral connection cleanup, and one-click retry failed
+
+### 📋 中文更新说明
+- **[优化 · `transfer`]** 升级核心文件传输队列为「单主机串行、跨主机最多 3 路并发」，避免慢速中继设备阻塞局域网高速传输；新增「多设备分发 (1→N)」弹窗与队列批次分组视图，支持勾选多台在线设备或按自定义分组一键全选、跨平台逻辑目录（@downloads/KukuShare 与自定义子目录）、覆盖/自动重命名/跳过已存在策略（支持 SHA-256 秒传去重）、单次暂存多端复用、未解锁设备安全跳过不弹窗轰炸、中继 N 倍流量提醒、临时连接自动清理及失败一键重试
+- **[修复 · `p2p`]** 修复客户端 96 帧环形视频队列滑出首个 IDR 关键帧后 has_decodable_initial_frame() 误翻回 false，导致 macOS 长 GOP 第 97 帧起所有健康 P 帧被误判为无进展/孤立分片并触发假丢包 PLI 风暴、在 5~9 秒内将健康 7ms 局域网 UDP 误降级到 TCP 的核心缺陷
+- **[修复 · `net`]** 补齐 ws.rs 中 4 处旧 Android 物理 DNS 守卫以修复 Clash/Mihomo Fake-IP 下物理直连解析失败；对齐双向 UdpStateSyncFrame 30s 冷却与 udp_demote_round 轮次并移除多余关键帧请求；将同局域网自动直连抢跑窗口放宽至 250ms 并收敛同局域网 ECONNREFUSED/EHOSTDOWN 无意义 TUN 回退与告警刷屏
+- **[修复 · `macos`]** 修复 macOS 无头自动虚拟显示器在重启后未显式强制应用请求的 1920x1080 模式而被 WindowServer 恢复为历史 4K（3840x2160）导致移动端编解码与带宽压力翻倍的问题；加固移动端 KuKu-GFX 待处理图块队列为 64/96 两级安全合并与 moveRect 保护裁剪，防止短暂 GC 停顿误触发永久 tile_ring_overflow 熔断
+
+## [v0.1.9.047] - 2026-12-27
+
+> **P2P Zero-Disconnect Path Migration, Multi-NIC VPN-Aware Punching & UDP Pacing Optimization & Fix Android VPN UDP bypass & host loss-PLI breaker, iOS status bar & landscape safe-area, mobile Turnstile refresh, and 2FA secret copy** · P2P 零断开路径热切、多网卡 VPN 感知打洞与 UDP 传输拥塞优化、修复 Android+VPN 局域网 P2P UDP 穿 TUN 与降级乒乓、iOS 状态栏与横屏异形屏避让、移动端 Turnstile 刷新与 2FA 密钥复制
+
+### 🐛 Bug Fixes
+- **`p2p`**: Wire android_setsocknetwork physical NIC bypass into Android client KRP-UDP, stream, WAN punch, relay UDP, and physical DNS sockets when VPN tun0 is active; remove NET_CAPABILITY_NOT_VPN from Android KukuNetworkTopologyMonitor so live VPN toggles refresh topology; route host udp_loss_pli/udp_qos_health demotions through UdpEpochCircuitBreaker + UdpStateSyncFrame to stop 30s/60s/120s UDP-TCP ping-pong; guard LanDirect against single-sample handshake_rtt spikes and fix --no-default-features cloud.rs imports
+- **`ios`**: Fix invisible white iOS status bar text in light mode and persistent system status bar over fullscreen remote desktop: enable UIViewControllerBasedStatusBarAppearance in package-ios-ipa.sh, swizzle preferredStatusBarStyle & harden primary TaoUIViewController prefersStatusBarHidden sync in ios_bridge.m + commands.rs, keep immersive bars across transient reconnects, and offset landscape edge keys/HUD/right rail/display switcher by safe-area insets
+- **`auth`**: Fix mobile Cloudflare Turnstile refresh failures: sync CookieManager.setAcceptThirdPartyCookies(webView, true) into ci_setup_android_flavors.py and add an always-accessible Refresh button, cache-busting reload, 15s stall hint, and expired prompt to TurnstileEmbedWidget
+- **`ui`**: Fix unselectable 2FA and host-connection TOTP Base32 secrets & recovery codes under global user-select:none by enabling text selection and adding copyTextSafe Copy buttons across TotpTwoFactorPanel, HostConnectionTotpPanel, 10-locale i18n, and KuKu Remote Lite
+
+### ✨ Improvements & Architecture
+- **`p2p`**: Rebuild P2P transport with zero-disconnect in-session PathManager: seamlessly migrate between relay, direct TCP, and direct UDP without dropping active port mappings, mic uplink, or lock state, backed by bidirectional UdpStateSyncFrame sync and live transport leg reporting across client shells
+- **`p2p`**: Add multi-NIC SocketMux, 4-class VPN-aware route topology (including Android physical network binding and topology monitoring), keyed majority-vote STUN/NAT classification, and typed Trickle-ICE with per-target puncher budgets to improve direct P2P success and stability across complex NAT and VPN networks
+- **`net`**: Add 5-class FrameScheduler, coupled 4-tuple congestion pacing, and bilateral UDP circuit breaker; restore KRP-UDP and media lanes cleanly on direct migration with widened old-leg RTT drain, verified by deterministic NAT simulation and end-to-end wire/migration regression tests
+
+### 📋 中文更新说明
+- **[优化 · `p2p`]** 重构 P2P 传输与零断开会话内路径迁移引擎（PathManager）：支持在保持端口映射、麦克风上行、远端锁屏等会话状态不中断的前提下，实现中继、直连 TCP 与直连 UDP 之间的无感热切，并完善双向 UdpStateSyncFrame 与多端实时传输链路状态读取
+- **[优化 · `p2p`]** 新增多网卡 SocketMux、4 类 VPN 感知路由拓扑（含 Android 物理网卡绑定与网络拓扑监听）、带密钥多数表决 STUN/NAT 分类器及类型化 Trickle-ICE 分目标预算打洞，提升复杂 NAT 与 VPN 环境下的直连成功率与切换稳定性
+- **[优化 · `net`]** 新增 5 级优先级 FrameScheduler、四元组耦合拥塞控速与双向 UDP 熔断保护，修复直连迁移时 KRP-UDP 与媒体通道恢复及高延迟旧链路数据排空问题，并补齐确定性 NAT 仿真与协议/端到端迁移回归测试
+- **[修复 · `p2p`]** 修复 Android 开启 VPN 时客户端 KRP-UDP 视频、打洞、中继及物理 DNS 套接字漏接 android_setsocknetwork 导致局域网视频仍穿越 tun0 卡顿的问题，修复 Android 拓扑监听漏除 NET_CAPABILITY_NOT_VPN 导致运行中开关 VPN 不刷新网络纪元；将被控端 udp_loss_pli / udp_qos_health 降级接入双向 UdpEpochCircuitBreaker 与 UdpStateSyncFrame 消除 30s→60s→120s UDP/TCP 乒乓，并防止单次 handshake_rtt 毛刺误将同局域网降级为 WanP2pDirect（含无 cloud feature 三风味编译修复）
+- **[修复 · `ios`]** 修复 iOS 浅色模式顶部状态栏白字不可见与远控全屏右上角系统状态栏未隐藏的问题：修正 package-ios-ipa.sh 将 UIViewControllerBasedStatusBarAppearance 设为 true 并移除强制暗色状态栏覆写，在 ios_bridge.m 补齐 preferredStatusBarStyle 主题同步、主窗口筛选、多类 VC swizzle 与旋转后状态栏隐藏同步，以及重连期间保持远控沉浸态；修复横屏左侧快捷键、顶部 HUD、右侧工具栏与屏幕切换器被刘海/灵动岛遮挡无法点击的问题
+- **[修复 · `auth`]** 修复移动端无法刷新 Cloudflare 人机验证的问题：同步 Android 打包脚本 ci_setup_android_flavors.py 启用 WebView 第三方 Cookie（setAcceptThirdPartyCookies），为客户端内嵌 Turnstile 组件新增常驻手动刷新按钮、缓存穿透重载、15 秒卡顿提示与过期引导
+- **[修复 · `ui`]** 修复 Windows 11 等桌面端启用账号 2FA 及主机本地连接 TOTP 时 Base32 验证器密钥与恢复码因全局禁用选中而无法选中复制的问题，补齐可选中样式与基于 copyTextSafe 的一键复制按钮（同步为 Lite 轻量版补齐密钥与恢复码复制按钮）
+
+## [v0.1.9.046] - 2026-12-27
+
+> **Fix P2P pre-frame0 demotion & single-TCP bloat and remote host OTA channel propagation, Fix prflx punched socket drop, 90s UDP preflight poison, relay media-lane blackout, and single-TCP relay stutter, Fix Fedora KDE Wayland screen recording portal authorization & host/controller state desync (#112) & 2 More Updates** · 修复 P2P 首帧误降级与单 TCP 拥塞及远端更新通道透传、修复跨网 VPN 打洞成功却丢弃套接字、90 秒预检负缓存、中继 0 帧黑屏与单 TCP 低帧率卡顿、修复 Fedora KDE Wayland 无法弹出屏幕录制授权与主被控状态不一致 (#112)等 5 项更新
+
+### 🐛 Bug Fixes
+- **`net`**: Fix pre-Frame-0 UDP loss-hint false demotion before first UDP packet, circular rx_confirmed recovery deadlock after host-initiated UDP demotion, and LanDirect single-TCP bypassing in-flight frame/byte windows (preventing VPN TUN RTT bloat), plus diagnostic logging for silent demotions
+- **`ota`**: Respect host ui_preferences.update_channel in remote_check_host_self_update, remote_trigger_host_self_update, background UI OTA prefetch, and /v1/releases/latest fallbacks; auto-check host updates once on opening MobileControlCenter/DesktopStageBar host OTA UI
+- **`p2p`**: Fix prflx=true winning punched sockets skipped by tried.insert; fix punch signaling timeout inversion and multi-origin failover; reduce UDP preflight negative cache TTL from 90s to 3s; raise DifferentWan VPN STUN budget; probe steady Ping RTT before rejecting silent P2P upgrade on cold handshake latency
+- **`relay`**: Align relay Frame-0 TCP bootstrap with client UDP guards; split TCP->UDP IDR switch from tcp_demoted; disable striped_tcp_mode on single-lane relay; add 4s write timeout, Ping/Pong watchdog & non-blocking primary WS fallback on __media lane; tune healthy OfficialRelay single-TCP window/QP; add host relay UDP OS/TUN route fallback and relay_after_p2p_err winner logging
+- **`linux`**: Fix Fedora KDE Wayland interactive portal authorization failures (#112): raise interactive D-Bus probe timeouts (3000ms/2500ms) and avoid bailing before CreateSession on property probe timeout; add KDE Plasma 6 SelectDevices/SelectSources option fallback retries and automatic CombinedRemoteDesktop -> ScreenCast-only fallback for non-user-cancel errors (working with existing linux_uinput); expand multiarch libpipewire-0.3 paths with dlerror capture and surface concrete portal failure reasons in UI permission_hint and diagnostic logs
+- **`ui`**: Fix host/controller state desync when Linux host lacks screen capture permission (#112): disconnect freshly opened orphaned KRP sessions on unavailable desktop display (preserving active terminal/transfer/port-mapping sessions), mark initial ungranted desktop connections as terminal_only, wire Tauri re-auth button to 'all' with an in-flight busy guard, and restore toast feedback on KuKu Remote Lite Host tab
+- **`host`**: Fix Windows 10/11 LogonUI XAML PasswordBox/PIN auto-unlock (Unicode SendInput fallback on WinSta0\Winlogon when ValuePattern::SetValue is unsupported, VK_SPACE lock-curtain dismissal with 2s slide-up wait, Windows Hello PIN box support, and automatic hostKey backfill/race fix for <=0.1.9.044 entries); auto-reexec Linux AppImage with host core system libraries when bundled Ubuntu 22.04 libs block dlopen of host libpipewire-0.3.so.0 / libei.so.1 / libgbm.so.1 on Fedora 40-43
+- **`android`**: Latch per-session safety notice acknowledgement in Android KukuAccessibilityService and deduplicate repeated PunchHoleOffer safety notices in agent_host (resetting on full disconnect and still allowing warning -> critical escalation); add serde alias="message" on SessionSafetyNotice.body so warning details render properly
+
+### ✨ Improvements & Architecture
+- **`android`**: Support cross-session 'Do not remind for this frequent device' on Android safety notice overlay: once a controller-to-mobile edge exceeds 3 sessions and 3 days between first and latest use, cloud sets allowDontRemind + peerKey and Android persists per-peer suppression locally while preserving full warnings for new/unfamiliar controllers
+
+### 📋 中文更新说明
+- **[修复 · `net`]** 修复首帧尚未发出 UDP 视频包前提前附带丢包标记导致误降级单 TCP、主机降级后 rx_confirmed 互等无法恢复 UDP，以及同局域网单 TCP 绕过在途帧数/字节窗口导致 VPN TUN 下 RTT 膨胀卡顿的问题，并补齐静默降级与 TCP 接管诊断日志
+- **[修复 · `ota`]** 修复被控端远程检查与触发更新接口硬编码 stable 通道未读取被控端 dev 通道配置，以及 /v1/releases/latest 兜底查询漏传 channel 参数导致主控端看不到预览版更新按钮的问题；并在移动端与桌面端打开远程更新面板时自动触发一次检测
+- **[修复 · `p2p`]** 修复 NAT 打洞收到对端包（prflx=true）却被首轮 tried 集合过滤丢弃导致困在中继的问题；修复打洞信令外层超时倒挂（1300ms < 内部 1700/2200ms）与直连信令未切换健康备用域、UDP 预检失败 90 秒负缓存缩短至 3 秒、放宽跨网 VPN 下 STUN 预算，并在静默升直连前补充稳态 Ping RTT 探测避免冷握手耗时误拒健康 P2P
+- **[修复 · `relay`]** 修复中继首帧走 TCP 引导误清 udp_active 及误触发 pre-first-frame UDP blackhole、TCP→UDP 切换误写 qos.tcp_demoted=true、单通道中继误开 160ms 条带乱序等待的问题；为被控端 __media 媒体通道补齐 4s 写超时、心跳探活与非阻塞主通道回落根治 0 帧假死，放宽健康中继单 TCP 在途窗口与 2K HEVC QP 上限，并补齐被控端中继 UDP 物理网卡失败回落 OS/TUN 路由与胜出日志
+- **[修复 · `linux`]** 修复 Fedora KDE Wayland 场景下点击「屏幕录制权限 / 重新弹窗授权 Wayland Portal」无法弹出授权窗的问题：延长交互式 D-Bus 探测超时（3000ms/2500ms）并不再因属性探测超时直接跳过弹窗，为 KDE Plasma 6 补齐 SelectDevices/SelectSources 参数降级重试及非用户取消失败自动回退 ScreenCast-only（与已授权的 linux_uinput 配合工作），扩展 libpipewire-0.3 多架构查找路径并采集 dlerror 与真实 Portal 错误直显到界面提示及诊断日志（#112）
+- **[修复 · `ui`]** 修复 Linux 被控端缺少录屏权限时主控端桌面连接失败但被控端仍显示「已连接正在被控」的脱节问题：桌面不可用中止进入时自动断开孤立的 KRP 会话（保留已有终端/文件/端口映射会话），无录屏权限接入初始状态标记为 terminal_only，同时为 Tauri「重新弹窗授权 Wayland Portal」接入 all 权限与防重入锁、为 Lite 宿主页补齐授权结果 toast 反馈（#112）
+- **[修复 · `host`]** 修复 Windows 10/11 XAML 锁屏界面（LogonUI.exe）不支持 ValuePattern::SetValue、Shift 键无法推开锁屏壁纸遮罩、Windows Hello PIN 输入框被拒及从 <=0.1.9.044 升级后缺少 hostKey 绑定导致自动解锁不生效的问题；修复 Linux AppImage 内置旧版系统库（libsystemd/libselinux/libudev 等）在 Fedora 40-43 KDE Wayland 等新版发行版上导致 libpipewire-0.3.so.0 动态加载失败无法弹出录屏授权窗的问题
+- **[修复 · `android`]** 修复 Android 被控端高风险远控安全提醒悬浮窗（KukuAccessibilityService）点击「我已确认安全，继续」后未锁存本会话已确认状态、中继期间每 5 分钟静默 P2P 探测触发反复弹窗，以及 SessionSafetyNotice.body 缺少 alias="message" 导致正文空白的问题（现同会话按风险等级去重锁存，仅允许 warning → critical 升级重弹，断开后复位）
+- **[优化 · `android`]** 新增高风险远控安全提醒的常用熟设备跨会话「此常用设备不再提醒」选项：当同一主控端与该手机的历史连接次数超过 3 次且首次至最近使用时间跨度超过 3 天时，由云端下发 allowDontRemind 与 peerKey，Android 悬浮窗展示「此常用设备不再提醒」按钮并按主控端精确持久化，后续跨会话不再打扰该常用设备（新设备或陌生主控端仍保留完整提醒）
+
 ## [v0.1.9.045] - 2026-12-26
 
 > **Fix macOS capture start HOL & LAN Wi-Fi/TUN RTT jitter, iOS dual-monitor/viewport-clip/auto-unlock (#111), and Windows SM_SWAPBUTTON inversion** · 修复 macOS 采集启停阻塞与局域网 Wi-Fi/TUN 延迟抖动、iOS 切屏/视口裁切/自动解锁及 Windows 左手鼠标反转

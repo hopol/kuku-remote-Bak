@@ -79,6 +79,8 @@ export class CrispFrameRenderer {
   private isWindows: boolean;
   private isAndroid: boolean;
   private isIos: boolean;
+  private isIosLegacy: boolean;
+  private iosCompositeToggle = false;
   private preferDirect2dVideo: boolean;
   private reusableImageData: ImageData | null = null;
   private lastRgbaSnapshot: { data: Uint8Array; w: number; h: number } | null = null;
@@ -188,6 +190,23 @@ export class CrispFrameRenderer {
       (/\b(?:iPhone|iPad|iPod)\b/i.test(navigator.userAgent) ||
         (/Macintosh/i.test(navigator.platform || navigator.userAgent) &&
           (navigator.maxTouchPoints ?? 0) > 1));
+    this.isIosLegacy =
+      this.isIos &&
+      ((typeof document !== "undefined" &&
+        document.documentElement?.dataset?.iosLegacyBackdrop === "1") ||
+        (() => {
+          const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
+          const m =
+            ua.match(/(?:CPU (?:iPhone )?OS|iPhone OS)\s+(\d+)_/i) ??
+            ua.match(/\bVersion\/(\d+)\./i);
+          const major = m ? Number.parseInt(m[1], 10) : 0;
+          return Number.isFinite(major) && major > 0 && major < 17;
+        })());
+    if (this.isIosLegacy) {
+      // Promote `<canvas>` onto its own GPU layer on iOS < 17 (e.g. 16.4 WKWebView) so
+      // zero-layout-cost compositor nudges reliably flush `drawImage(VideoFrame)` commits.
+      this.canvas.style.transform = "translate3d(0,0,0)";
+    }
     this.onContextRestoredBound = () => {
       this.gl = null;
       this.isWebGL2 = false;
@@ -469,10 +488,13 @@ export class CrispFrameRenderer {
       }
     }
 
-    // Clamp 2D backing canvas dimensions only when exceeding Safari/WKWebView hard limits (4096 max edge, 16.7M px area).
+    // Clamp 2D backing canvas dimensions:
+    // - iOS < 17 (e.g. iOS 16.4.1) caps to 2560x1440 (3.68M px) to avoid WebKit 16 GPUProcess
+    //   IOSurface memory pressure & Jetsam crashes on 3x Retina displays (#127).
+    // - iOS 17+ caps at Safari/WKWebView hard limits (4096 max edge, 16.7M px area).
     if (this.isIos) {
-      const maxEdge = 4096;
-      const maxArea = 16_777_216;
+      const maxEdge = this.isIosLegacy ? 2560 : 4096;
+      const maxArea = this.isIosLegacy ? 2560 * 1440 : 16_777_216;
       if (targetW > maxEdge || targetH > maxEdge || targetW * targetH > maxArea) {
         const capScale = Math.min(
           maxEdge / targetW,
@@ -1767,10 +1789,22 @@ export class CrispFrameRenderer {
         this.ctx2d.imageSmoothingQuality = this.isAndroid || this.isIos ? "medium" : "high";
       }
       this.ctx2d.drawImage(offCanvas, 0, 0, targetW, targetH);
+      this.nudgeLegacyIosCompositor();
     }
     if (this.minimapCanvas) {
       this.blitMinimapFromSource(offCanvas, bw, bh, false);
     }
+  }
+
+  private nudgeLegacyIosCompositor(): void {
+    if (!this.isIosLegacy) return;
+    // WebKit 16.4 GPUProcess can defer committing 2D `drawImage(VideoFrame)` paints until a
+    // pinch-zoom gesture mutates the layer transform (`fb_7b04c0e6`). Toggling a sub-pixel Z
+    // offset triggers a zero-layout-cost layer commit on every frame.
+    this.iosCompositeToggle = !this.iosCompositeToggle;
+    this.canvas.style.transform = this.iosCompositeToggle
+      ? "translate3d(0,0,0)"
+      : "translate3d(0,0,0.01px)";
   }
 
   private tripHybridCircuitBreaker(reason: string): void {
@@ -2019,6 +2053,7 @@ void main() {
           } else {
             this.ctx2d.drawImage(frame as unknown as CanvasImageSource, 0, 0, targetW, targetH);
           }
+          this.nudgeLegacyIosCompositor();
         }
       } else {
         // Deferring present because tile batches follow in the same rAF: seed offscreen once now.
@@ -2111,6 +2146,7 @@ void main() {
           this.ctx2d.imageSmoothingQuality = this.isAndroid || this.isIos ? "medium" : "high";
         }
         this.ctx2d.drawImage(this.offscreen2dCanvas, 0, 0, targetW, targetH);
+        this.nudgeLegacyIosCompositor();
       }
     }
   }
@@ -2987,6 +3023,7 @@ void main() {
         } else {
           this.ctx2d.drawImage(frame as unknown as CanvasImageSource, 0, 0, targetW, targetH);
         }
+        this.nudgeLegacyIosCompositor();
       }
       if (!this.isAndroid && !this.isIos) {
         const dimsChanged =

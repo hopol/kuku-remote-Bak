@@ -10,7 +10,6 @@ import {
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { capturePointerSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
-import { usePluginEnabled } from "../plugins/pluginRegistry";
 import { KrSelect } from "./KrSelect";
 import { supportsCaptureExcludedPrivacyBlackout } from "../types/remote";
 import type {
@@ -108,6 +107,11 @@ import {
   type CustomRemoteComboItem,
 } from "../utils/customRemoteCombos";
 import { CustomRemoteComboEditor } from "./CustomRemoteComboEditor";
+import { AnimatedSheetStage } from "./AnimatedSheetStage";
+import {
+  resolveControlCenterPageDepth,
+  resolveSheetSubmenuMotion,
+} from "../utils/mobileNavMotion";
 
 export type ControlCenterPage =
   | "main"
@@ -603,19 +607,79 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     backHandlerRef,
     initialPage = "main",
   } = props;
-  const gamepadPluginEnabled = usePluginEnabled("kuku.gamepad-vigem");
 
   const [page, setPage] = useState<ControlCenterPage>(initialPage);
   const [crcManageMode, setCrcManageMode] = useState(false);
   const [crcEditorOpen, setCrcEditorOpen] = useState(false);
+  const currentSheetDepth = resolveControlCenterPageDepth(page, crcEditorOpen);
+  const prevSheetDepthRef = useRef<number>(currentSheetDepth);
+  const sheetMotionDir = open
+    ? resolveSheetSubmenuMotion(prevSheetDepthRef.current, currentSheetDepth)
+    : "none";
+  useEffect(() => {
+    prevSheetDepthRef.current = currentSheetDepth;
+  }, [currentSheetDepth, open]);
   const [crcEditingItem, setCrcEditingItem] = useState<CustomRemoteComboItem | null>(null);
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
   const observedHostOtaRef = useRef(false);
+  const autoCheckedHostOtaRef = useRef<string | null>(null);
+  const hostOtaCheckSeqRef = useRef(0);
+  const activeHostIdRef = useRef(activeHost?.host_id ?? "");
+  activeHostIdRef.current = activeHost?.host_id ?? "";
+  const checkingHostOtaRef = useRef(checkingHostOta);
+  checkingHostOtaRef.current = checkingHostOta;
   const handoffHoldRef = useRef(handoffHold);
   handoffHoldRef.current = handoffHold;
   const remoteHostUpdateStatusRef = useRef(remoteHostUpdateStatus);
   remoteHostUpdateStatusRef.current = remoteHostUpdateStatus;
+  useEffect(() => {
+    if (!open || page !== "host_ota") {
+      autoCheckedHostOtaRef.current = null;
+      return;
+    }
+    const hostId = activeHost?.host_id;
+    if (
+      !hostId ||
+      !activeHost?.supports_remote_ota ||
+      !activeHost?.connected ||
+      remoteHostUpdateStatus != null ||
+      checkingHostOtaRef.current ||
+      triggeringHostOta ||
+      handoffHold ||
+      autoCheckedHostOtaRef.current === hostId
+    ) {
+      return;
+    }
+    autoCheckedHostOtaRef.current = hostId;
+    const seq = ++hostOtaCheckSeqRef.current;
+    setCheckingHostOta(true);
+    void remoteApi
+      .checkRemoteHostUpdate(hostId)
+      .then((st) => {
+        if (activeHostIdRef.current === hostId) {
+          onUpdateRemoteHostUpdateStatus?.(st);
+        }
+      })
+      .catch(() => {
+        // Silent auto-check failure; user can still tap manual check for explicit feedback.
+      })
+      .finally(() => {
+        if (hostOtaCheckSeqRef.current === seq) {
+          setCheckingHostOta(false);
+        }
+      });
+  }, [
+    open,
+    page,
+    activeHost?.host_id,
+    activeHost?.supports_remote_ota,
+    activeHost?.connected,
+    remoteHostUpdateStatus,
+    triggeringHostOta,
+    handoffHold,
+    onUpdateRemoteHostUpdateStatus,
+  ]);
   useEffect(() => {
     if (!open || page !== "host_ota") {
       observedHostOtaRef.current = false;
@@ -1144,6 +1208,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
         onWheel={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
       >
+        <AnimatedSheetStage
+          pageKey={`${page}:${crcEditorOpen ? "editor" : "view"}`}
+          direction={sheetMotionDir}
+          panelClassName="ku-control-sheet-panel"
+        >
         {page === "main" && (
           <>
             {renderBackHeader(activeHost.host_name || activeTarget.name)}
@@ -3622,14 +3691,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 </>
               )}
 
-              {gamepadPluginEnabled && (
-                <div className="kr-kuku-row-item">
-                  <span>{t("kuku.periphGamepad")}</span>
-                  <span style={{ fontSize: 12.5, color: gamepadConnected ? "var(--ku-good)" : "var(--muted-foreground)" }}>
-                    {gamepadConnected ? t("kuku.periphConnected") : t("kuku.periphNone")}
-                  </span>
-                </div>
-              )}
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.periphGamepad")}</span>
+                <span style={{ fontSize: 12.5, color: gamepadConnected ? "var(--ku-good)" : "var(--muted-foreground)" }}>
+                  {gamepadConnected ? t("kuku.periphConnected") : t("kuku.periphNone")}
+                </span>
+              </div>
             </div>
 
             <div className="kr-kuku-card-group">
@@ -4749,6 +4816,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             </div>
           </>
         )}
+        </AnimatedSheetStage>
       </Card>
     </div>
   );

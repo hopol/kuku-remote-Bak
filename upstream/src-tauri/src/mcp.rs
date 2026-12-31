@@ -286,8 +286,8 @@ impl McpBackendHost for TauriMcpBackendHost {
                         "platform": cli.host_platform,
                         "online": true,
                         "connected": true,
-                        "transport_kind": cli.transport_kind,
-                        "rtt_ms": cli.handshake_rtt_ms,
+                        "transport_kind": cli.active_transport_kind(),
+                        "rtt_ms": cli.live_rtt_ms(),
                         "targets": cli.cached_targets(),
                     }));
                 }

@@ -677,10 +677,62 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
   const observedHostOtaRef = useRef(false);
+  const autoCheckedHostOtaRef = useRef<string | null>(null);
+  const hostOtaCheckSeqRef = useRef(0);
+  const activeHostIdRef = useRef(activeHost?.host_id ?? "");
+  activeHostIdRef.current = activeHost?.host_id ?? "";
+  const checkingHostOtaRef = useRef(checkingHostOta);
+  checkingHostOtaRef.current = checkingHostOta;
   const handoffHoldRef = useRef(handoffHold);
   handoffHoldRef.current = handoffHold;
   const remoteHostUpdateStatusRef = useRef(remoteHostUpdateStatus);
   remoteHostUpdateStatusRef.current = remoteHostUpdateStatus;
+  useEffect(() => {
+    if (openMenu !== "control") {
+      autoCheckedHostOtaRef.current = null;
+      return;
+    }
+    const hostId = activeHost?.host_id;
+    if (
+      !hostId ||
+      !activeHost?.supports_remote_ota ||
+      !activeHost?.connected ||
+      remoteHostUpdateStatus != null ||
+      checkingHostOtaRef.current ||
+      triggeringHostOta ||
+      handoffHold ||
+      autoCheckedHostOtaRef.current === hostId
+    ) {
+      return;
+    }
+    autoCheckedHostOtaRef.current = hostId;
+    const seq = ++hostOtaCheckSeqRef.current;
+    setCheckingHostOta(true);
+    void remoteApi
+      .checkRemoteHostUpdate(hostId)
+      .then((st) => {
+        if (activeHostIdRef.current === hostId) {
+          onUpdateRemoteHostUpdateStatus?.(st);
+        }
+      })
+      .catch(() => {
+        // Silent auto-check failure; user can still click manual check for explicit feedback.
+      })
+      .finally(() => {
+        if (hostOtaCheckSeqRef.current === seq) {
+          setCheckingHostOta(false);
+        }
+      });
+  }, [
+    openMenu,
+    activeHost?.host_id,
+    activeHost?.supports_remote_ota,
+    activeHost?.connected,
+    remoteHostUpdateStatus,
+    triggeringHostOta,
+    handoffHold,
+    onUpdateRemoteHostUpdateStatus,
+  ]);
   useEffect(() => {
     if (openMenu !== "control") {
       observedHostOtaRef.current = false;
@@ -3112,19 +3164,30 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   </span>
                   {activeHost.connected && barLayout.showHudInline && (
                     <span className="kr-pro-hud-inline">
+                      {showHudStats && (
+                        <>
+                          <span
+                            className="kr-pro-hud-metric kr-pro-hud-fps"
+                            title={t("stage.hudFpsTooltip", {
+                              fps: liveFpsVal,
+                              target: targetFps,
+                            })}
+                          >
+                            {streamStale ? "0 FPS" : liveFpsVal > 0 ? `${liveFpsVal} FPS` : "LIVE"}
+                          </span>
+                          <span className="kr-pro-hud-sep">·</span>
+                        </>
+                      )}
                       <span
-                        className="kr-pro-hud-metric"
-                        title={t("stage.hudFpsTooltip", {
-                          fps: liveFpsVal,
-                          target: targetFps,
-                        })}
-                      >
-                        {streamStale ? "0 FPS" : liveFpsVal > 0 ? `${liveFpsVal} FPS` : "LIVE"}
-                      </span>
-                      <span className="kr-pro-hud-sep">·</span>
-                      <span
-                        className="kr-pro-hud-metric"
-                        style={{ color: signalBars === 1 ? "#ef4444" : undefined }}
+                        className="kr-pro-hud-metric kr-pro-hud-rtt"
+                        style={{
+                          color:
+                            effRtt > 150
+                              ? "#ef4444"
+                              : effRtt >= 65
+                              ? "#D97706"
+                              : undefined,
+                        }}
                         title={t("stage.hudRttTooltip", {
                           rtt: effRtt || 1,
                         })}
@@ -3148,8 +3211,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </span>
                         </>
                       )}
-                      {showHudStats && liveSpeedKbps > 1 && barLayout.showHudSpeed && (
-                        <span className="kr-pro-hud-speed">· {liveSpeedText}</span>
+                      {showHudStats && barLayout.showHudSpeed && (
+                        <>
+                          <span className="kr-pro-hud-sep">·</span>
+                          <span className="kr-pro-hud-speed">{liveSpeedText}</span>
+                        </>
                       )}
                       {dataSaver && (
                         <>
@@ -3399,6 +3465,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               defaultPort={endpointDefaultPort}
                               selectedAddr={preferredEndpoint}
                               isForceRelay={deviceRouteMode === "force_relay"}
+                              liveRttMs={effRtt}
                               align="end"
                               showAddCustom={Boolean(onAddCustomEndpoint)}
                               onShowToast={onShowToast}
@@ -4061,13 +4128,59 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 </Button>
               )}
 
-              {viewOnlyMode && (
-                <Button variant="ghost" size="xs"
+              {onToggleViewOnlyMode && (
+                <Button
+                  variant="ghost"
+                  size="xs"
                   type="button"
-                  className="kr-pro-badge-pill"
+                  className={`kr-pro-badge-pill${viewOnlyMode ? " accent" : ""}`}
+                  aria-pressed={viewOnlyMode}
+                  title={
+                    viewOnlyMode
+                      ? t("stage.proViewOnlySwitchToControlTitle")
+                      : t("stage.proControllingSwitchToViewOnlyTitle")
+                  }
+                  aria-label={
+                    viewOnlyMode
+                      ? t("stage.proViewOnlySwitchToControlTitle")
+                      : t("stage.proControllingSwitchToViewOnlyTitle")
+                  }
                   onClick={onToggleViewOnlyMode}
+                  style={{ gap: 4, flexShrink: 0 }}
                 >
-                  {t("stage.proViewOnly")}
+                  {viewOnlyMode ? (
+                    <svg
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+                      <circle cx="12" cy="12" r="3" />
+                    </svg>
+                  ) : (
+                    <svg
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="m4 4 7.07 17 2.51-7.39L21 11.07z" />
+                    </svg>
+                  )}
+                  <span className={viewOnlyMode ? undefined : "kr-pro-compact-hide"}>
+                    {viewOnlyMode ? t("stage.proViewOnlyShort") : t("stage.proControllingShort")}
+                  </span>
                 </Button>
               )}
 

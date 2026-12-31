@@ -366,7 +366,7 @@ impl ActiveRemoteSession {
         if self.client.is_local_lan_session() {
             "LAN"
         } else {
-            match self.transport_kind {
+            match self.client.active_transport_kind() {
                 TransportPathKind::DirectP2p => "Direct P2P",
                 TransportPathKind::OfficialRelay => "Official Relay",
                 TransportPathKind::SelfHostedRelay => "Self-Hosted Relay",
@@ -506,7 +506,7 @@ impl ActiveRemoteSession {
             host_id: self.host_id.clone(),
             session_uid: self.session_uid,
             existing_client: Arc::clone(&self.client),
-            transport_kind: self.transport_kind,
+            transport_kind: self.client.active_transport_kind(),
             source_node: self.source_node.clone(),
             hibernated: self.is_hibernated(),
             selected_target_id: self.selected_target_id.clone(),
@@ -529,6 +529,17 @@ impl ActiveRemoteSession {
         ui_port: Arc<LiteUiPort>,
         tx: UnboundedSender<LiteMsg>,
     ) {
+        // In-place `PathManager` migration on the same `Arc<KrpRemoteClient>`: update live
+        // transport metadata without tearing down pumps or calling `disconnect()`.
+        if Arc::ptr_eq(&self.client, &new_client) {
+            self.addr = new_client.active_addr();
+            self.transport_kind = transport_kind;
+            if probe_node.is_some() {
+                self.source_node = probe_node;
+            }
+            return;
+        }
+
         // 1) Stop old pump tasks first so tearing down old client never emits RemoteDisconnected.
         let _ = self.stop_tx.send(true);
 
@@ -558,7 +569,7 @@ impl ActiveRemoteSession {
         );
 
         // 5) Swap transport/client fields in-place while preserving `self.video_buf`.
-        self.addr = new_client.addr.clone();
+        self.addr = new_client.active_addr();
         self.transport_kind = transport_kind;
         if probe_node.is_some() {
             self.source_node = probe_node;
@@ -662,29 +673,7 @@ fn record_lite_silent_upgrade_failure(backend: &RemoteAppState, host_id: &str, s
 pub fn collect_lite_silent_upgrade_bookmark_addrs(
     bm: &kuku_remote::SavedHostBookmark,
 ) -> (Vec<String>, Vec<String>) {
-    let mut lan_addrs: Vec<String> = Vec::new();
-    let mut wan_addrs: Vec<String> = Vec::new();
-    let mut push_norm = |norm: String, scope: kuku_remote::vault::SavedHostEndpointScope| {
-        let dest = match scope {
-            kuku_remote::vault::SavedHostEndpointScope::LocalLan
-            | kuku_remote::vault::SavedHostEndpointScope::OverlayMesh => &mut lan_addrs,
-            kuku_remote::vault::SavedHostEndpointScope::Custom => &mut wan_addrs,
-        };
-        if !dest.iter().any(|a| a.eq_ignore_ascii_case(&norm)) {
-            dest.push(norm);
-        }
-    };
-    if let Some(norm) = kuku_remote::vault::normalize_direct_endpoint_candidate(&bm.addr) {
-        let scope = kuku_remote::vault::classify_endpoint_scope(&norm);
-        push_norm(norm, scope);
-    }
-    for ep in &bm.endpoints {
-        let Some(norm) = kuku_remote::vault::normalize_direct_endpoint_candidate(&ep.addr) else {
-            continue;
-        };
-        push_norm(norm, ep.scope);
-    }
-    (lan_addrs, wan_addrs)
+    kuku_remote_backend::session_orchestrator::collect_silent_upgrade_bookmark_addrs(bm)
 }
 
 pub struct LiteSilentUpgradeSnapshot {
@@ -728,6 +717,7 @@ async fn try_lite_silent_upgrade_inner(
     if clean_hid.is_empty()
         || snap.hibernated
         || !snap.existing_client.is_connected()
+        || snap.existing_client.active_transport_kind() == TransportPathKind::DirectP2p
         || snap.transport_kind == TransportPathKind::DirectP2p
         || backend.device_route_override(&clean_hid)
             == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay)
@@ -760,6 +750,46 @@ async fn try_lite_silent_upgrade_inner(
 
     kuku_remote_backend::ops::ensure_active_cloud_lease_synced(&backend);
 
+    match kuku_remote_backend::session_orchestrator::try_inband_or_prepare_silent_upgrade(
+        &snap.existing_client,
+        None,
+    )
+    .await
+    {
+        kuku_remote_backend::session_orchestrator::SilentUpgradePrecheck::UpgradedInPlace(_) => {
+            let max_height_px = crate::ui_remote::stream_quality_max_height_px(
+                snap.quality_preset,
+                snap.data_saver,
+            );
+            let _ = snap
+                .existing_client
+                .set_stream_quality_with_saver(
+                    &snap.selected_target_id,
+                    snap.quality_preset,
+                    Some(snap.max_fps),
+                    max_height_px,
+                    None,
+                    Some(true),
+                    Some(snap.yuv444_enabled && !snap.data_saver),
+                    Some(snap.data_saver),
+                )
+                .await;
+            let _ = tx.send(LiteMsg::RemoteUpgraded {
+                host_id: clean_hid,
+                session_uid: snap.session_uid,
+                new_client: crate::state::DebugClientRef(Arc::clone(&snap.existing_client)),
+                transport_kind: TransportPathKind::DirectP2p,
+                probe_node: snap.source_node,
+            });
+            ui_port.wake();
+            return;
+        }
+        kuku_remote_backend::session_orchestrator::SilentUpgradePrecheck::DeferredForLiveWorkloads => {
+            return;
+        }
+        kuku_remote_backend::session_orchestrator::SilentUpgradePrecheck::ProceedWithDirectProbe => {}
+    }
+
     let pin_opt = backend.bookmarks.read().ok().and_then(|bms| {
         bms.iter()
             .find(|b| b.host_id == clean_hid)
@@ -782,7 +812,8 @@ async fn try_lite_silent_upgrade_inner(
         .unwrap_or((None, None, None));
 
     let active_sh = kuku_remote_backend::ops::resolve_preferred_self_hosted_relay(&backend, None);
-    let active_sh_id = (snap.transport_kind == TransportPathKind::SelfHostedRelay)
+    let active_sh_id = (snap.existing_client.active_transport_kind()
+        == TransportPathKind::SelfHostedRelay)
         .then(|| {
             let relays = backend
                 .self_hosted_relays
@@ -792,7 +823,7 @@ async fn try_lite_silent_upgrade_inner(
             kuku_remote::cloud::match_self_hosted_relay_id_by_addr(
                 &relays,
                 active_sh.as_ref(),
-                &snap.existing_client.addr,
+                &snap.existing_client.active_addr(),
             )
         })
         .flatten();
@@ -869,8 +900,8 @@ async fn try_lite_silent_upgrade_inner(
     });
 
     let same_lan_peer = kuku_remote::is_endpoint_on_local_lan(
-        &snap.existing_client.addr,
-        snap.existing_client.via_relay,
+        &snap.existing_client.active_addr(),
+        snap.existing_client.active_via_relay(),
     ) || probe_node
         .lan_addrs
         .iter()
@@ -922,7 +953,9 @@ async fn try_lite_silent_upgrade_inner(
         }
     };
 
-    if !snap.existing_client.is_connected() {
+    if !snap.existing_client.is_connected()
+        || snap.existing_client.has_disruptive_live_workloads()
+    {
         direct_client.disconnect();
         return;
     }
@@ -943,10 +976,24 @@ async fn try_lite_silent_upgrade_inner(
         let r = snap.existing_client.live_rtt_ms();
         (r > 0).then_some(r)
     };
-    let direct_rtt = {
+    let mut direct_rtt = {
         let r = direct_client.live_rtt_ms();
         (r > 0).then_some(r)
     };
+    let prev_is_relay = !matches!(snap.transport_kind, TransportPathKind::DirectP2p);
+    if prev_is_relay
+        && !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
+            snap.transport_kind,
+            relay_rtt,
+            direct_rtt,
+        )
+    {
+        // Cold `handshake_rtt_ms` immediately after `smart_connect` includes E2EE/Hello/Welcome
+        // + NAT punch wakeup. Measure one steady-state WS Ping/Pong RTT before rejecting P2P.
+        direct_rtt = direct_client
+            .probe_steady_rtt_ms(std::time::Duration::from_millis(400))
+            .await;
+    }
     if !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
         snap.transport_kind,
         relay_rtt,
@@ -1010,7 +1057,9 @@ async fn try_lite_silent_upgrade_inner(
         return;
     }
 
-    if !snap.existing_client.is_connected() {
+    if !snap.existing_client.is_connected()
+        || snap.existing_client.has_disruptive_live_workloads()
+    {
         direct_client.disconnect();
         return;
     }
@@ -1085,7 +1134,7 @@ pub async fn connect_direct(
         }
     };
 
-    let transport_kind = client.transport_kind;
+    let transport_kind = client.active_transport_kind();
     let bookmark_pin = (!client.trusted_device_enrolled)
         .then_some(clean_pin.as_deref())
         .flatten()

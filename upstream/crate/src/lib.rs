@@ -23,6 +23,7 @@ pub mod mobile_antifraud;
 pub mod net_profile;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) mod nvenc_abi;
+pub mod p2p;
 pub mod p2p_config;
 #[cfg(feature = "piv")]
 pub mod piv;
@@ -118,7 +119,8 @@ pub use cloud::{
 #[cfg(feature = "cloud")]
 pub use cloud::{
     AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
-    PersistedCloudSession, VaultPutResult, clear_cloud_session, http_base_to_ws_signal,
+    PersistedCloudSession, RelayNodePoolMeta, VaultPutResult, cached_official_relay_pool_meta,
+    clear_cloud_session, http_base_to_ws_signal,
     init_cloud_authority_cache_dir, load_cloud_session, probe_direct_p2p_only,
     probe_direct_p2p_only_with_self_hosted, save_cloud_session,
     select_nearest_official_relay_node, set_active_cloud_lease, set_trusted_cloud_authority_pubkey,

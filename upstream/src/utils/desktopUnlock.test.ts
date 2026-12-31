@@ -1,6 +1,9 @@
 import {
   buildUpdatedDesktopUnlockPreference,
+  DESKTOP_UNLOCK_PROBE_BUDGET_MS,
+  DESKTOP_UNLOCK_WAIT_MS,
   isDesktopUnlockHostKind,
+  resolveEffectiveDesktopUnlockPreference,
   unlockDesktopVerified,
   unlockOnFirstFrame,
 } from "./desktopUnlock.ts";
@@ -210,7 +213,8 @@ describe("desktopUnlock", () => {
 
     const origNow = performance.now.bind(performance);
     let tick = 0;
-    (performance as { now: () => number }).now = () => (tick++ === 0 ? 100 : 4200);
+    (performance as { now: () => number }).now = () =>
+      tick++ === 0 ? 100 : 100 + DESKTOP_UNLOCK_PROBE_BUDGET_MS + 100;
     const timeoutCalls: Array<string | null> = [];
     try {
       await unlockOnFirstFrame(
@@ -229,6 +233,39 @@ describe("desktopUnlock", () => {
     assert.deepEqual(timeoutCalls, [null]);
   });
 
+  it("returns retry_probe when lockscreen probe is waiting and never replays password", async () => {
+    assert.equal(DESKTOP_UNLOCK_WAIT_MS, 18000);
+    const waitingCalls: Array<string | null> = [];
+    const res = await unlockOnFirstFrame(
+      "h1",
+      "display-0",
+      { enabled: true, password: "secret", hostKey: "pk1" },
+      () => true,
+      async (_h, _t, _k, pwd) => {
+        waitingCalls.push(pwd);
+        return null;
+      }
+    );
+    assert.equal(res, "retry_probe");
+    assert.deepEqual(waitingCalls, [null]);
+
+    // Expired wait deadline stops retrying even when host returns waiting (`null`)
+    const expiredCalls: Array<string | null> = [];
+    const expiredRes = await unlockOnFirstFrame(
+      "h1",
+      "display-0",
+      { enabled: true, password: "secret", hostKey: "pk1" },
+      () => true,
+      async (_h, _t, _k, pwd) => {
+        expiredCalls.push(pwd);
+        return null;
+      },
+      0
+    );
+    assert.equal(expiredRes, undefined);
+    assert.deepEqual(expiredCalls, [null]);
+  });
+
   it("returns explicit outcomes for manual verified unlock", async () => {
     assert.equal(
       await unlockDesktopVerified("h1", "d0", undefined, "pw", async () => true),
@@ -240,6 +277,10 @@ describe("desktopUnlock", () => {
     );
     assert.equal(
       await unlockDesktopVerified("h1", "d0", "pk1", "pw", async () => false),
+      "not_ready"
+    );
+    assert.equal(
+      await unlockDesktopVerified("h1", "d0", "pk1", "pw", async () => null),
       "not_ready"
     );
     assert.equal(
@@ -255,5 +296,53 @@ describe("desktopUnlock", () => {
       "submitted"
     );
     assert.deepEqual(calls, [null, "pw"]);
+  });
+
+  it("backfills legacy unbound hostKey only for matching paired host while preserving existing key", () => {
+    const pair = { host: "h1", key: "pk-new" };
+    // Legacy <=0.1.9.044 enabled entry missing hostKey backfills verified unlockPair.key
+    assert.deepEqual(
+      resolveEffectiveDesktopUnlockPreference(
+        "h1",
+        { enabled: true, password: "secret" },
+        pair
+      ),
+      { enabled: true, password: "secret", hostKey: "pk-new" }
+    );
+    // Existing bound hostKey is preserved without being overwritten
+    assert.deepEqual(
+      resolveEffectiveDesktopUnlockPreference(
+        "h1",
+        { enabled: true, password: "secret", hostKey: "pk-pinned" },
+        pair
+      ),
+      { enabled: true, password: "secret", hostKey: "pk-pinned" }
+    );
+    // Disabled, empty password, or mismatched host never backfills
+    assert.deepEqual(
+      resolveEffectiveDesktopUnlockPreference(
+        "h1",
+        { enabled: false, password: "secret" },
+        pair
+      ),
+      { enabled: false, password: "secret" }
+    );
+    assert.deepEqual(
+      resolveEffectiveDesktopUnlockPreference(
+        "h1",
+        { enabled: true, password: "" },
+        pair
+      ),
+      { enabled: true, password: "" }
+    );
+    assert.deepEqual(
+      resolveEffectiveDesktopUnlockPreference(
+        "h1",
+        { enabled: true, password: "secret" },
+        { host: "h2", key: "pk-other" }
+      ),
+      { enabled: true, password: "secret" }
+    );
+    assert.equal(resolveEffectiveDesktopUnlockPreference("h1", undefined, pair), undefined);
   });
 });

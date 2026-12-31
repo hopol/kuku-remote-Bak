@@ -962,20 +962,20 @@ fn ohos_upsert_self_hosted_relay_nodes(
 }
 
 fn to_connected_host_view(cli: &Arc<KrpRemoteClient>) -> ConnectedHostView {
-    let direct_network = cli.direct_network();
+    let direct_network = cli.active_direct_network();
     ConnectedHostView {
         host_id: cli.host_id.clone(),
         host_name: cli.current_host_name(),
         host_platform: cli.host_platform.clone(),
-        addr: cli.addr.clone(),
+        addr: cli.active_addr(),
         connected: cli.is_connected(),
-        transport_kind: cli.transport_kind,
+        transport_kind: cli.active_transport_kind(),
         rtt_ms: cli.live_rtt_ms().max(cli.handshake_rtt_ms),
         policy: cli.cached_policy(),
         targets: cli.cached_targets(),
         is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
         direct_network,
-        effective_encryption_mode: cli.effective_encryption_mode,
+        effective_encryption_mode: cli.active_effective_encryption_mode(),
     }
 }
 
@@ -4026,7 +4026,7 @@ impl OhosRemoteRuntime {
                 if let Ok(map) = self.clients.lock()
                     && let Some(existing) = map
                         .values()
-                        .find(|c| c.is_connected() && c.addr == clean_addr)
+                        .find(|c| c.is_connected() && c.active_addr() == clean_addr)
                 {
                     return serde_json::to_value(to_connected_host_view(existing))
                         .map_err(|e| e.to_string());
@@ -4243,7 +4243,7 @@ impl OhosRemoteRuntime {
                     .and_then(|map| map.get(host_id).cloned())
                     .filter(|c| c.is_connected());
                 let is_healthy_direct_p2p = existing_opt.as_ref().is_some_and(|existing| {
-                    existing.transport_kind == TransportPathKind::DirectP2p
+                    existing.active_transport_kind() == TransportPathKind::DirectP2p
                         && existing.frames.has_decodable_initial_frame()
                 });
                 if is_healthy_direct_p2p && !has_private_sh {
@@ -4582,7 +4582,7 @@ impl OhosRemoteRuntime {
                 } else {
                     "connected"
                 };
-                let direct_network = cli.direct_network();
+                let direct_network = cli.active_direct_network();
                 let meta = RemoteSessionLiveMeta {
                     cursor_css: cur.shape.as_css_cursor().to_owned(),
                     cursor_visible: cur.visible,
@@ -4593,11 +4593,11 @@ impl OhosRemoteRuntime {
                     clipboard_text: clip.map(|(_, t)| t),
                     live_rtt_ms: cli.live_rtt_ms(),
                     udp_active: cli.is_udp_active(),
-                    transport_kind: cli.transport_kind,
-                    addr: cli.addr.clone(),
+                    transport_kind: cli.active_transport_kind(),
+                    addr: cli.active_addr(),
                     is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
                     direct_network,
-                    effective_encryption_mode: cli.effective_encryption_mode,
+                    effective_encryption_mode: cli.active_effective_encryption_mode(),
                     local_nic_hash: compute_local_nic_hash_cached(),
                     capture_ms: telem.capture_ms,
                     encode_ms: telem.encode_ms,
@@ -7663,8 +7663,8 @@ impl OhosRemoteRuntime {
         let client_name = self.current_device_name();
         let os_tag = self.os_platform_tag();
 
-        if existing.transport_kind == TransportPathKind::DirectP2p {
-            if is_private_lan_endpoint_str(&existing.addr) {
+        if existing.active_transport_kind() == TransportPathKind::DirectP2p {
+            if is_private_lan_endpoint_str(&existing.active_addr()) {
                 if !existing.is_udp_active() || nic_changed {
                     self.try_throttled_udp_rebind(clean_hid, &existing, nic_changed);
                 }
@@ -7673,51 +7673,79 @@ impl OhosRemoteRuntime {
             if nic_changed
                 && let Some(lan_addr) =
                     kuku_remote::discovery::probe_lan_peer_instant(clean_hid, &[], 180).await
-                && let Ok(Ok(lan_client)) = tokio::time::timeout(
-                    Duration::from_millis(650),
-                    KrpRemoteClient::connect_with_account(
-                        &lan_addr,
-                        &client_name,
-                        &os_tag,
-                        pin_opt,
-                        snap.access_token.clone(),
-                        effective_uid,
-                    ),
-                )
-                .await
             {
-                if lan_client.host_id == clean_hid {
-                    lan_client.clone_stream_state_from(&existing).await;
-                    let mut view = to_connected_host_view(&lan_client);
-                    view.transport_kind = TransportPathKind::DirectP2p;
-                    let mut swapped = false;
-                    if let Ok(mut map) = self.clients.lock()
-                        && map
-                            .get(clean_hid)
-                            .is_some_and(|cur| Arc::ptr_eq(cur, &existing) && cur.is_connected())
-                    {
-                        map.insert(clean_hid.to_owned(), Arc::clone(&lan_client));
-                        swapped = true;
-                    }
-                    if swapped {
-                        self.reset_silent_upgrade_backoff(clean_hid);
-                        let prev_kind = existing.transport_kind;
-                        existing.disconnect();
-                        self.events.emit(
-                            "remote-hosts-transport-updated",
-                            json!({
-                                "host_id": lan_client.host_id,
-                                "transport_kind": lan_client.transport_kind,
-                                "is_lan": view.is_lan,
-                                "direct_network": view.direct_network,
-                                "addr": lan_client.addr,
-                                "promoted_from": prev_kind,
-                            }),
-                        );
-                        return Ok(Some(view));
-                    }
+                if existing.supports_inband_path_migration()
+                    && let Ok(mig_snap) = existing
+                        .migrate_to_endpoint_inband(
+                            Some(&lan_addr),
+                            TransportPathKind::DirectP2p,
+                            true,
+                        )
+                        .await
+                {
+                    self.reset_silent_upgrade_backoff(clean_hid);
+                    let view = to_connected_host_view(&existing);
+                    self.events.emit(
+                        "remote-hosts-transport-updated",
+                        json!({
+                            "host_id": existing.host_id,
+                            "transport_kind": TransportPathKind::DirectP2p,
+                            "is_lan": view.is_lan,
+                            "direct_network": view.direct_network,
+                            "addr": mig_snap.addr,
+                            "promoted_from": TransportPathKind::DirectP2p,
+                        }),
+                    );
+                    return Ok(Some(view));
                 }
-                lan_client.disconnect();
+                if !existing.has_disruptive_live_workloads()
+                    && let Ok(Ok(lan_client)) = tokio::time::timeout(
+                        Duration::from_millis(650),
+                        KrpRemoteClient::connect_with_account(
+                            &lan_addr,
+                            &client_name,
+                            &os_tag,
+                            pin_opt,
+                            snap.access_token.clone(),
+                            effective_uid,
+                        ),
+                    )
+                    .await
+                {
+                    if lan_client.host_id == clean_hid && !existing.has_disruptive_live_workloads()
+                    {
+                        lan_client.clone_stream_state_from(&existing).await;
+                        let mut view = to_connected_host_view(&lan_client);
+                        view.transport_kind = TransportPathKind::DirectP2p;
+                        let mut swapped = false;
+                        if let Ok(mut map) = self.clients.lock()
+                            && map
+                                .get(clean_hid)
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &existing) && cur.is_connected())
+                        {
+                            map.insert(clean_hid.to_owned(), Arc::clone(&lan_client));
+                            swapped = true;
+                        }
+                        if swapped {
+                            self.reset_silent_upgrade_backoff(clean_hid);
+                            let prev_kind = existing.active_transport_kind();
+                            existing.disconnect();
+                            self.events.emit(
+                                "remote-hosts-transport-updated",
+                                json!({
+                                    "host_id": lan_client.host_id,
+                                    "transport_kind": lan_client.active_transport_kind(),
+                                    "is_lan": view.is_lan,
+                                    "direct_network": view.direct_network,
+                                    "addr": lan_client.active_addr(),
+                                    "promoted_from": prev_kind,
+                                }),
+                            );
+                            return Ok(Some(view));
+                        }
+                    }
+                    lan_client.disconnect();
+                }
             }
             if !existing.is_udp_active() || nic_changed {
                 self.try_throttled_udp_rebind(clean_hid, &existing, nic_changed);
@@ -7795,13 +7823,13 @@ impl OhosRemoteRuntime {
             ext: kuku_proto::KrpExtBag::new(),
         };
 
-        let active_sh_id = (existing.transport_kind == TransportPathKind::SelfHostedRelay)
+        let active_sh_id = (existing.active_transport_kind() == TransportPathKind::SelfHostedRelay)
             .then(|| {
                 let relays = load_self_hosted_relays(&dir);
                 kuku_remote::cloud::match_self_hosted_relay_id_by_addr(
                     &relays,
                     active_sh.as_ref(),
-                    &existing.addr,
+                    &existing.active_addr(),
                 )
             })
             .flatten();
@@ -7813,6 +7841,32 @@ impl OhosRemoteRuntime {
                 .as_deref()
                 .is_some_and(|m| m.trim().eq_ignore_ascii_case("relay_only"))
         }) {
+            return Ok(None);
+        }
+
+        if existing.supports_inband_path_migration() {
+            let prev_kind = existing.active_transport_kind();
+            if let Ok(mig_snap) = existing
+                .migrate_to_endpoint_inband(None, TransportPathKind::DirectP2p, true)
+                .await
+            {
+                self.reset_silent_upgrade_backoff(clean_hid);
+                let view = to_connected_host_view(&existing);
+                self.events.emit(
+                    "remote-hosts-transport-updated",
+                    json!({
+                        "host_id": existing.host_id,
+                        "transport_kind": TransportPathKind::DirectP2p,
+                        "is_lan": view.is_lan,
+                        "direct_network": view.direct_network,
+                        "addr": mig_snap.addr,
+                        "promoted_from": prev_kind,
+                    }),
+                );
+                return Ok(Some(view));
+            }
+        }
+        if existing.has_disruptive_live_workloads() {
             return Ok(None);
         }
 
@@ -7859,12 +7913,27 @@ impl OhosRemoteRuntime {
             let r = existing.live_rtt_ms();
             (r > 0).then_some(r)
         };
-        let direct_rtt = {
+        let mut direct_rtt = {
             let r = direct_client.live_rtt_ms();
             (r > 0).then_some(r)
         };
+        let existing_kind = existing.active_transport_kind();
+        let prev_is_relay = !matches!(existing_kind, TransportPathKind::DirectP2p);
+        if prev_is_relay
+            && !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
+                existing_kind,
+                relay_rtt,
+                direct_rtt,
+            )
+        {
+            // Cold `handshake_rtt_ms` immediately after `smart_connect` includes E2EE/Hello/Welcome
+            // + NAT punch wakeup. Measure one steady-state WS Ping/Pong RTT before rejecting P2P.
+            direct_rtt = direct_client
+                .probe_steady_rtt_ms(Duration::from_millis(400))
+                .await;
+        }
         if !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
-            existing.transport_kind,
+            existing_kind,
             relay_rtt,
             direct_rtt,
         ) {
@@ -7873,7 +7942,7 @@ impl OhosRemoteRuntime {
                 "net.p2p",
                 &format!(
                     "silent_upgrade rejected due to degraded P2P RTT target={clean_hid} prev_kind={:?} relay_rtt={:?}ms direct_rtt={:?}ms",
-                    existing.transport_kind, relay_rtt, direct_rtt
+                    existing_kind, relay_rtt, direct_rtt
                 ),
             );
             self.record_silent_upgrade_failure(clean_hid, Instant::now());
@@ -7896,6 +7965,10 @@ impl OhosRemoteRuntime {
         }
         let mut view = to_connected_host_view(&direct_client);
         view.transport_kind = TransportPathKind::DirectP2p;
+        if existing.has_disruptive_live_workloads() {
+            direct_client.disconnect();
+            return Ok(None);
+        }
 
         let mut swapped = false;
         if let Ok(mut map) = self.clients.lock()
@@ -7908,16 +7981,16 @@ impl OhosRemoteRuntime {
         }
         if swapped {
             self.reset_silent_upgrade_backoff(clean_hid);
-            let prev_kind = existing.transport_kind;
+            let prev_kind = existing.active_transport_kind();
             existing.disconnect();
             self.events.emit(
                 "remote-hosts-transport-updated",
                 json!({
                     "host_id": direct_client.host_id,
-                    "transport_kind": direct_client.transport_kind,
+                    "transport_kind": direct_client.active_transport_kind(),
                     "is_lan": view.is_lan,
                     "direct_network": view.direct_network,
-                    "addr": direct_client.addr,
+                    "addr": direct_client.active_addr(),
                     "promoted_from": prev_kind,
                 }),
             );

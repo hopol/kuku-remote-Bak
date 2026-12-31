@@ -13,6 +13,7 @@ piv = []
 piv-mock = ["piv"]
 ssh-fallback = ["dep:russh"]
 store-channel = []
+p2p-sim-test = []
 
 [dependencies]
 argon2.workspace = true

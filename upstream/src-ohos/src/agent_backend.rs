@@ -1390,7 +1390,10 @@ impl OhosAgentHostBackend {
                     target_count: 1,
                     running_count: usize::from(beacon_self.is_runtime_capture_ready()),
                     account_id_hint: hint,
-                    candidate_addrs: Vec::new(),
+                    candidate_addrs: kuku_remote::p2p::candidate::collect_local_beacon_candidate_addrs(
+                        port,
+                        beacon_self.allow_overlay_lan_direct(),
+                    ),
                 }
             }),
             shutdown_rx,

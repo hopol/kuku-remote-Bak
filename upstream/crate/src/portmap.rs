@@ -964,6 +964,14 @@ fn try_upnp_igd(
         return None;
     }
 
+    let igd_local_v4 = match igd_addr.ip() {
+        IpAddr::V4(g4) => crate::p2p::env::NetworkEnvManager::global()
+            .current_snapshot()
+            .matching_physical_v4_for_gateway(g4)
+            .unwrap_or(local_v4),
+        IpAddr::V6(_) => local_v4,
+    };
+
     let map_proto = |proto: &str, start_ext_port: u16| -> Option<u16> {
         let mut candidate_port = start_ext_port;
         let mut lease_secs = LEASE_LIFETIME_SECS;
@@ -980,7 +988,7 @@ fn try_upnp_igd(
                  <NewExternalPort>{candidate_port}</NewExternalPort>\
                  <NewProtocol>{proto}</NewProtocol>\
                  <NewInternalPort>{krp_port}</NewInternalPort>\
-                 <NewInternalClient>{local_v4}</NewInternalClient>\
+                 <NewInternalClient>{igd_local_v4}</NewInternalClient>\
                  <NewEnabled>1</NewEnabled>\
                  <NewPortMappingDescription>KuKu Remote P2P</NewPortMappingDescription>\
                  <NewLeaseDuration>{lease_secs}</NewLeaseDuration>\
@@ -1147,11 +1155,15 @@ pub fn refresh_router_port_mapping_blocking(krp_port: u16) -> Option<PortMapSnap
     let (Some(local_v4), gateways) = discover_candidate_gateways_and_local_v4() else {
         return None;
     };
+    let env_snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
     let nic_hash = crate::discovery::cached_or_compute_local_nic_hash();
     let suggested_ext_port = choose_suggested_external_port(krp_port, nic_hash);
     let mut winner: Option<(PortMapSnapshot, ActiveMappingHandle)> = None;
     for gw in gateways.into_iter().take(4) {
-        if let Some(res) = try_nat_pmp_or_pcp(local_v4, gw, krp_port, suggested_ext_port) {
+        let gw_local_v4 = env_snap
+            .matching_physical_v4_for_gateway(gw)
+            .unwrap_or(local_v4);
+        if let Some(res) = try_nat_pmp_or_pcp(gw_local_v4, gw, krp_port, suggested_ext_port) {
             winner = Some(res);
             break;
         }

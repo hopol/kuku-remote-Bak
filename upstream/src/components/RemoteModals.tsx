@@ -19,6 +19,7 @@ import { normalizeLocaleCode } from "../i18n/localeUtils";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import { SelfHostedRelayQuickDeployCard } from "./SelfHostedRelayDeployModal";
 import { KrSelect } from "./KrSelect";
+import { relayPoolShortTag, sortRelayNodesByPool } from "../utils/relayPoolTier";
 import { localizeSelfHostedFallbackDetail } from "../utils/errorLocalizer";
 import {
   decodeRelayQuickCodeSync,
@@ -1048,9 +1049,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     onChange={(val) => setSelectedOfficialNodeId(val)}
                     options={[
                       { value: "", label: t("hosts.officialNodeAuto") },
-                      ...officialNodes.map((node) => ({
+                      ...sortRelayNodesByPool(officialNodes).map((node) => ({
                         value: node.node_id,
-                        label: `${node.display_name} (${node.region}) · ${
+                        label: `[${relayPoolShortTag(node, t)}] ${node.display_name} (${node.region}) · ${
                           node.supports_http_tunnel ? "WSS + HTTPS" : "WSS"
                         }`,
                       })),

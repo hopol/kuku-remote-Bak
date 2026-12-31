@@ -22,6 +22,8 @@ pub const E2EE_HANDSHAKE_CLIENT_INIT: u8 = 0x01;
 pub const E2EE_HANDSHAKE_HOST_ACCEPT: u8 = 0x02;
 pub const E2EE_MEDIA_CLIENT_BIND: u8 = 0x11;
 pub const E2EE_MEDIA_HOST_BIND: u8 = 0x12;
+pub const E2EE_MIGRATE_CLIENT_BIND: u8 = 0x21;
+pub const E2EE_MIGRATE_HOST_BIND: u8 = 0x22;
 pub const E2EE_HANDSHAKE_LEN: usize = 34;
 
 pub const E2EE_SEALED_FRAME_MAGIC: u8 = 0x7F;
@@ -1033,6 +1035,96 @@ pub fn derive_media_lane_ciphers(
     host_tx.lock_relay_full_only();
     client_rx.lock_relay_full_only();
     Ok((client_bind, host_bind, host_tx, client_rx))
+}
+
+/// Returns `true` iff `frame` is a 34-byte `[0x7E, 0x21, cbind_mac(32B)]` in-session transport leg
+/// migration bind frame.
+#[inline]
+pub fn is_client_migration_bind_frame(frame: &[u8]) -> bool {
+    frame.len() == E2EE_HANDSHAKE_LEN
+        && frame[0] == E2EE_HANDSHAKE_MAGIC
+        && frame[1] == E2EE_MIGRATE_CLIENT_BIND
+}
+
+/// Derives fresh per-leg directional `ChaCha20-Poly1305` ciphers (`seq = 0`) and mutual `34`-byte
+/// bind tokens (`[0x7E, 0x21, cbind]`, `[0x7E, 0x22, hbind]`) from `(transcript_id, leg_id)`.
+///
+/// Security invariants:
+/// - Distinct keys per `leg_id` guarantee zero `(key, nonce)` reuse across hot-swapped legs.
+/// - When `is_relay_or_proxied` is `true`, all four returned cipher halves are irreversibly locked
+///   to [`kuku_proto::DirectCipherMode::Full`] (`0x7F` only) before any wire I/O can occur.
+#[allow(clippy::type_complexity)]
+pub fn derive_migration_leg_ciphers(
+    transcript_id: &[u8; 32],
+    leg_id: u64,
+    is_relay_or_proxied: bool,
+    negotiated_direct_cipher: kuku_proto::DirectCipherMode,
+) -> Result<
+    (
+        [u8; E2EE_HANDSHAKE_LEN],
+        [u8; E2EE_HANDSHAKE_LEN],
+        KrpE2eeHalfCipher,
+        KrpE2eeHalfCipher,
+        KrpE2eeHalfCipher,
+        KrpE2eeHalfCipher,
+    ),
+    String,
+> {
+    if leg_id == 0 {
+        return Err("refusing to derive migration leg keys for leg_id 0".to_owned());
+    }
+    if is_all_zero_32(transcript_id) {
+        return Err("refusing to derive migration leg keys from all-zero transcript_id".to_owned());
+    }
+    let prk = Salt::new(HKDF_SHA256, b"kuku-krp-e2ee-v2-path-mig-salt").extract(transcript_id);
+    let expand_32 = |label: &[u8]| -> Result<[u8; 32], String> {
+        let info = [label];
+        let okm = prk
+            .expand(&info, HkdfLen32)
+            .map_err(|_| "HKDF migration leg expand failed".to_owned())?;
+        let mut out = [0u8; 32];
+        okm.fill(&mut out)
+            .map_err(|_| "HKDF migration leg fill failed".to_owned())?;
+        Ok(out)
+    };
+    let c2h_key = expand_32(format!("kuku-krp-e2ee-v2-mig-c2h-{leg_id}").as_bytes())?;
+    let h2c_key = expand_32(format!("kuku-krp-e2ee-v2-mig-h2c-{leg_id}").as_bytes())?;
+    let c_mac = expand_32(format!("kuku-krp-e2ee-v2-mig-cbind-{leg_id}").as_bytes())?;
+    let h_mac = expand_32(format!("kuku-krp-e2ee-v2-mig-hbind-{leg_id}").as_bytes())?;
+
+    let mut client_bind = [0u8; E2EE_HANDSHAKE_LEN];
+    client_bind[0] = E2EE_HANDSHAKE_MAGIC;
+    client_bind[1] = E2EE_MIGRATE_CLIENT_BIND;
+    client_bind[2..34].copy_from_slice(&c_mac);
+
+    let mut host_bind = [0u8; E2EE_HANDSHAKE_LEN];
+    host_bind[0] = E2EE_HANDSHAKE_MAGIC;
+    host_bind[1] = E2EE_MIGRATE_HOST_BIND;
+    host_bind[2..34].copy_from_slice(&h_mac);
+
+    let mut client_tx = KrpE2eeHalfCipher::from_raw_key(&c2h_key)?;
+    let mut client_rx = KrpE2eeHalfCipher::from_raw_key(&h2c_key)?;
+    let mut host_tx = KrpE2eeHalfCipher::from_raw_key(&h2c_key)?;
+    let mut host_rx = KrpE2eeHalfCipher::from_raw_key(&c2h_key)?;
+    if is_relay_or_proxied {
+        client_tx.lock_relay_full_only();
+        client_rx.lock_relay_full_only();
+        host_tx.lock_relay_full_only();
+        host_rx.lock_relay_full_only();
+    } else {
+        client_tx.set_direct_cipher_mode(negotiated_direct_cipher)?;
+        client_rx.set_direct_cipher_mode(negotiated_direct_cipher)?;
+        host_tx.set_direct_cipher_mode(negotiated_direct_cipher)?;
+        host_rx.set_direct_cipher_mode(negotiated_direct_cipher)?;
+    }
+    Ok((
+        client_bind,
+        host_bind,
+        client_tx,
+        client_rx,
+        host_tx,
+        host_rx,
+    ))
 }
 
 /// Compiler-fence protected memory zeroization (`docs/11` §9.2).

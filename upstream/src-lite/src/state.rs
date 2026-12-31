@@ -308,7 +308,7 @@ impl std::fmt::Debug for DebugClientRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DebugClientRef")
             .field("host_id", &self.0.host_id)
-            .field("addr", &self.0.addr)
+            .field("addr", &self.0.active_addr())
             .finish()
     }
 }
@@ -2772,5 +2772,28 @@ mod tests {
         );
         // Closing the final remaining tab clears active host
         assert_eq!(next_active_host_after_remove(&[], 0, true, Some("h1")), None);
+    }
+
+    #[test]
+    fn bug_d10_01_03_04_lite_utf8_short_id_and_multitab_focus_without_disconnect() {
+        use super::short_id;
+
+        // BUG-D10-01: Multi-byte Chinese + Emoji host IDs never panic on UTF-8 char boundaries.
+        for sample in [
+            "",
+            "麒麟桌面",
+            "麒麟统信办公主机🔥测试节点编号1234567890",
+            "😀😃😄😁😆😅😂🤣😊😇🙂🙃😉😌😍🥰😘",
+        ] {
+            let shortened = short_id(sample);
+            assert!(shortened.is_char_boundary(shortened.len()));
+        }
+
+        // BUG-D10-03 & BUG-D10-04: Multi-tab remote sessions (>=2 simultaneous hosts) attach
+        // independently and re-selecting an already connected host returns (existing_idx, true)
+        // for focus/in-place reuse without tearing down other active tabs.
+        let tabs = ["host-win-1", "host-kylin-2", "host-mac-3"];
+        assert_eq!(plan_remote_tab_attach(&tabs, "host-kylin-2"), (1, true));
+        assert_eq!(plan_remote_tab_attach(&tabs, "host-linux-4"), (3, false));
     }
 }

@@ -3066,7 +3066,9 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
         }
         return;
     }
-    let effective_listening = listening || crate::keep_awake::is_keep_awake_forced();
+    let paused_on_battery = crate::keep_awake::is_keep_awake_paused_on_battery();
+    let effective_listening =
+        (listening && !paused_on_battery) || crate::keep_awake::is_keep_awake_forced();
     let active_i32 = active_controllers.min(i32::MAX as usize) as i32;
     unsafe {
         kuku_macos_sync_power_assertion(i32::from(effective_listening), active_i32);
@@ -4254,6 +4256,14 @@ impl MacCaptureStartState {
         self.generation
     }
 
+    fn mark_active_stream_reused(&mut self) -> u64 {
+        let generation = self.next_generation();
+        self.last_error = None;
+        self.last_failed_at = None;
+        self.last_failed_target = None;
+        generation
+    }
+
     fn request_start(
         &mut self,
         req: MacCaptureStartRequest,
@@ -4377,6 +4387,13 @@ fn is_mac_capture_start_generation_current(generation: u64) -> bool {
         .lock()
         .map(|s| s.is_generation_current(generation))
         .unwrap_or(false)
+}
+
+fn mark_mac_capture_active_stream_reused() -> u64 {
+    let mut st = mac_capture_start_state()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    st.mark_active_stream_reused()
 }
 
 fn spawn_mac_capture_lifecycle_worker() {
@@ -4811,6 +4828,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
             && mac_all_comp().worker_alive.load(Ordering::Acquire)
             && !mac_capture_has_pending_stop()
         {
+            let _ = mark_mac_capture_active_stream_reused();
             let shared = mac_all_comp();
             shared.target_fps.store(desired_fps, Ordering::Release);
             shared.cv.notify_all();
@@ -4844,6 +4862,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
 
     let already_active = unsafe { kuku_macos_capture_is_active_for_display(initial_did) != 0 };
     if already_active && !dims_changed && !mac_capture_has_pending_stop() {
+        let _ = mark_mac_capture_active_stream_reused();
         let switched_display = current_active_mac_target() != u64::from(initial_did);
         set_active_mac_target(u64::from(initial_did));
         LAST_CAPTURE_SPEC.store(
@@ -4905,6 +4924,17 @@ pub fn stop_capture() {
     }
     schedule_mac_capture_stop();
 }
+
+/// Keep the macOS `SCStream` alive in warm standby on controller disconnect so rapid
+/// disconnect/reconnect bursts reuse the active stream via an instant keyframe instead of
+/// colliding in `pending_stop` -> `pending_start` on `_lifecycleQueue`.
+///
+/// Teardown after the 2.5s idle grace window is owned solely by `agent_host`'s
+/// `controller_connect_gen`-guarded `kuku-host-disconnect-cleanup` task, which calls
+/// `desktop_host::stop_capture()` only when `active_controllers` actually remains empty.
+/// Do NOT spawn a duplicate grace timer here: an unguarded second timer can race with
+/// warm-stream reconnects and stop `SCStream` mid-session.
+pub fn pause_capture_on_disconnect() {}
 
 pub fn take_user_stopped_capture() -> bool {
     unsafe { kuku_macos_capture_take_user_stopped() != 0 }
@@ -9178,5 +9208,60 @@ mod macos_host_tests {
             Some(MacCaptureWorkItem::Start { req, .. }) if req == req_d1
         ));
         assert_eq!(st.take_next_work(), None);
+    }
+
+    #[test]
+    fn active_stream_reuse_bumps_generation_and_invalidates_prior_disconnect_generation() {
+        use std::time::Instant;
+
+        let t0 = Instant::now();
+        let req_d1 = MacCaptureStartRequest {
+            target: MacCaptureTargetKey::SingleDisplay(1),
+            fps: 60,
+            force_resync: false,
+        };
+
+        let mut st = MacCaptureStartState::default();
+        assert_eq!(
+            st.request_start(req_d1, t0),
+            MacCaptureEnqueueOutcome::SpawnWorker
+        );
+        let start_gen = match st.take_next_work() {
+            Some(MacCaptureWorkItem::Start { generation, .. }) => generation,
+            other => panic!("expected Start(d1), got {other:?}"),
+        };
+        st.finish_start_ok(start_gen);
+        assert_eq!(st.take_next_work(), None);
+
+        // Simulate controller disconnect snapshot before warm-stream reuse.
+        let disconnect_gen = st.generation;
+        assert_eq!(disconnect_gen, start_gen);
+
+        // Reconnect hits `ensure_capture_started()` warm-stream fast path: generation MUST advance
+        // so any prior disconnect generation snapshot is invalidated, and stale error state clears.
+        st.last_error = Some("stale".into());
+        st.last_failed_at = Some(t0);
+        st.last_failed_target = Some(req_d1.target);
+        let reused_gen = st.mark_active_stream_reused();
+        assert_ne!(reused_gen, disconnect_gen);
+        assert_eq!(st.generation, reused_gen);
+        assert!(!st.is_generation_current(disconnect_gen));
+        assert!(st.is_generation_current(reused_gen));
+        assert!(st.last_error.is_none());
+        assert!(st.last_failed_at.is_none());
+        assert!(st.last_failed_target.is_none());
+
+        // Global state helper also advances generation cleanly and `pause_capture_on_disconnect()`
+        // does not schedule a duplicate stop against a warm reconnected stream.
+        let before = {
+            let g = mac_capture_start_state()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            g.generation
+        };
+        pause_capture_on_disconnect();
+        let after = mark_mac_capture_active_stream_reused();
+        assert_ne!(after, before);
+        assert!(!mac_capture_has_pending_stop());
     }
 }

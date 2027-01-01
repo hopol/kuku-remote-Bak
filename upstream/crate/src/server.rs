@@ -30,6 +30,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 
+use crate::file_transfer::{CONTROL_SCHEMA, TransferRequest};
 use crate::h264_vt::VideoToolboxH264Encoder;
 use crate::ws::{
     WsFrame, WsStream, base64_decode, base64_encode, client_ws_connect, client_ws_connect_with_caps,
@@ -1683,6 +1684,21 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     ) -> Option<tokio::sync::oneshot::Receiver<Result<KrpRpcMessage, (String, String)>>> {
         self.enqueue_trigger_remote_self_update(session_id, target_version, allow_restart)
     }
+    /// Prompts the controlled host UI to display an explicit virtual gamepad driver installation
+    /// reminder (`docs/31`), returning whether the driver is already ready, prompted, or unsupported.
+    fn prompt_gamepad_driver_install(
+        &self,
+        _session_id: &str,
+        _controller_name: Option<&str>,
+    ) -> KrpRpcMessage {
+        KrpRpcMessage::GamepadDriverInstallPromptResult {
+            status: "unsupported".to_owned(),
+            driver_ready: false,
+            backend: "unsupported".to_owned(),
+            detail: "controlled host does not require virtual gamepad driver installation"
+                .to_owned(),
+        }
+    }
     fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String>;
 }
 
@@ -2155,6 +2171,23 @@ struct InFlightUpload {
     final_path: PathBuf,
     dedup_ready: bool,
     mcp_origin: bool,
+}
+
+impl InFlightUpload {
+    async fn discard(mut self) -> std::io::Result<()> {
+        if self.dedup_ready {
+            // The completed cache object may be in use by another transfer.
+            return Ok(());
+        }
+        if let Some(tail) = self.io_tail.take() {
+            let _ = tail.await;
+        }
+        let _ = self.open_file.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match fs::remove_file(&self.temp_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
 }
 
 struct InFlightDownload {
@@ -14538,7 +14571,7 @@ async fn serve_krp_ws_stream(
     }
 
     for (_, up) in uploads.drain() {
-        let _ = fs::remove_file(&up.temp_path);
+        let _ = up.discard().await;
     }
     for (_, dl) in downloads.drain() {
         if dl.delete_on_close {
@@ -15786,6 +15819,9 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         KrpRpcRequest::KrpExtension { schema, .. } if schema == DESKTOP_UNLOCK_SCHEMA => {
             Some("desktop_control")
         }
+        KrpRpcRequest::KrpExtension { schema, .. } if schema == CONTROL_SCHEMA => {
+            Some("file_transfer")
+        }
         KrpRpcRequest::Hello { .. }
         | KrpRpcRequest::SubmitAuth { .. }
         | KrpRpcRequest::SetCursorCapture { .. }
@@ -15824,7 +15860,8 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::CreateVirtualDisplay { .. }
         | KrpRpcRequest::RemoveVirtualDisplay { .. }
         | KrpRpcRequest::TriggerRemoteSelfUpdate { .. }
-        | KrpRpcRequest::ExportDiagnosticLogs { .. } => Some("desktop_control"),
+        | KrpRpcRequest::ExportDiagnosticLogs { .. }
+        | KrpRpcRequest::PromptGamepadDriverInstall { .. } => Some("desktop_control"),
         KrpRpcRequest::UploadPackageInit { .. }
         | KrpRpcRequest::UploadPackageChunk { .. }
         | KrpRpcRequest::UploadPackageCommit { .. }
@@ -18296,17 +18333,17 @@ async fn handle_rpc_text(
             }
 
             let final_path = staging.join(format!("{clean_sha}.{ext}"));
-            let temp_path = staging.join(format!("part-{upload_id}.{ext}"));
+            // Upload IDs are supplied by each client. Two sessions can choose the
+            // same ID, so the underlying staging path must be unique independently.
+            let temp_path = staging.join(format!("part-{}.{ext}", uuid::Uuid::new_v4()));
             let dedup_hit = final_path.is_file()
                 && fs::metadata(&final_path)
                     .map(|m| m.len() == total_bytes)
                     .unwrap_or(false);
 
             let pre_opened = if !dedup_hit {
-                let _ = fs::remove_file(&temp_path);
                 match OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
+                    .create_new(true)
                     .write(true)
                     .open(&temp_path)
                 {
@@ -18326,6 +18363,9 @@ async fn handle_rpc_text(
             };
 
             let init_rx = if dedup_hit { total_bytes } else { 0 };
+            if let Some(previous) = uploads.remove(&upload_id) {
+                let _ = previous.discard().await;
+            }
             uploads.insert(
                 upload_id.clone(),
                 InFlightUpload {
@@ -18471,20 +18511,7 @@ async fn handle_rpc_text(
                 "file_write",
                 *terminal_access_verified,
             ) {
-                if !up.dedup_ready {
-                    let prev_io = up.io_tail.take();
-                    let file_arc = Arc::clone(&up.open_file);
-                    let tmp_path = up.temp_path.clone();
-                    tokio::spawn(async move {
-                        if let Some(prev) = prev_io {
-                            let _ = prev.await;
-                        }
-                        if let Ok(mut guard) = file_arc.lock() {
-                            let _ = guard.take();
-                        }
-                        let _ = fs::remove_file(&tmp_path);
-                    });
-                }
+                tokio::spawn(up.discard());
                 return (vec![*err_msg], false);
             }
             let prev_io = up.io_tail.take();
@@ -21191,6 +21218,9 @@ async fn handle_rpc_text(
                 }],
             }
         }
+        KrpRpcRequest::PromptGamepadDriverInstall { controller_name } => {
+            vec![backend.prompt_gamepad_driver_install(session_id, controller_name.as_deref())]
+        }
         KrpRpcRequest::ExportDiagnosticLogs {
             include_crash_reports,
         } => {
@@ -21288,6 +21318,34 @@ async fn handle_rpc_text(
                         message: e.to_string(),
                     }],
                 }
+            }
+        }
+        KrpRpcRequest::KrpExtension { schema, payload, .. } if schema == CONTROL_SCHEMA => {
+            match serde_json::from_value::<TransferRequest>(payload.into_value()) {
+                Ok(TransferRequest::Capabilities) => vec![KrpRpcMessage::ActionOk {
+                    action: "upload_abort_supported".into(),
+                    detail: String::new(),
+                }],
+                Ok(TransferRequest::AbortUpload { upload_id }) if is_safe_upload_id(&upload_id) => {
+                    // Look up the upload in this authenticated session only. Missing
+                    // IDs are already clean, including retries after an Init timeout.
+                    if let Some(upload) = uploads.remove(&upload_id)
+                        && let Err(e) = upload.discard().await
+                    {
+                        return (vec![KrpRpcMessage::Error {
+                            code: "upload_cleanup_failed".into(),
+                            message: e.to_string(),
+                        }], false);
+                    }
+                    vec![KrpRpcMessage::ActionOk {
+                        action: "upload_aborted".into(),
+                        detail: upload_id,
+                    }]
+                }
+                _ => vec![KrpRpcMessage::Error {
+                    code: "bad_request".into(),
+                    message: "invalid file transfer control request".into(),
+                }],
             }
         }
         KrpRpcRequest::KrpExtension {

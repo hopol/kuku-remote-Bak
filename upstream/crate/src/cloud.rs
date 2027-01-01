@@ -4976,6 +4976,36 @@ where
     build_req(&cli).send().await.ok()
 }
 
+#[cfg(feature = "cloud")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountEmailChangeCodeResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, alias = "targetEmail")]
+    pub target_email: String,
+    #[serde(default, alias = "expiresInSecs")]
+    pub expires_in_secs: u64,
+    #[serde(default, alias = "resendAfterSecs")]
+    pub resend_after_secs: u64,
+    #[serde(default, alias = "smtpOtpRequired")]
+    pub smtp_otp_required: bool,
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountEmailChangeResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default, alias = "hasPassword")]
+    pub has_password: bool,
+    #[serde(default, alias = "isOauthRelayEmail")]
+    pub is_oauth_relay_email: bool,
+}
+
 /// Async REST client talking to `services/KuKu Cloud`.
 #[cfg(feature = "cloud")]
 #[derive(Clone)]
@@ -5469,6 +5499,86 @@ impl CloudClient {
             return Err(Self::extract_err_message(status, &text));
         }
         Ok(())
+    }
+
+    pub async fn send_account_email_change_code(
+        &self,
+        access_token: &str,
+        new_email: &str,
+    ) -> Result<AccountEmailChangeCodeResponse, String> {
+        let payload = serde_json::json!({
+            "new_email": new_email.trim(),
+        });
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/email/send-code"))
+                    .bearer_auth(access_token)
+                    .json(&payload)
+            })
+            .await
+            .map_err(|e| format!("send account email change code failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<AccountEmailChangeCodeResponse>()
+            .await
+            .map_err(|e| format!("decode email change code response failed: {e}"))
+    }
+
+    pub async fn change_account_email(
+        &self,
+        access_token: &str,
+        new_email: &str,
+        code: Option<&str>,
+        current_password: Option<&str>,
+        set_password: Option<&str>,
+        totp_code: Option<&str>,
+    ) -> Result<AccountEmailChangeResponse, String> {
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "new_email".to_owned(),
+            serde_json::Value::String(new_email.trim().to_owned()),
+        );
+        if let Some(c) = code.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("code".to_owned(), serde_json::Value::String(c.to_owned()));
+        }
+        if let Some(p) = current_password.filter(|s| !s.is_empty()) {
+            body.insert(
+                "current_password".to_owned(),
+                serde_json::Value::String(p.to_owned()),
+            );
+        }
+        if let Some(p) = set_password.filter(|s| !s.is_empty()) {
+            body.insert(
+                "set_password".to_owned(),
+                serde_json::Value::String(p.to_owned()),
+            );
+        }
+        if let Some(t) = totp_code.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert(
+                "totp_code".to_owned(),
+                serde_json::Value::String(t.to_owned()),
+            );
+        }
+        let payload = serde_json::Value::Object(body);
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/email/change"))
+                    .bearer_auth(access_token)
+                    .json(&payload)
+            })
+            .await
+            .map_err(|e| format!("change account email failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<AccountEmailChangeResponse>()
+            .await
+            .map_err(|e| format!("decode change account email response failed: {e}"))
     }
 
     pub async fn get_profile(
@@ -7364,6 +7474,80 @@ impl CloudClient {
             }
             Err(e) => Err(format!(
                 "remote device signout failed: {}",
+                format_reqwest_error(&e)
+            )),
+        }
+    }
+
+    async fn rename_mesh_device_once(
+        &self,
+        access_token: &str,
+        target_device_id: &str,
+        display_name: &str,
+    ) -> Result<Result<kuku_proto::CloudRenameMeshDeviceResponse, String>, reqwest::Error> {
+        let body = kuku_proto::CloudRenameMeshDeviceRequest {
+            display_name: display_name.to_owned(),
+        };
+        let encoded_did = percent_encode(target_device_id);
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.put(format!("{base}/v1/mesh/devices/{encoded_did}/name"))
+                    .bearer_auth(access_token)
+                    .json(&body)
+            })
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Ok(Err(Self::extract_err_message(status, &text)));
+        }
+        match resp
+            .json::<kuku_proto::CloudRenameMeshDeviceResponse>()
+            .await
+        {
+            Ok(parsed) => Ok(Ok(parsed)),
+            Err(e) => Ok(Err(format!("invalid rename device JSON: {e}"))),
+        }
+    }
+
+    pub async fn rename_mesh_device(
+        &self,
+        access_token: &str,
+        target_device_id: &str,
+        display_name: &str,
+    ) -> Result<kuku_proto::CloudRenameMeshDeviceResponse, String> {
+        let is_transient_socket_err = |e: &reqwest::Error| {
+            e.is_request() || e.is_body() || e.is_connect() || e.is_timeout()
+        };
+        match self
+            .rename_mesh_device_once(access_token, target_device_id, display_name)
+            .await
+        {
+            Ok(res) => res,
+            Err(first_err) if is_transient_socket_err(&first_err) => {
+                tracing::debug!(
+                    error = %format_reqwest_error(&first_err),
+                    "rename_mesh_device transient socket error; retrying once with fresh connection"
+                );
+                let fresh_client = Self {
+                    base_url: self.base_url.clone(),
+                    fallback_base_urls: self.fallback_base_urls.clone(),
+                    http: make_fresh_single_shot_http_client(false),
+                    direct_http: make_fresh_single_shot_http_client(true),
+                };
+                match fresh_client
+                    .rename_mesh_device_once(access_token, target_device_id, display_name)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(retry_err) => Err(format!(
+                        "remote device rename failed: {}",
+                        format_reqwest_error(&retry_err)
+                    )),
+                }
+            }
+            Err(e) => Err(format!(
+                "remote device rename failed: {}",
                 format_reqwest_error(&e)
             )),
         }
@@ -15553,6 +15737,52 @@ impl CloudMeshHandle {
                 self.nodes_rev
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
+        }
+    }
+
+    /// Updates `display_name` (and `display_name_updated_at_ms` in `ext`) for `device_id` inside
+    /// the cached node directory and bumps `nodes_rev` immediately upon confirmed cloud rename.
+    pub fn update_cached_node_display_name(
+        &self,
+        device_id: &str,
+        display_name: &str,
+        updated_at_ms: u64,
+    ) {
+        let target = device_id.trim();
+        let clean = display_name.trim();
+        if target.is_empty() || clean.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.nodes.write() {
+            let mut changed = false;
+            for node in g.iter_mut() {
+                if node.device_id == target {
+                    if node.display_name != clean {
+                        node.display_name = clean.to_owned();
+                        changed = true;
+                    }
+                    if updated_at_ms > node.display_name_updated_at_ms() {
+                        node.set_display_name_updated_at_ms(updated_at_ms);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.nodes_rev
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Updates cached local `registration_state.display_name` in-place WITHOUT triggering a
+    /// `RegisterDevice` re-send loop (used when converging to an authoritative cloud rename).
+    pub fn update_local_registration_display_name_silent(&self, display_name: &str) {
+        let clean = display_name.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.registration_state.write() {
+            g.display_name = clean.to_owned();
         }
     }
 

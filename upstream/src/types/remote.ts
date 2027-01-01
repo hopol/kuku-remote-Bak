@@ -491,6 +491,34 @@ export interface OAuthIdentitiesSnapshot {
   providers: PublicOAuthProviderBrief[];
   bindings: OAuthIdentityBinding[];
   has_password: boolean;
+  email?: string | null;
+  is_oauth_relay_email?: boolean;
+  email_otp_required?: boolean;
+  totp_enabled?: boolean;
+}
+
+export interface SendAccountEmailChangeCodeResult {
+  ok: boolean;
+  message: string;
+  target_email: string;
+  expires_in_secs: number;
+  resend_after_secs: number;
+  smtp_otp_required: boolean;
+}
+
+export interface ChangeAccountEmailResult {
+  ok: boolean;
+  email: string;
+  has_password: boolean;
+  is_oauth_relay_email: boolean;
+}
+
+export function isOAuthRelayEmail(email?: string | null): boolean {
+  const normalized = (email ?? "").trim().toLowerCase();
+  return (
+    normalized.endsWith("@oauth.kukuvm.local") ||
+    normalized.endsWith("@privaterelay.linux.do")
+  );
 }
 
 export interface OAuthBindStartResult {
@@ -861,6 +889,55 @@ export interface PortMappingTargetCapabilities {
   guest_blocked?: boolean;
 }
 
+export interface GamepadHostCapabilities {
+  supported: boolean;
+  virtual_gamepad_slots: number;
+  backend: string;
+  driver_ready: boolean;
+  driver_download_url?: string | null;
+}
+
+export interface GamepadDriverInstallStatus {
+  state: "idle" | "downloading" | "verifying" | "installing" | "installed" | "error" | "unsupported";
+  progress_pct: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  driver_ready: boolean;
+  backend: string;
+  message: string;
+  installer_path?: string | null;
+}
+
+export interface GamepadDriverInstallPromptEvent {
+  session_id?: string;
+  controller_name: string;
+  backend: string;
+  driver_version: string;
+  installer_size_bytes: number;
+  download_url: string;
+}
+
+export interface RemoteGamepadDriverPromptResult {
+  status: "already_installed" | "prompted" | "unsupported" | string;
+  driver_ready: boolean;
+  backend: string;
+  detail: string;
+}
+
+export interface LocalGamepadSnapshot {
+  connected: boolean;
+  name: string;
+  vendor_id: number;
+  product_id: number;
+  buttons: number;
+  lx: number;
+  ly: number;
+  rx: number;
+  ry: number;
+  lt: number;
+  rt: number;
+}
+
 export interface TargetCapabilities {
   node_kind: RemoteNodeKind;
   media: {
@@ -881,6 +958,8 @@ export interface TargetCapabilities {
     relative_mouse: boolean;
     cursor_shape_sync: boolean;
     trackpad_gestures?: boolean;
+    virtual_gamepad_slots?: number;
+    gamepad_backend?: string | null;
   };
   transfer: {
     clipboard_sync: boolean;
@@ -1257,6 +1336,13 @@ export interface FileTransferJob {
   targetId?: string;
   batchId?: string;
   batchLabel?: string;
+  folderId?: string;
+  folderName?: string;
+  folderPath?: string;
+  folderFiles?: string[];
+  folderDone?: number;
+  isDirectory?: boolean;
+  localPath?: string;
   conflictPolicy?: FileTransferConflictPolicy;
   skippedReason?: FileTransferSkippedReason;
   direction: "upload" | "download";
@@ -1268,7 +1354,18 @@ export interface FileTransferJob {
   phase?: "preparing" | "transferring" | "reconnecting";
   fromPath: string;
   toPath: string;
-  status: "queued" | "running" | "reconnecting" | "done" | "error" | "cancelled";
+  status:
+    | "queued"
+    | "running"
+    | "reconnecting"
+    | "pausing"
+    | "paused"
+    | "cancelling"
+    | "done"
+    | "error"
+    | "cancelled";
+  pauseUnsupported?: boolean;
+  cancelUnsupported?: boolean;
   detail?: string;
   dedupHit?: boolean;
   speedBps?: number;

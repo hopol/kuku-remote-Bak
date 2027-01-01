@@ -1,23 +1,33 @@
-# KuKu Remote `v0.1.9.061` (2026-12-31)
+# KuKu Remote `v0.1.9.067` (2027-01-01)
 
-**Fix iOS 16.4 rAF freeze, Haswell QSV/LAN signal & speedtest, Ubuntu deb hang (#135), Android zombie VD (#136) & merge PR #134**  
-*修复 iOS 16.4 渲染挂起、Haswell QSV/局域网信号测速、Ubuntu deb 升级卡死（#135）、Android 僵尸屏（#136）并合入 PR #134*
+**Add globally synced device name editing across all clients, Refactor file transfer queue with pause, resume, cancel, and local folder reveal (with security & OTA hardening), Add cross-session default mute host on connect preference with per-host override (PR #139) & 1 More Updates**  
+*新增云端设备名称全端同步修改功能、重构文件传输队列：支持暂停、继续、取消与本机目录定位（含安全与热更加固）、新增跨会话默认静音被控端开关与单设备偏好记忆（PR #139）等 4 项更新*
 
 ### 🐛 Bug Fixes
-- **`ios-haswell-android-linux`**: 1) Fix iOS 16.4 rAF/2D canvas stall (fb_7b04c0e6) via foreground >=50ms rAF escape, 64ms legacy iOS watchdog, and zero-reflow GPU compositor nudge; 2) Fix Haswell HD 4600 macroblocks & LAN UX (fb_df9c2f06): deprioritize Gen 7/7.5 Intel QSV below Microsoft H264 MFT in Auto mode, cap legacy Intel at <=60fps, extend clarity floor to 1366x768, decouple RTT color & healthy <40ms LAN signal bars, and add structured endpoint speedtest errors + live RTT fallback; 3) Merge PR #134 (@yixing233) forwarding Android external mouse wheel events to remote desktop; 4) Fix Ubuntu 24 .deb upgrade hang (#135) via non-blocking timed postinst systemctl, TimeoutStopSec=10 + 2s runtime shutdown, and synced --reinstall --allow-downgrades noninteractive install.sh; 5) Fix Android 13/MIUI 14 zombie VirtualDisplay (#136) with 3.5s RGBA 0-frame watchdog, 1x API<=33 VirtualDisplay recreate, automatic reauth notification, and localized controller disconnect toast.
+- **`touch-keymap`**: Merge community PR #140 (@star2000): forward direct touch clicks when forbidDirectTouch is off and constrain viewport zones to stageBoxRef; hardened with explicit effect deps, stageBoxRef ResizeObserver, and 0/90/-90/180 rotation-aware local rect projection.
+
+### ✨ Improvements & Architecture
+- **`devices`**: Added globally synced device renaming (PUT /v1/mesh/devices/{device_id}/name) across Desktop, Mobile, Web Controller, and KuKu Remote Lite: renames broadcast live via DirectorySnapshot to every client and converge back onto the controlled host itself, remaining authoritative across reconnects and re-logins while keeping optional local remarks.
+- **`transfer`**: Merge community PR #138 (@CyrilPeng): full-width resizable transfer queue with per-task & bulk pause/resume/cancel, folder/batch grouping, local folder reveal, and krp.file.transfer.v1 capability negotiation; hardened with macOS Finder bundle safety, Windows explorer.exe quoted raw_arg safety, transient-timeout probe retry, startup staging cleanup, L1 UI OTA legacy-shell fallback, mobile/web UI cleanup, and inline commit-unknown error details.
+- **`stage,settings`**: Merge community PR #139 (@star2000): add global 'Mute controlled device by default' preference and per-host mute override under Privacy Defaults, hardened with disconnect ref cleanup, mobile-target skip, and RPC failure rollback.
 
 ### 📋 中文更新说明
-- **[修复 · `ios-haswell-android-linux`]** 1) iOS 16.4 渲染唤醒（fb_7b04c0e6）：前台 scheduleDrawLatest 新增 >=50ms rAF 卡死逃生直绘与 iOS < 17 64ms 单帧看门狗，2D Canvas 提升 GPU 层并在 drawImage 后触发零回流合成 nudge，彻底消除需双指缩放才刷帧与速率归零；2) Haswell QSV 与局域网体验（fb_df9c2f06）：Auto 模式下 Gen 7/7.5 老 Intel 核显（HD 2500/4000..5200）默认退让 Microsoft H264 MFT 彻底根治首行以下 QP=51 巨型宏块（保留手动强选 QSV），老 Intel 封顶 <=60fps，清晰度底线覆盖 1366x768，修复 3ms 局域网误显红字/1 红格及测速细分超时/拒绝并回显活跃 RTT；3) 合入社区 PR #134（@yixing233）：支持 Android 外接鼠标滚轮事件精准转发至远端桌面；4) Ubuntu 24 .deb 升级卡死（#135）：postinst 改非阻塞超时 systemctl --no-block </dev/null，linux_service.rs 加 TimeoutStopSec=10 与 2s 停机超时，双份 install.sh 补 --reinstall --allow-downgrades 与非交互参数并修正 ku-ku-remote 包名；5) Android 13/MIUI 14 僵尸屏（#136）：KukuMediaProjectionService 补齐 RGBA 0 帧看门狗与 API <= 33 单次安全重建 VirtualDisplay，确认录屏被抢占后即时发重授权通知并在主控端弹窗提示。
+- **[优化 · `devices`]** 新增云端设备名称全端同步修改能力（PUT /v1/mesh/devices/{device_id}/name）：支持在桌面端、移动端、Web 远控与 KuKu Remote Lite 直接修改任意已绑定设备的全局名称并实时广播至账号下全部客户端与被控端本机；被控端重连或重新登录时自动保留并收敛至云端权威名称，彻底告别每次换机或重新登录都要重复命名；同时保留本地备注可选覆盖。
+- **[优化 · `transfer`]** 合入社区 PR #138（@CyrilPeng）：底部全宽可调高度传输队列、单任务/批量暂停·继续·取消、目录与多设备分发分组、本机目录定位及 krp.file.transfer.v1 能力协商；并同步补齐 macOS Finder 安全定位（防 .app 误执行）、Windows explorer.exe 引号防逗号注入、能力探测瞬时超时可重试、启动清扫残留暂存目录、L1 UI 热更旧壳兼容、移动/Web 隐藏无用目录按钮及上传回执未确认内联提示。
+- **[优化 · `stage,settings`]** 合入社区 PR #139（@star2000）：在设置「远控会话隐私默认值」新增「默认静音运行被控端」全局开关与单设备静音偏好记忆，并加固断开会话清理、移动端目标豁免与失败回滚。
+- **[修复 · `touch-keymap`]** 合入社区 PR #140（@star2000）：未勾选「屏蔽该区域直触点击」时透传直触点击事件并将视角触控区严格约束在远控画面框内，避免遮挡画面外控制按钮；同步加固 ResizeObserver 观察与 0/90/-90/180 强制旋转坐标投影消除 60Hz 布局抖动。
 
 ### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
 
-- **[@yixing233](https://github.com/yixing233)** ([#134](https://github.com/kukuvm/kuku-remote/pull/134)): Fix Android external mouse wheel forwarding to remote desktop · 修复 Android 外接鼠标滚轮事件向远端桌面转发
+- **[@CyrilPeng](https://github.com/CyrilPeng)** ([#138](https://github.com/kukuvm/kuku-remote/pull/138)): Refactor file transfer queue with pause, resume, cancel, and local folder reveal · 重构文件传输队列，支持单任务/批量暂停、继续、取消与本机目录定位
+- **[@star2000](https://github.com/star2000)** ([#139](https://github.com/kukuvm/kuku-remote/pull/139)): Add cross-session default mute host on connect preference · 新增跨会话默认静音被控端开关与单设备偏好记忆
+- **[@star2000](https://github.com/star2000)** ([#140](https://github.com/kukuvm/kuku-remote/pull/140)): Fix touch keymap viewport zone direct touch clicks and stage-box bounds · 修复触控映射视角触控区直触点击透传与画面外遮挡问题
 
 ### 📦 Official Build Artifacts & Verification
 
 - **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.061-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.061-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.067-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.067-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
 - **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
 - **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
 - **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`

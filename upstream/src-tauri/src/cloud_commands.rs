@@ -238,6 +238,10 @@ pub(crate) fn tick_cloud_watchers(
         let (nodes_opt, hosts_changed) =
             sync_remote_host_identities_tick(st, cloud_nodes_cursor, client_name_revs);
         if let Some(updated_nodes) = nodes_opt {
+            if kuku_remote_backend::ops::sync_self_device_name_from_cloud_nodes(st, &updated_nodes) {
+                let host_status = kuku_remote_backend::ops::get_agent_host_status_inner(st);
+                let _ = watcher_app.emit("agent-host-status-updated", &host_status);
+            }
             let _ = watcher_app.emit("cloud-nodes-updated", &updated_nodes);
         }
         if hosts_changed {
@@ -939,6 +943,32 @@ pub async fn create_device_enroll_token(
 
 #[cfg(feature = "cloud")]
 #[tauri::command]
+pub async fn rename_mesh_device(
+    device_id: String,
+    display_name: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::CloudRenameMeshDeviceResponse, String> {
+    Box::pin(kuku_remote_backend::ops::rename_mesh_device(
+        device_id,
+        display_name,
+        &state,
+    ))
+    .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn rename_mesh_device(
+    device_id: String,
+    display_name: String,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = (device_id, display_name);
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
 pub async fn refresh_cloud_policy(
     state: State<'_, RemoteAppState>,
 ) -> Result<AccountSessionView, String> {
@@ -1087,6 +1117,73 @@ pub async fn change_cloud_password(
     _state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
     let _ = (current_password, new_password);
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[tauri::command]
+pub fn get_ios_webcontent_crash_count() -> Result<u32, String> {
+    Ok(kuku_remote_backend::ios_webcontent_crash_count())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn send_account_email_change_code(
+    new_email: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::cloud::AccountEmailChangeCodeResponse, String> {
+    Box::pin(kuku_remote_backend::ops::send_account_email_change_code(
+        &state, new_email,
+    ))
+    .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn send_account_email_change_code(
+    new_email: String,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = new_email;
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn change_account_email(
+    app: AppHandle,
+    new_email: String,
+    code: Option<String>,
+    current_password: Option<String>,
+    set_password: Option<String>,
+    totp_code: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::cloud::AccountEmailChangeResponse, String> {
+    let res = Box::pin(kuku_remote_backend::ops::change_account_email(
+        &state,
+        new_email,
+        code,
+        current_password,
+        set_password,
+        totp_code,
+    ))
+    .await?;
+    let updated = kuku_remote_backend::ops::get_account_session(&state);
+    let _ = app.emit("account-profile-updated", &updated);
+    Ok(res)
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn change_account_email(
+    _app: AppHandle,
+    new_email: String,
+    code: Option<String>,
+    current_password: Option<String>,
+    set_password: Option<String>,
+    totp_code: Option<String>,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = (new_email, code, current_password, set_password, totp_code);
     Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
 }
 

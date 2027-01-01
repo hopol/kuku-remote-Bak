@@ -8,6 +8,7 @@ pub mod boss_key;
 pub mod cloud_commands;
 pub mod commands;
 pub mod desktop_tray;
+mod file_transfer;
 pub mod mcp;
 pub mod pointer_lock;
 pub mod system_key_hook;
@@ -91,6 +92,15 @@ pub struct TauriUiPort {
 impl ui_port::UiPort for TauriUiPort {
     fn emit_json(&self, event: &str, payload: serde_json::Value) {
         let _ = self.app.emit(event, &payload);
+        #[cfg(not(mobile))]
+        if event == "gamepad-driver-install-prompt" && !desktop_tray::is_quitting() {
+            let app = self.app.clone();
+            let _ = self.app.run_on_main_thread(move || {
+                if !desktop_tray::is_quitting() {
+                    desktop_tray::show_main_window(&app, None);
+                }
+            });
+        }
         #[cfg(not(mobile))]
         if event == "piv-status-updated"
             && payload.get("locked").and_then(|v| v.as_bool()) == Some(true)
@@ -3528,6 +3538,11 @@ fn run_gui_app() {
                 _ => {}
             }
             if matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(transfers) = window.app_handle().try_state::<file_transfer::TransferRegistry>()
+            {
+                transfers.window_closed(window.label());
+            }
+            if matches!(event, tauri::WindowEvent::Destroyed)
                 && window.label() == "main"
                 && let Some(st) = window.app_handle().try_state::<RemoteAppState>()
                 && let Ok(mut hosts) = st.file_transfer_hosts.lock()
@@ -3536,6 +3551,7 @@ fn run_gui_app() {
             }
         })
         .setup(move |app| {
+            app.manage(file_transfer::TransferRegistry::default());
             #[cfg(mobile)]
             let data_dir = {
                 let d = app
@@ -3548,6 +3564,13 @@ fn run_gui_app() {
             };
             #[cfg(not(mobile))]
             let data_dir = resolve_remote_data_dir();
+
+            if !is_crash_dialog {
+                let sweep_data_dir = data_dir.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    file_transfer::sweep_stale_transfer_staging_dir(&sweep_data_dir);
+                });
+            }
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             crate::desktop_host::startup_recover_host_cursor_cloak();
@@ -3562,6 +3585,9 @@ fn run_gui_app() {
                 unsafe {
                     kuku_ios_configure_audio_session();
                 }
+                kuku_remote::frame_ws::register_native_h264_sink(
+                    kuku_remote_backend::ios_underlay_frame_ws_sink,
+                );
             }
             #[cfg(mobile)]
             {
@@ -4082,9 +4108,13 @@ fn run_gui_app() {
             cloud_commands::create_device_enroll_token,
             commands::expire_temporary_session,
             cloud_commands::remote_sign_out_desktop_device,
+            cloud_commands::rename_mesh_device,
             cloud_commands::refresh_cloud_session,
             cloud_commands::update_account_profile,
             cloud_commands::change_cloud_password,
+            cloud_commands::get_ios_webcontent_crash_count,
+            cloud_commands::send_account_email_change_code,
+            cloud_commands::change_account_email,
             cloud_commands::request_cloud_password_reset,
             cloud_commands::confirm_cloud_password_reset,
             cloud_commands::fetch_app_changelogs,
@@ -4221,6 +4251,11 @@ fn run_gui_app() {
             commands::send_remote_wheel,
             commands::send_remote_trackpad_gesture,
             commands::send_remote_gamepad,
+            commands::get_gamepad_host_capabilities,
+            commands::poll_local_native_gamepad,
+            commands::get_gamepad_driver_install_status,
+            commands::install_local_gamepad_driver,
+            commands::prompt_remote_gamepad_driver_install,
             commands::set_remote_stream_quality,
             commands::set_remote_hybrid_gfx_mode,
             commands::get_host_hybrid_gfx_policy,
@@ -4278,6 +4313,9 @@ fn run_gui_app() {
             commands::launch_remote_app,
             commands::ensure_remote_app_ready,
             commands::stage_local_package_chunk,
+            file_transfer::discard_staged_file,
+            file_transfer::control_file_transfer,
+            file_transfer::file_transfer_capabilities,
             commands::inspect_local_package,
             commands::install_local_package_to_remote,
             commands::push_local_file_to_remote,
@@ -4386,6 +4424,9 @@ fn run_gui_app() {
             commands::decode_qr_rgba_frame,
             commands::set_android_auto_pip_state,
             commands::enter_android_pip_mode,
+            commands::is_ios_native_video_underlay_supported,
+            commands::set_ios_native_video_state,
+            commands::set_ios_native_video_rect,
             commands::set_mobile_screen_orientation,
             commands::set_mobile_immersive_system_bars,
             cloud_commands::check_app_update,

@@ -527,6 +527,7 @@ export interface BentoDeviceHomeViewProps {
   loadingApps: boolean;
   apkInstalling: boolean;
   onSelectDevice: (itemKey: string) => void;
+  onSelectVmTarget?: (hostId: string, targetId: string) => void;
   onJumpToDeviceManager: () => void;
   onPrimaryEnter: (
     item: ActiveWorkbenchDeviceItem,
@@ -562,6 +563,7 @@ export interface BentoDeviceHomeViewProps {
   onOpenFolderMapping?: (deviceId?: string) => void;
   folderMappingRuleCountByDevice?: Record<string, number>;
   onSetDeviceRemark: (deviceId: string, remark: string) => void;
+  onRenameMeshDevice?: (deviceId: string, displayName: string) => Promise<void> | void;
   onToggleDeviceFavorite: (deviceId: string) => void;
   onOpenChangelogModal: () => void;
   onOpenFaqFeedbackModal: () => void;
@@ -604,6 +606,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     loadingApps,
     apkInstalling,
     onSelectDevice,
+    onSelectVmTarget,
     onJumpToDeviceManager,
     onPrimaryEnter,
     onEnterDisplayTarget,
@@ -624,6 +627,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     onOpenFolderMapping,
     folderMappingRuleCountByDevice,
     onSetDeviceRemark,
+    onRenameMeshDevice,
     onToggleDeviceFavorite,
     onOpenChangelogModal,
     onOpenFaqFeedbackModal,
@@ -703,6 +707,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const [selectedMonitorIdx, setSelectedMonitorIdx] = useState(0);
   const [remarkModalOpen, setRemarkModalOpen] = useState(false);
   const [remarkDraft, setRemarkDraft] = useState(selectedItem.remark ?? "");
+  const [globalNameDraft, setGlobalNameDraft] = useState(selectedItem.rawTitle);
+  const [globalRenameBusy, setGlobalRenameBusy] = useState(false);
   const [powerConfirmAction, setPowerConfirmAction] = useState<"reboot" | "shutdown" | null>(null);
   const [powerBusy, setPowerBusy] = useState(false);
   const [quickBusyLabel, setQuickBusyLabel] = useState<string | null>(null);
@@ -867,8 +873,22 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     }
   }, [displays.length, selectedMonitorIdx]);
 
+  const isVm = selectedItem.platformKind === "vm";
+  const hasRealVmTargets =
+    isVm &&
+    (selectedItem.kind === "connected"
+      ? selectedItem.host.targets.length > 0
+      : selectedItem.node.targets.length > 0);
+  const matchedVmIdx =
+    isVm && selectedItem.target
+      ? displays.findIndex((d) => d.id === selectedItem.target?.id)
+      : -1;
   const effectiveMonitorIdx =
-    selectedMonitorIdx >= 0 && selectedMonitorIdx < displays.length ? selectedMonitorIdx : 0;
+    isVm && matchedVmIdx >= 0
+      ? matchedVmIdx
+      : selectedMonitorIdx >= 0 && selectedMonitorIdx < displays.length
+      ? selectedMonitorIdx
+      : 0;
   const activeDisplay = displays[effectiveMonitorIdx] ?? displays[0];
   const resTuple = activeDisplay?.resolution ?? [1920, 1080];
   const fpsVal = activeDisplay?.refresh_rate ?? 60;
@@ -877,7 +897,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       (selectedItem.target.capabilities.node_kind === "linux_server" ||
         (resTuple[0] === 0 && selectedItem.target.capabilities.media.codecs.length === 0))) ||
     (selectedItem.kind === "cloud" && selectedItem.node.node_kind === "linux_server");
-  const isVm = selectedItem.platformKind === "vm";
   const isAndroidOrVm =
     selectedItem.platformKind === "android" || selectedItem.platformKind === "vm";
   const isDesktop =
@@ -886,10 +905,32 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     selectedItem.platformKind === "linux" ||
     selectedItem.platformKind === "harmony";
 
+  const activeVmRunning =
+    !isVm ||
+    Boolean(
+      selectedItem.online &&
+        activeDisplay &&
+        (activeDisplay.status === "running" || activeDisplay.status === "online")
+    );
+  const isSelectedVmStopped = Boolean(
+    isVm &&
+      selectedItem.online &&
+      !(selectedItem.kind === "cloud" && selectedItem.hostDisabled) &&
+      activeDisplay &&
+      !activeVmRunning &&
+      activeDisplay.capabilities.android?.supports_vm_lifecycle
+  );
+
   const preferredMonitorTarget =
-    !isHeadless && !isAndroidOrVm && effectiveMonitorIdx > 0 ? activeDisplay : undefined;
+    !isHeadless && (isVm || (!isAndroidOrVm && effectiveMonitorIdx > 0))
+      ? activeDisplay
+      : undefined;
 
   const handleHeroEnter = (viewOnly = false) => {
+    if (isSelectedVmStopped && selectedItem.kind === "connected" && activeDisplay) {
+      onControlTarget(selectedItem.host.host_id, activeDisplay.id, "start");
+      return;
+    }
     if (preferredMonitorTarget) {
       onEnterDisplayTarget(selectedItem, preferredMonitorTarget, viewOnly);
       return;
@@ -1223,7 +1264,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     try {
       if (isVm && selectedItem.kind === "connected") {
         const hostId = selectedItem.host.host_id;
-        const targetId = selectedItem.target.id;
+        const targetId = activeDisplay?.id ?? selectedItem.target.id;
         if (powerConfirmAction === "reboot") {
           onControlTarget(hostId, targetId, "stop");
           window.setTimeout(
@@ -1306,10 +1347,10 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   };
   const requestShutdown = () => {
     if (isVm && selectedItem.kind === "connected") {
-      if (!selectedItem.online) {
+      if (!activeVmRunning) {
         onControlTarget(
           selectedItem.host.host_id,
-          selectedItem.target.id,
+          activeDisplay?.id ?? selectedItem.target.id,
           "start"
         );
         return;
@@ -1325,23 +1366,55 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   };
   const paused = selectedItem.kind === "cloud" && selectedItem.hostDisabled;
   const canForceDirect = Boolean(
-    !selectedItem.online && !isVm && !paused && customDirectAddr && onForceDirectConnect
+    !selectedItem.online && !paused && customDirectAddr && onForceDirectConnect
   );
   const unavailable = !selectedItem.online || paused;
-  const disabled = (!selectedItem.online && !isVm && !canForceDirect) || paused || connecting;
+  const disabled = (!selectedItem.online && !canForceDirect) || paused || connecting;
   const hasAddress = selectedItem.kind === "connected" ||
     Boolean(selectedItem.node.lan_addrs.length || selectedItem.node.wan_addrs?.length);
   const transport = selectedItem.kind === "connected"
     ? resolveHostTransportSummary(t,selectedItem.host,{compact:false,includeRtt:false}).label : null;
   const morePorts = portMappingActiveCountByDevice?.[selectedItem.deviceId] ?? 0;
   const favoriteLabel = selectedItem.favorite ? t("desk.unstar") : t("bento.setFavoriteBtn");
-  const title = isVm && !selectedItem.online ? t("proHome.bootVmBtn") : canForceDirect
+  const title = isSelectedVmStopped ? t("proHome.bootVmBtn") : canForceDirect
     ? t("proHome.forceDirectConnectBtn") : isHeadless
     ? t("terminal.enterTerminalBtn") : isHandheldMarker(marker) ? t("proHome.enterPhoneBtn")
     : isBrowserMarker(marker) || marker === "unknown" || marker === "harmony"
     ? t("desk.connectNow") : t("proHome.enterDesktopBtn");
-  const editRemark = () => { setRemarkDraft(selectedItem.remark || ""); setRemarkModalOpen(true); };
-  const saveRemark = (value:string) => { onSetDeviceRemark(selectedItem.deviceId, value); setRemarkModalOpen(false); };
+  const canGlobalRenameSelected = Boolean(
+    onRenameMeshDevice && (selectedItem.kind === "cloud" || Boolean(matchedCloudNode))
+  );
+  const editRemark = () => {
+    setGlobalNameDraft(selectedItem.rawTitle);
+    setGlobalRenameBusy(false);
+    setRemarkDraft(selectedItem.remark || "");
+    setRemarkModalOpen(true);
+  };
+  const saveRemark = (value: string) => {
+    onSetDeviceRemark(selectedItem.deviceId, value);
+    setRemarkModalOpen(false);
+  };
+  const submitRenameAndRemark = async () => {
+    if (globalRenameBusy) return;
+    const nextGlobal = globalNameDraft.trim();
+    const globalChanged =
+      canGlobalRenameSelected && Boolean(nextGlobal) && nextGlobal !== selectedItem.rawTitle.trim();
+    const remarkChanged = remarkDraft.trim() !== (selectedItem.remark ?? "").trim();
+    if (globalChanged && onRenameMeshDevice) {
+      setGlobalRenameBusy(true);
+      try {
+        await onRenameMeshDevice(routeDeviceId, nextGlobal);
+      } catch {
+        setGlobalRenameBusy(false);
+        return;
+      }
+      setGlobalRenameBusy(false);
+    }
+    if (remarkChanged) {
+      onSetDeviceRemark(selectedItem.deviceId, remarkDraft);
+    }
+    setRemarkModalOpen(false);
+  };
   const status = paused ? t("desk.hostPaused") : !selectedItem.online ? t("proHome.statusOffline") :
     isDeviceConnected ? (isTerminalOnly ? t("bento.terminalConnectedTag") : isTransferOnly ? t("bento.transferConnectedTag") : t("bento.deviceConnectedTag")) : t("proHome.statusOnline");
   const showTerminalPreview = isHeadless || isTerminalOnly;
@@ -1493,6 +1566,25 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   </DropdownMenuItem>
                 </>
               )}
+              {!unavailable && isVm && selectedItem.kind === "connected" && Boolean(activeDisplay?.capabilities.android?.supports_vm_lifecycle) && (
+                <>
+                  <DropdownMenuSeparator />
+                  {activeVmRunning ? (
+                    <>
+                      <DropdownMenuItem onSelect={requestReboot}>
+                        <RotateCcw />{t("bento.toolReboot")}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem variant="destructive" onSelect={requestShutdown}>
+                        <Power />{t("proHome.stopVmBtn")}
+                      </DropdownMenuItem>
+                    </>
+                  ) : (
+                    <DropdownMenuItem onSelect={requestShutdown}>
+                      <Power />{t("proHome.bootVmBtn")}
+                    </DropdownMenuItem>
+                  )}
+                </>
+              )}
               {selectedItem.kind === "connected" && (
                 <DropdownMenuItem variant="destructive" onSelect={() => onDisconnectHost(selectedItem.host.host_id)}>
                   <Unplug />{t("proHome.moreDisconnect")}
@@ -1508,7 +1600,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           </DropdownMenu>
         </div>
       </header>
-      {unavailable && !isVm && <Alert>
+      {unavailable && <Alert>
         <Info/><AlertDescription className="flex flex-col gap-2.5">
           <div className="flex flex-row flex-wrap items-center justify-between gap-3">
             <span>{paused?t("desk.pausedHint"):t("desk.offlineHint")}</span>
@@ -1582,11 +1674,10 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 onOpenTerminal(selectedItem);
                 return;
               }
-              if (activeDisplay) onEnterDisplayTarget(selectedItem, activeDisplay, false);
-              else handleHeroEnter(false);
+              handleHeroEnter(false);
             }}>
             <DevicePicture image={thumbUrl} marker={marker} terminal={showTerminalPreview}
-              label={thumbUrl ? wallpaperLabel : isTerminalOnly ? t("bento.terminalPreviewLabel") : t("desk.preview")} />
+              label={thumbUrl ? (isVm && activeDisplay ? activeDisplay.name : wallpaperLabel) : isTerminalOnly ? t("bento.terminalPreviewLabel") : t("desk.preview")} />
           </Button>
           {isTerminalOnly && (
             <Badge
@@ -1605,6 +1696,47 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               <SelectContent>{displays.map((d,idx) =>
                 <SelectItem key={d.id} value={String(idx)}>{t("desk.display", {index:idx+1})}</SelectItem>)}</SelectContent>
             </Select>
+          )}
+          {isVm && hasRealVmTargets && !showTerminalPreview && (
+            displays.length > 1 ? (
+              <Select
+                value={String(effectiveMonitorIdx)}
+                onValueChange={(val) => {
+                  const nextIdx = Number(val);
+                  setSelectedMonitorIdx(nextIdx);
+                  const chosen = displays[nextIdx];
+                  if (chosen) {
+                    onSelectVmTarget?.(routeDeviceId, chosen.id);
+                  }
+                }}
+              >
+                <SelectTrigger
+                  className="absolute bottom-4 left-4 max-w-[min(20rem,calc(100%-2rem))] bg-background"
+                  size="sm"
+                  aria-label={t("proHome.sectionVmDevices")}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {displays.map((d, idx) => {
+                    const vmOn = selectedItem.online && (d.status === "running" || d.status === "online");
+                    return (
+                      <SelectItem key={d.id} value={String(idx)}>
+                        {d.name} · {vmOn ? t("proHome.statusOnline") : t("proHome.statusOffline")}
+                      </SelectItem>
+                    );
+                  })}
+                </SelectContent>
+              </Select>
+            ) : activeDisplay ? (
+              <Badge
+                variant="secondary"
+                className="pointer-events-none absolute bottom-4 left-4 max-w-[min(20rem,calc(100%-2rem))] gap-1.5 truncate border bg-background/90 px-2.5 py-1 text-xs font-normal shadow-xs"
+              >
+                <span className={`size-1.5 shrink-0 rounded-full ${activeVmRunning ? "bg-emerald-600 dark:bg-emerald-400" : "bg-muted-foreground/65"}`} />
+                <span className="truncate">{activeDisplay.name}</span>
+              </Badge>
+            ) : null
           )}
         </div>
         <div className="ku-device-actions">
@@ -1673,12 +1805,12 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           {selectedItem.kind === "connected" && <Button variant="destructive" disabled={!isDeviceConnected}
             onClick={()=>onDisconnectHost(selectedItem.host.host_id)}><Unplug />{t("kuku.disconnectNow")}</Button>}
           <Separator className="my-2.5" />
-          {!isHeadless && <Button variant="ghost" disabled={unavailable || connecting} onClick={() => handleHeroEnter(true)}>
+          {!isHeadless && <Button variant="ghost" disabled={unavailable || connecting || (isVm && selectedItem.kind === "connected" && !activeVmRunning)} onClick={() => handleHeroEnter(true)}>
             <Eye />{t("desk.homeView")}<ChevronRight />
           </Button>}
           <Button
             variant="ghost"
-            disabled={unavailable || connecting}
+            disabled={unavailable || connecting || (isVm && selectedItem.kind === "connected" && !activeVmRunning)}
             onClick={() => onOpenTransfer(selectedItem)}
           >
             <FolderOpen />
@@ -1732,7 +1864,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           {loadingApps && <span role="status">{t("drawer.loadingApps")}</span>}
           {selectedItem.kind === "connected" && remoteApps.slice(0,8).map(app =>
             <Button key={app.package_name} variant="outline" className="max-w-48"
-              onClick={()=>onLaunchAndroidApp(selectedItem.host.host_id, selectedItem.target, app.package_name)}>
+              onClick={()=>onLaunchAndroidApp(selectedItem.host.host_id, activeDisplay ?? selectedItem.target, app.package_name)}>
               {app.icon_data_url ? <img src={app.icon_data_url} alt="" className="size-5"/> : marker === "vm" ? <KukuVmLogo size={21}/> : <KukuLogo size={21}/>}
               <span className="truncate">{app.label}</span>
             </Button>)}
@@ -2109,17 +2241,72 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           </div>
         </TabsContent>
       </Tabs>
-      <Dialog open={remarkModalOpen} onOpenChange={setRemarkModalOpen}>
+      <Dialog open={remarkModalOpen} onOpenChange={(open) => { if (!globalRenameBusy) setRemarkModalOpen(open); }}>
         <DialogContent showCloseButton={false}>
-          <DialogHeader><DialogTitle>{t("bento.remarkModalTitle")}</DialogTitle>
-            <DialogDescription>{selectedItem.rawTitle}</DialogDescription></DialogHeader>
-          <form onSubmit={e=>{e.preventDefault();saveRemark(remarkDraft)}} className="grid gap-5">
-            <Input autoFocus maxLength={48} value={remarkDraft} aria-label={t("bento.remarkModalTitle")}
-              placeholder={t("bento.remarkPlaceholder")} onChange={e => setRemarkDraft(e.target.value)} />
+          <DialogHeader>
+            <DialogTitle>
+              {canGlobalRenameSelected ? t("bento.deviceRenameModalTitle") : t("bento.remarkModalTitle")}
+            </DialogTitle>
+            <DialogDescription>{selectedItem.rawTitle}</DialogDescription>
+          </DialogHeader>
+          <form onSubmit={(e) => { e.preventDefault(); void submitRenameAndRemark(); }} className="grid gap-4">
+            {canGlobalRenameSelected && (
+              <div className="grid gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-foreground" htmlFor="ku-bento-global-name">
+                    {t("hosts.deviceGlobalNameLabel")}
+                  </label>
+                  <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                    {t("hosts.deviceGlobalNameSyncBadge")}
+                  </Badge>
+                </div>
+                <Input
+                  id="ku-bento-global-name"
+                  autoFocus
+                  maxLength={48}
+                  disabled={globalRenameBusy}
+                  value={globalNameDraft}
+                  aria-label={t("hosts.deviceGlobalNameLabel")}
+                  placeholder={t("hosts.deviceGlobalNamePlaceholder")}
+                  onChange={(e) => setGlobalNameDraft(e.target.value)}
+                />
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {t("hosts.deviceGlobalNameHint")}
+                </p>
+              </div>
+            )}
+            <div className="grid gap-1.5">
+              <label className="text-xs font-semibold text-muted-foreground" htmlFor="ku-bento-local-remark">
+                {canGlobalRenameSelected ? t("bento.remarkOptionalLabel") : t("bento.remarkModalTitle")}
+              </label>
+              <Input
+                id="ku-bento-local-remark"
+                autoFocus={!canGlobalRenameSelected}
+                maxLength={48}
+                disabled={globalRenameBusy}
+                value={remarkDraft}
+                aria-label={t("bento.remarkModalTitle")}
+                placeholder={t("bento.remarkPlaceholder")}
+                onChange={(e) => setRemarkDraft(e.target.value)}
+              />
+              {canGlobalRenameSelected && (remarkDraft.trim() || selectedItem.remark) && (
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {t("bento.remarkOverridesGlobalHint")}
+                </p>
+              )}
+            </div>
             <DialogFooter>
-              {selectedItem.remark && <Button type="button" variant="ghost" className="mr-auto" onClick={()=>saveRemark("")}>{t("bento.remarkClearBtn")}</Button>}
-              <Button type="button" variant="outline" onClick={()=>setRemarkModalOpen(false)}>{t("bento.cancelBtn")}</Button>
-              <Button type="submit">{t("bento.saveBtn")}</Button>
+              {(remarkDraft.trim() || selectedItem.remark) && (
+                <Button type="button" variant="ghost" className="mr-auto" disabled={globalRenameBusy} onClick={() => saveRemark("")}>
+                  {t("bento.remarkClearBtn")}
+                </Button>
+              )}
+              <Button type="button" variant="outline" disabled={globalRenameBusy} onClick={() => setRemarkModalOpen(false)}>
+                {t("bento.cancelBtn")}
+              </Button>
+              <Button type="submit" disabled={globalRenameBusy}>
+                {globalRenameBusy ? "…" : t("bento.saveBtn")}
+              </Button>
             </DialogFooter>
           </form>
         </DialogContent>
@@ -2299,17 +2486,20 @@ export function WorkbenchDeviceManagerView({
           ? markerCaption(marker, item.lanPeer.beacon.platform)
           : item.addressLabel || t("hosts.bookmarksLabel")
         : markerCaption(marker, platform);
-    const canEnter = item.kind === "bookmark" ? true : (item.online || item.platformKind==="vm") && !paused;
+    const isStoppedConnectedVm =
+      item.kind === "connected" &&
+      item.platformKind === "vm" &&
+      item.target.status !== "running" &&
+      item.target.status !== "online" &&
+      Boolean(item.target.capabilities.android?.supports_vm_lifecycle);
+    const canEnter = item.kind === "bookmark" ? true : item.online && !paused;
     const itemCanWake =
       item.kind === "cloud" &&
       canShowWakeButtonForCloudNode(item.node, marker, {
         hasActiveWebhook: hasActiveDevicePowerWebhook(item.deviceId),
       });
     const isItemWaking = wakingDeviceId === item.deviceId;
-    const primary =
-      item.kind !== "bookmark" && item.platformKind==="vm" && !item.online
-        ? t("proHome.bootVmBtn")
-        : t("desk.connectNow");
+    const primary = isStoppedConnectedVm ? t("proHome.bootVmBtn") : t("desk.connectNow");
     const status = paused
       ? t("desk.hostPaused")
       : item.kind==="connected" && item.online

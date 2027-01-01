@@ -19,6 +19,7 @@ pub mod autostart;
 pub mod cloud_account;
 pub mod desktop_host;
 pub mod frame_ws;
+pub mod gamepad_host;
 pub mod keep_awake;
 pub use keep_awake::KeepAwakeStatus;
 #[cfg(any(target_os = "linux", test))]
@@ -58,6 +59,21 @@ pub(crate) static TEST_CLOUD_LEASE_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 static CLIPBOARD_FILE_SYNC_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static IOS_WEBCONTENT_CRASH_COUNT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Returns the cumulative number of iOS `WKWebView` `webViewWebContentProcessDidTerminate`
+/// recoveries observed in this process (`0` on non-iOS platforms).
+pub fn ios_webcontent_crash_count() -> u32 {
+    IOS_WEBCONTENT_CRASH_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+fn note_ios_webview_diag_message(msg: &str) {
+    if msg.contains("webViewWebContentProcessDidTerminate") {
+        IOS_WEBCONTENT_CRASH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// Returns whether explicit clipboard file-URL synchronization is enabled (default `false` so
 /// macOS never triggers Desktop/Documents/Downloads TCC prompts unless the user opts in).
@@ -3412,6 +3428,165 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
     None
 }
 
+static IOS_NATIVE_UNDERLAY_HOST_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn ios_native_underlay_host_slot() -> &'static Mutex<Option<String>> {
+    IOS_NATIVE_UNDERLAY_HOST_ID.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn kuku_ios_native_underlay_supported() -> i32;
+    fn kuku_ios_underlay_is_active() -> i32;
+    fn kuku_ios_underlay_set_active(active: i32, flush_clear: i32);
+    fn kuku_ios_underlay_set_rect(
+        clip_x: f64,
+        clip_y: f64,
+        clip_w: f64,
+        clip_h: f64,
+        vid_x: f64,
+        vid_y: f64,
+        vid_w: f64,
+        vid_h: f64,
+        rot_deg: i32,
+        stretch: i32,
+        visible: i32,
+    );
+    fn kuku_ios_underlay_try_push_h264(
+        hdr20: *const u8,
+        payload: *const u8,
+        payload_len: usize,
+    ) -> u8;
+}
+
+/// Returns `true` only on `iOS < 17` where the native `AVSampleBufferDisplayLayer` hardware
+/// video underlay replaces legacy WebKit `VideoDecoder`. Always `false` on iOS 17+ and non-iOS.
+pub fn ios_native_underlay_supported() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe { kuku_ios_native_underlay_supported() != 0 }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when the iOS `< 17` native `AVSampleBufferDisplayLayer` underlay is active.
+pub fn ios_underlay_is_active() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe { kuku_ios_underlay_is_active() != 0 }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        false
+    }
+}
+
+/// Activates or deactivates the iOS `< 17` native video underlay and binds the active `host_id`
+/// for zero-copy `frame_ws` H.264/HEVC routing on primary stream `slot == 0`.
+pub fn ios_underlay_set_active(active: bool, host_id: Option<&str>, flush_clear: bool) -> bool {
+    let trimmed_host = host_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let allow = active && trimmed_host.is_some() && ios_native_underlay_supported();
+    if let Ok(mut guard) = ios_native_underlay_host_slot().lock() {
+        *guard = if allow { trimmed_host } else { None };
+    }
+    #[cfg(target_os = "ios")]
+    {
+        unsafe {
+            kuku_ios_underlay_set_active(i32::from(allow), i32::from(flush_clear));
+        }
+        allow
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = flush_clear;
+        false
+    }
+}
+
+/// Updates the iOS `< 17` native video underlay clip container, video frame rect, rotation,
+/// aspect/stretch gravity, and visibility.
+#[allow(clippy::too_many_arguments)]
+pub fn ios_underlay_set_rect(
+    clip_x: f64,
+    clip_y: f64,
+    clip_w: f64,
+    clip_h: f64,
+    vid_x: f64,
+    vid_y: f64,
+    vid_w: f64,
+    vid_h: f64,
+    rot_deg: i32,
+    stretch: bool,
+    visible: bool,
+) {
+    #[cfg(target_os = "ios")]
+    {
+        if !ios_native_underlay_supported() {
+            return;
+        }
+        unsafe {
+            kuku_ios_underlay_set_rect(
+                clip_x,
+                clip_y,
+                clip_w,
+                clip_h,
+                vid_x,
+                vid_y,
+                vid_w,
+                vid_h,
+                rot_deg,
+                i32::from(stretch),
+                i32::from(visible),
+            );
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (
+            clip_x, clip_y, clip_w, clip_h, vid_x, vid_y, vid_w, vid_h, rot_deg, stretch, visible,
+        );
+    }
+}
+
+/// Zero-copy `kuku_remote::frame_ws::NativeH264SinkFn` callback routing primary-slot (`slot == 0`)
+/// frames for the active underlay `host_id` directly to iOS `< 17` `AVSampleBufferDisplayLayer`.
+pub fn ios_underlay_frame_ws_sink(
+    host_id: &str,
+    slot: u16,
+    hdr: &[u8; 20],
+    payload: &[u8],
+) -> u8 {
+    if slot != 0 || payload.is_empty() {
+        return 0;
+    }
+    #[cfg(target_os = "ios")]
+    {
+        if !ios_underlay_is_active() {
+            return 0;
+        }
+        let matches = ios_native_underlay_host_slot()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_deref().map(|active| active == host_id))
+            .unwrap_or(false);
+        if !matches {
+            return 0;
+        }
+        unsafe { kuku_ios_underlay_try_push_h264(hdr.as_ptr(), payload.as_ptr(), payload.len()) }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (host_id, hdr);
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3810,6 +3985,17 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ios_webcontent_crash_count_increments_only_on_termination_diag() {
+        let before = ios_webcontent_crash_count();
+        note_ios_webview_diag_message("viewport_sync ok scale=1.0");
+        assert_eq!(ios_webcontent_crash_count(), before);
+        note_ios_webview_diag_message(
+            "webViewWebContentProcessDidTerminate total=1 burst=1 delay_ms=150 url=tauri://localhost/",
+        );
+        assert_eq!(ios_webcontent_crash_count(), before + 1);
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -3864,6 +4050,7 @@ pub unsafe extern "C" fn kuku_ios_record_webview_diag(
             .to_owned()
     };
     if !msg_str.is_empty() {
+        note_ios_webview_diag_message(&msg_str);
         kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, &tag_str, &msg_str);
     }
 }
